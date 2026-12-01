@@ -339,7 +339,7 @@ def unsupported_adjacent_plateau_curves(
     if missing:
         raise ValueError(f'All-age plateau gate requires {sorted(missing)}')
 
-    live = d.loc[d.publication_allowed.fillna(False).astype(bool)].copy()
+    live = _norm(d.loc[d.publication_allowed.fillna(False).astype(bool)])
     if live.empty:
         return set()
     live['age'] = pd.to_numeric(live['age'], errors='coerce')
