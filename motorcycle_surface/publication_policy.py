@@ -313,17 +313,25 @@ def unsupported_adjacent_plateau_curves(
     market_dominance_ratio: float = 1.25,
     winner_min_n120: float = 20.0,
     winner_min_n30: float = 6.0,
+    sparse_enabled: bool = True,
+    sparse_max_n120: float = 15.0,
+    sparse_min_matching_coordinates: int = 10,
+    sparse_min_pair_tie_share: float = 0.80,
 ) -> set[tuple]:
-    """Hold weaker or indistinguishable curves whenever ANY two ages plateau.
+    """Resolve indistinguishable production *ages*, not individual conditions.
 
-    Similarity only identifies pairs. It never decides which age is weak.
-    Quality is assessed independently for each complete curve using exact-age
-    OOF evidence first, then per-curve recent/120-day market support.
+    Existing strong rule: any age pair with >=3 shared mileage buckets in one
+    condition and >=90% of these within 2%. One condition is evidence of a
+    potentially collapsed AGE; all its conditions must receive one decision.
 
-    All age combinations are compared (not only adjacent ages). For every
-    similar pair, the weaker curve is held; if evidence cannot distinguish the
-    pair, BOTH are held. The returned keys are complete CURVE keys, so the
-    caller suppresses every mileage bucket of each held curve.
+    Sparse rule: adjacent ages only, both with <15 same-age/variant 120d ads,
+    neither with qualified exact-age/variant OOF, >=10 common condition/mileage
+    coordinates and >=80% of these within 2%.
+
+    Quality is evaluated at exact variant-AGE scope. OOF evidence wins if
+    independently valid; market-based winners require >=20 ads in 120d and
+    >=6 in 30d plus >=1.25x dominance in both windows. Otherwise both whole
+    ages are held. Return all CURVE keys of held ages to preserve the API.
     """
     mid_col = _mid_price_column(d)
     required = set(CELL + [mid_col, 'n120', 'n30', 'publication_allowed'])
@@ -337,58 +345,74 @@ def unsupported_adjacent_plateau_curves(
     live['age'] = pd.to_numeric(live['age'], errors='coerce')
     live[mid_col] = pd.to_numeric(live[mid_col], errors='coerce')
     live['mileage_bucket'] = pd.to_numeric(live['mileage_bucket'], errors='coerce')
-    live = live.loc[live['age'].notna() & live[mid_col].gt(0) &
-                    np.isfinite(live[mid_col]) & live['mileage_bucket'].notna()].copy()
+    live = live.loc[live.age.notna() & live[mid_col].gt(0) &
+                    np.isfinite(live[mid_col]) & live.mileage_bucket.notna()].copy()
     if live.empty:
         return set()
 
-    quality = _plateau_curve_quality(live, history, asof)
-    held = set()
-    compare_groups = GROUP + ['condition_tier']
-
-    # Grouping by model/variant/copy/condition prevents cross-variant or
-    # cross-condition comparisons. Every distinct age pair is examined.
-    for _, group in live.groupby(compare_groups, dropna=False, sort=False):
+    quality = _plateau_curve_quality(live, history, asof, keys=GROUP+['age'])
+    held_ages = set()
+    for model_key, group in live.groupby(GROUP, dropna=False, sort=False):
         age_frames = {
-            age: frame[['mileage_bucket', mid_col]].rename(columns={mid_col: 'mid'})
+            age: frame[['condition_tier', 'mileage_bucket', mid_col]]
             for age, frame in group.groupby('age', sort=False)
         }
         ages = sorted(age_frames)
         for i, age_a in enumerate(ages):
-            for age_b in ages[i + 1:]:
-                a = age_frames[age_a]
-                b = age_frames[age_b]
-                shared = a.merge(b, on='mileage_bucket', how='inner',
-                                 suffixes=('_a', '_b'), validate='one_to_one')
-                if len(shared) < min_matching_buckets:
+            for age_b in ages[i+1:]:
+                common = age_frames[age_a].merge(
+                    age_frames[age_b],
+                    on=['condition_tier', 'mileage_bucket'], how='inner',
+                    suffixes=('_a','_b'), validate='one_to_one')
+                if common.empty:
                     continue
-                near = (np.maximum(shared['mid_a'], shared['mid_b']) /
-                        np.minimum(shared['mid_a'], shared['mid_b']) - 1.0).le(price_rtol)
-                if float(near.mean()) < min_pair_tie_share:
+                near = (
+                    np.maximum(common[mid_col+'_a'],common[mid_col+'_b']) /
+                    np.minimum(common[mid_col+'_a'],common[mid_col+'_b']) - 1.0
+                ).le(price_rtol)
+                cond = pd.DataFrame({
+                    'condition_tier': common.condition_tier.to_numpy(),
+                    'near': near.to_numpy(),
+                }).groupby('condition_tier',dropna=False)['near'].agg(['size','mean'])
+                strong_duplicate = bool((
+                    cond['size'].ge(min_matching_buckets) &
+                    cond['mean'].ge(min_pair_tie_share)).any())
+
+                key_a, key_b = tuple(model_key)+(age_a,), tuple(model_key)+(age_b,)
+                qa, qb = quality.get(key_a), quality.get(key_b)
+                if qa is None or qb is None:
+                    if strong_duplicate:
+                        held_ages.update([key_a,key_b])
                     continue
 
-                first = tuple(group.iloc[0][GROUP].tolist()) + (age_a, group.iloc[0]['condition_tier'])
-                second = tuple(group.iloc[0][GROUP].tolist()) + (age_b, group.iloc[0]['condition_tier'])
-                qa = quality.get(first)
-                qb = quality.get(second)
-                if qa is None or qb is None:
-                    # Missing quality evidence cannot justify keeping either
-                    # member of a duplicate pair.
-                    held.update([first, second])
+                sparse_duplicate = (
+                    sparse_enabled and age_b-age_a == 1 and
+                    qa['n120'] < sparse_max_n120 and
+                    qb['n120'] < sparse_max_n120 and
+                    qa['oof_n'] == 0 and qb['oof_n'] == 0 and
+                    len(common) >= sparse_min_matching_coordinates and
+                    float(near.mean()) >= sparse_min_pair_tie_share
+                )
+                if not (strong_duplicate or sparse_duplicate):
                     continue
 
                 decision = _compare_duplicate_curve_quality(
                     qa, qb, market_dominance_ratio,
-                    winner_min_n120, winner_min_n30,
-                )
+                    winner_min_n120, winner_min_n30)
                 if decision > 0:
-                    held.add(second)
+                    held_ages.add(key_b)
                 elif decision < 0:
-                    held.add(first)
+                    held_ages.add(key_a)
                 else:
-                    held.update([first, second])
+                    held_ages.update([key_a,key_b])
 
-    return held
+    if not held_ages:
+        return set()
+    age_keys = list(map(tuple,live[GROUP+['age']].itertuples(index=False,name=None)))
+    affected = live.loc[pd.Series(age_keys,index=live.index).isin(held_ages),CURVE]
+    return set(map(tuple, affected.drop_duplicates().itertuples(index=False,name=None)))
+
+
 # Backward-compatible alias for scripts using the earlier helper name.
 unsupported_young_plateau_curves = unsupported_adjacent_plateau_curves
 
@@ -485,8 +509,12 @@ def apply_publication(surface, asof, history, cfg: PublicationConfig = Publicati
             market_dominance_ratio=cfg.age_plateau_market_dominance_ratio,
             winner_min_n120=cfg.age_plateau_winner_min_n120,
             winner_min_n30=cfg.age_plateau_winner_min_n30,
+            sparse_enabled=cfg.age_plateau_sparse_enabled,
+            sparse_max_n120=cfg.age_plateau_sparse_max_n120,
+            sparse_min_matching_coordinates=cfg.age_plateau_sparse_min_matching_coordinates,
+            sparse_min_pair_tie_share=cfg.age_plateau_sparse_min_pair_tie_share,
         )
-        held = curvekey.isin(plateau_held)
+        held = curvekey.isin(plateau_held) & d.publication_allowed.astype(bool)
         d.loc[held, 'age_plateau_held'] = True
         d.loc[held, ['publication_allowed', 'is_reliable']] = False
         d.loc[held, 'publication_status'] = 'HOLD_DUPLICATE_AGE_WEAKER_OR_TIED_QUALITY'
@@ -501,6 +529,10 @@ def apply_publication(surface, asof, history, cfg: PublicationConfig = Publicati
         market_dominance_ratio=cfg.age_plateau_market_dominance_ratio,
         winner_min_n120=cfg.age_plateau_winner_min_n120,
         winner_min_n30=cfg.age_plateau_winner_min_n30,
+        sparse_enabled=cfg.age_plateau_sparse_enabled,
+        sparse_max_n120=cfg.age_plateau_sparse_max_n120,
+        sparse_min_matching_coordinates=cfg.age_plateau_sparse_min_matching_coordinates,
+        sparse_min_pair_tie_share=cfg.age_plateau_sparse_min_pair_tie_share,
     )
     if remaining_plateau:
         raise AssertionError(
