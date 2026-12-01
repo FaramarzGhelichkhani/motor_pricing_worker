@@ -8,6 +8,7 @@ on:
       - "tests/test_causal_release_policy.py"
       - "tests/test_model_index_history_key_dtypes.py"
       - "tests/test_conservative_variant_age_guard.py"
+      - "tests/test_age_coherent_plateau.py"
       - ".github/workflows/causal-publication-tests.yml"
   workflow_dispatch:
 
@@ -28,4 +29,4 @@ jobs:
       - name: Verify causal publication contracts
         run: |
           python -m compileall -q motorcycle_surface tasks/estimator_v2.py main.py
-          pytest -q tests/test_hierarchical_risk_guard.py tests/test_causal_release_policy.py tests/test_model_index_history_key_dtypes.py tests/test_conservative_variant_age_guard.py
+          pytest -q tests/test_hierarchical_risk_guard.py tests/test_causal_release_policy.py tests/test_model_index_history_key_dtypes.py tests/test_conservative_variant_age_guard.py tests/test_age_coherent_plateau.py
