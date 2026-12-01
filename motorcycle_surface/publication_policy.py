@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from .severe_oof_guard import held_severe_curve_reasons
 
-POLICY_VERSION = 'USED_RELEASE_FINAL_14_BALANCED_VARIANT_AGE'
+POLICY_VERSION = 'USED_RELEASE_FINAL_15_AGE_COHERENT_PLATEAU'
 IDENTITY = ['motorcycle_model_id', 'real_brand', 'real_model', 'is_copy']
 GROUP = IDENTITY + ['model_variant']
 CURVE = GROUP + ['age', 'condition_tier']
@@ -45,6 +45,11 @@ class PublicationConfig:
     age_plateau_price_rtol: float = 0.02
     age_plateau_min_matching_buckets: int = 3
     age_plateau_min_pair_tie_share: float = 0.90
+    # Extra similarity detector only for adjacent poorly supported ages.
+    age_plateau_sparse_enabled: bool = True
+    age_plateau_sparse_max_n120: float = 15.0  # exclusive
+    age_plateau_sparse_min_matching_coordinates: int = 10
+    age_plateau_sparse_min_pair_tie_share: float = 0.80
     age_plateau_market_dominance_ratio: float = 1.25
     # A market-supported winner must clear both absolute support floors.
     # Relative ratios alone are unsafe when the competing curve has zero ads.
@@ -133,7 +138,7 @@ def _mid_price_column(frame: pd.DataFrame) -> str:
     raise ValueError('Adjacent-year plateau guard requires price_mid/price_center')
 
 
-def _plateau_curve_quality(surface: pd.DataFrame, history: pd.DataFrame, asof):
+def _plateau_curve_quality(surface: pd.DataFrame, history: pd.DataFrame, asof, *, keys=CURVE):
     """Build independent quality evidence for each complete age/condition curve.
 
     OOF evidence is exact to model, variant, age, condition and mileage cell.
@@ -145,12 +150,12 @@ def _plateau_curve_quality(surface: pd.DataFrame, history: pd.DataFrame, asof):
     base = surface.copy()
     base['n120'] = pd.to_numeric(base['n120'], errors='coerce').fillna(0)
     base['n30'] = pd.to_numeric(base['n30'], errors='coerce').fillna(0)
-    support = (base.groupby(CURVE, dropna=False)
+    support = (base.groupby(keys, dropna=False)
                .agg(n120=('n120', 'median'), n30=('n30', 'median'),
                     bucket_count=('mileage_bucket', 'nunique'))
                .reset_index())
     for row in support.itertuples(index=False, name=None):
-        key = tuple(row[:len(CURVE)])
+        key = tuple(row[:len(keys)])
         metrics[key] = {
             'n120': float(row[-3]), 'n30': float(row[-2]),
             'bucket_count': int(row[-1]),
@@ -188,12 +193,12 @@ def _plateau_curve_quality(surface: pd.DataFrame, history: pd.DataFrame, asof):
 
     hist = hist.sort_values('_origin').drop_duplicates(['_origin'] + CELL, keep='last')
     hist['_ape'] = 100.0 * (hist[mid_col] / hist['actual_independent'] - 1.0).abs()
-    evidence = (hist.groupby(CURVE, dropna=False)
+    evidence = (hist.groupby(keys, dropna=False)
                 .agg(oof_n=('_ape', 'size'), oof_weeks=('_origin', 'nunique'),
                      oof_mdape=('_ape', 'median'), oof_max_ape=('_ape', 'max'))
                 .reset_index())
     for row in evidence.itertuples(index=False, name=None):
-        key = tuple(row[:len(CURVE)])
+        key = tuple(row[:len(keys)])
         if key not in metrics:
             continue
         n, weeks, mdape, max_ape = row[-4:]
