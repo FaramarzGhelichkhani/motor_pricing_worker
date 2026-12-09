@@ -1,3 +1,4 @@
+import os
 import logging
 import json
 from pathlib import Path
@@ -38,7 +39,7 @@ def _persist_release_audit(asof, status, report):
 
 
 
-def run_price_estimation_pipeline():
+def run_price_estimation_pipeline(*, publish=True):
     """Daily ads-only training, market-risk publication and database update."""
     logger.info("Starting daily price estimation pipeline...")
 
@@ -87,7 +88,8 @@ def run_price_estimation_pipeline():
 
         # 3. Train and generate all age-valid mileage buckets.
         logger.info("Training motorcycle price surfaces...")
-        config = SurfaceConfig(age_iterations=2000, residual_iterations=3000)
+        config = SurfaceConfig(age_iterations=2000, residual_iterations=3000,
+                               threads=int(os.getenv('ML_THREADS', '6')))
         surface_builder = MotorcyclePriceSurface(
             crawler_db=db,
             production_db=django_db,  # Only approved USED prices.
@@ -106,12 +108,17 @@ def run_price_estimation_pipeline():
         if "is_factory" in surface and surface["is_factory"].fillna(False).any():
             raise ValueError("Factory price found in used-market surface")
 
-        # Direct daily publication; no dry-run or activation flag.
+        # Apply all quality gates before optional publication.
         # Fail-closed BEFORE modifying either database when quality degrades.
         published = surface.loc[surface['is_reliable']]
         if published.motorcycle_model_id.nunique() < 100:
             raise ValueError('Publication safety stop: fewer than 100 models')
         release_report = validate_recent_oof_release(surface_builder)
+        if not publish:
+            _persist_release_audit(asof, 'dry_run_approved', release_report)
+            logger.info('Dry run approved; no database publication | rows=%s | models=%s',
+                        len(published), published.motorcycle_model_id.nunique())
+            return True
         _persist_release_audit(asof, 'approved', release_report)
         surface_builder.update_database()
         published = surface.loc[surface["is_reliable"]]
@@ -124,7 +131,7 @@ def run_price_estimation_pipeline():
         db.rollback()
         django_db.rollback()
         try:
-            _persist_release_audit(asof, 'blocked', getattr(exc, 'report', {'error':str(exc)}))
+            _persist_release_audit(asof, 'blocked' if publish else 'dry_run_blocked', getattr(exc, 'report', {'error':str(exc)}))
         except Exception:
             logger.exception('Could not persist failed release audit')
         logger.exception('Pipeline failed; existing committed snapshot retained')
