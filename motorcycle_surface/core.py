@@ -595,7 +595,7 @@ class MotorcyclePriceSurface(SurfaceDatabaseMixin):
             z['age_model_logprice']=z['curve_hist']
             z['age_model_is_fitted']=int(model is not None)
             if model is not None:
-                z['age_model_logprice']=z['curve_hist'] + model.predict(z[AGE_FEATURES])
+                z['age_model_logprice']=z['curve_hist'] + model.predict(z[AGE_FEATURES], thread_count=self.config.threads)
             if dt==self.asof: self.age_model=model
             all_frames.append(z)
             log.info('[AGE] Snapshot %s/%s done: cells=%s model=%s', index, len(origins), f'{len(z):,}', bool(model))
@@ -1112,7 +1112,7 @@ class MotorcyclePriceSurface(SurfaceDatabaseMixin):
         history=self.ads[self.ads.date.lt(asof)].copy()
         used=self._build_used_grid(asof,history)
         used['reference_price']=np.exp(used.age_ref_log)
-        used['price_raw']=np.exp(used.age_ref_log+model.predict(used[FEATURES_24]))
+        used['price_raw']=np.exp(used.age_ref_log+model.predict(used[FEATURES_24], thread_count=self.config.threads))
         if not np.isfinite(used.price_raw).all():raise ValueError('Non-finite Residual prices')
         # V7: localized OOF-positive-only adjustment. Raw prices are first
         # weighted-isotonic, then discounted with minimal monotone closure.
@@ -1205,7 +1205,7 @@ class MotorcyclePriceSurface(SurfaceDatabaseMixin):
         model = self._fit_residual_with_early_stopping(tr)
         log.info('[BACKTEST] Residual trained in %.1fs, creating historical surface...',time.perf_counter()-started)
         test=z[z['asof'].eq(dt)]
-        pred=np.exp(test.age_ref_log+model.predict(test[FEATURES_24]))
+        pred=np.exp(test.age_ref_log+model.predict(test[FEATURES_24], thread_count=self.config.threads))
         ad_metrics=_metrics(test.price,pred)
         grid=self.build_surface(asof=dt,residual_model=model)
         future=self._future_cells(dt).query('future_n>=2').copy()
