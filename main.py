@@ -1,11 +1,13 @@
 import time
+import os
+import subprocess
+import sys
 import schedule
 from core.database import get_db
 from core.config import BATCH_SIZE, TARGET_PAGE
 from core.models import RawListing
 from pipeline import DivarEnterpriseCrawler
 from tasks.process_batch import run_processing_cycle
-from tasks.estimator_v2 import run_price_estimation_pipeline
 from tasks.zero_prices_task import sync_zero_prices_task
 from tasks.fetch_Dollar_price import sync_dollar_price_task
 from tasks.update_processed_listings import update_main
@@ -69,9 +71,8 @@ def job_train_and_transfer():
     try:
         # 1. اجرای ماژول آموزش مدل (CatBoost)
         print("Training models and estimations...")
-        result = run_price_estimation_pipeline()
-        if result is not True:
-            raise RuntimeError(f'Nightly price estimation not published: {result}')
+        subprocess.run([sys.executable, '-m', 'tasks.estimator_runner', '--publish'],
+                       check=True, env={**os.environ, 'MALLOC_ARENA_MAX': '2'})
         
         # 2. انتقال به دیتابیس سایت
         # print("Transferring data to remote site...")
@@ -96,7 +97,8 @@ if __name__ == "__main__":
     schedule.every().day.at("23:30").do(sync_dollar_price_task)
     
     
-    schedule.every().day.at("03:00").do(job_train_and_transfer)
+    if os.getenv("ESTIMATOR_ENABLED", "true").lower() in ("1", "true", "yes"):
+        schedule.every().day.at("03:00").do(job_train_and_transfer)
     schedule.every().day.at("06:00").do(update_main)
     
     print("⏰ Scheduler is RUNNING. Waiting for next job...")
