@@ -165,10 +165,10 @@ def run_price_estimation_pipeline(*, publish=True, loss_function=None, algorithm
             return True
 
         # A durable approval audit must exist before attempting any write.
-        audit['publication_attempted'] = True
-        _persist_release_audit(asof, 'publication_pending', report, audit=audit, started=started)
-        audit['published_cells'] = None
-        audit['published_models'] = None
+        # Pending counts are unknown until the database writer returns.
+        pending_audit = dict(audit, published_cells=None, published_models=None)
+        _persist_release_audit(asof, 'publication_pending', report, audit=pending_audit, started=started)
+        audit.update(publication_attempted=True, published_cells=None, published_models=None)
         result = surface_builder.update_database()
         audit['publication_success'] = True
         status = 'published'
