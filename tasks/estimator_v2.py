@@ -24,11 +24,69 @@ from motorcycle_surface.publication_policy import POLICY_VERSION
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
+def _audit_run_dir(asof, audit):
+    root = Path(os.getenv('ESTIMATOR_AUDIT_DIR', 'output/release_audits'))
+    return root / f"{pd.Timestamp(asof).date()}_{audit['run_id']}"
+
+
+_ANALYSIS_REPORTS = (
+    ('backtest_results', 'backtest_results.csv', None),
+    ('backtest_cells', 'backtest_cells.csv.gz', 'gzip'),
+    ('model_quality_report', 'model_quality_report.csv', None),
+)
+
+
+def _persist_analysis_reports(asof, audit, builder, *, names=None, required=False):
+    """Save existing analysis frames; never train again or write to a database."""
+    manifest = audit.setdefault('artifacts', {})
+    for attribute, filename, compression in _ANALYSIS_REPORTS:
+        if names is not None and attribute not in names:
+            continue
+        if attribute in manifest:
+            continue
+        target = _audit_run_dir(asof, audit) / filename
+        staging = target.with_name(target.name + '.tmp')
+        try:
+            frame = getattr(builder, attribute, None)
+            if frame is None or frame.empty:
+                manifest[attribute] = {'status': 'not_available'}
+                if required:
+                    raise RuntimeError(f'Required analysis report is empty: {attribute}')
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Explicit compression is needed because the staging name ends in .tmp.
+            # Chunked CSV export limits temporary memory during serialization.
+            frame.to_csv(staging, index=False, compression=compression,
+                         encoding='utf-8', chunksize=500)
+            staging.replace(target)
+            manifest[attribute] = {
+                'status': 'saved',
+                'file': filename,
+                'rows': len(frame),
+                'columns': len(frame.columns),
+                'bytes': target.stat().st_size,
+            }
+            logger.info('Analysis report saved: %s | rows=%s', target, len(frame))
+        except Exception as exc:
+            manifest[attribute] = {'status': 'error', 'error_type': type(exc).__name__}
+            try:
+                staging.unlink(missing_ok=True)
+            except OSError:
+                logger.warning('Could not remove incomplete report: %s', staging)
+            logger.exception('Could not persist analysis report: %s', attribute)
+            if required:
+                raise
+        finally:
+            # Release the temporary model-quality frame before the next export.
+            # Backtest frames are still owned by the builder.
+            frame = None
+
+
 def _persist_release_audit(asof, status, report, *, audit, started, final=False):
     """Update one file per run; approval is not proof of database commit."""
-    outdir = Path(os.getenv('ESTIMATOR_AUDIT_DIR', 'output/release_audits'))
+    outdir = _audit_run_dir(asof, audit)
     outdir.mkdir(parents=True, exist_ok=True)
-    filename = outdir / f"used_release_{pd.Timestamp(asof).date()}_{audit['run_id']}.json"
+    filename = outdir / 'release_audit.json'
     staging = filename.with_suffix('.json.tmp')
     payload = {
         'asof': str(pd.Timestamp(asof).date()),
@@ -74,11 +132,13 @@ def run_price_estimation_pipeline(*, publish=True, loss_function=None, algorithm
         'published_cells': 0,
         'published_models': 0,
         'database_results': None,
+        'artifacts': {},
     }
     report = {}
     status = 'error'
     db: Session | None = None
     django_db = None
+    surface_builder = None
     try:
         config = SurfaceConfig(age_iterations=2000, residual_iterations=3000,
                                threads=int(os.getenv('ML_THREADS', '6')))
@@ -138,7 +198,11 @@ def run_price_estimation_pipeline(*, publish=True, loss_function=None, algorithm
         logger.info('Estimator algorithm=%s | residual_loss_function=%s',
                     surface_builder.algo, config.residual_loss_function)
         surface_builder.fit(cleaned_df, asof=asof, do_backtest=True)
+        _persist_analysis_reports(asof, audit, surface_builder,
+                                  names={'backtest_results', 'backtest_cells'}, required=True)
         surface = surface_builder.create_surface(asof=asof)
+        _persist_analysis_reports(asof, audit, surface_builder,
+                                  names={'model_quality_report'}, required=True)
 
         # Only the market-risk policy is allowed to set is_reliable.
         if surface.empty:
@@ -199,6 +263,12 @@ def run_price_estimation_pipeline(*, publish=True, loss_function=None, algorithm
         logger.exception('Pipeline failed; inspect publication status before retrying')
         return {"status": "error", "message": str(exc)}
     finally:
+        try:
+            # Keep completed diagnostics on failed/blocked runs too. Never
+            # overwrite a saved report or retry a report that already failed.
+            _persist_analysis_reports(asof, audit, surface_builder)
+        except Exception:
+            logger.exception('Could not finish analysis report manifest')
         try:
             _persist_release_audit(asof, status, report, audit=audit, started=started, final=True)
         except Exception:
