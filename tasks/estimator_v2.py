@@ -39,7 +39,7 @@ def _persist_release_audit(asof, status, report):
 
 
 
-def run_price_estimation_pipeline(*, publish=True):
+def run_price_estimation_pipeline(*, publish=True, loss_function=None, algorithm=None):
     """Daily ads-only training, market-risk publication and database update."""
     logger.info("Starting daily price estimation pipeline...")
 
@@ -90,11 +90,19 @@ def run_price_estimation_pipeline(*, publish=True):
         logger.info("Training motorcycle price surfaces...")
         config = SurfaceConfig(age_iterations=2000, residual_iterations=3000,
                                threads=int(os.getenv('ML_THREADS', '6')))
+        if loss_function is not None:
+            config.residual_loss_function = loss_function
         surface_builder = MotorcyclePriceSurface(
             crawler_db=db,
             production_db=django_db,  # Only approved USED prices.
             config=config,
         )
+        if algorithm is not None:
+            if not isinstance(algorithm, str) or not algorithm.strip() or len(algorithm) > 120:
+                raise ValueError('algorithm must be a non-empty string of at most 120 characters')
+            surface_builder.algo = algorithm
+        logger.info('Estimator algorithm=%s | residual_loss_function=%s',
+                    surface_builder.algo, config.residual_loss_function)
         surface_builder.fit(cleaned_df, asof=asof, do_backtest=True)
         surface = surface_builder.create_surface(asof=asof)
 
