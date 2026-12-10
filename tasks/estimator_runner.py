@@ -13,6 +13,8 @@ LOCK_KEY = 73103020411
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--publish", action="store_true", help="Allow production writes")
+    parser.add_argument("--loss-function", default=None, help="Override the residual model loss")
+    parser.add_argument("--algorithm", default=None, help="Caller-supplied database algorithm label")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     started = time.monotonic()
@@ -53,7 +55,10 @@ def main():
                 LOG.error("Another estimator is running; aborting")
                 return 2
             try:
-                result = run_price_estimation_pipeline(publish=args.publish)
+                result = run_price_estimation_pipeline(
+                    publish=args.publish, loss_function=args.loss_function,
+                    algorithm=args.algorithm,
+                )
                 if result is not True:
                     LOG.error("Estimator did not complete successfully")
                     return 1
