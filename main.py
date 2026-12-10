@@ -86,6 +86,12 @@ if __name__ == "__main__":
     print("🚀 Initializing Motor Pricing Worker Daemon...")
     print(f"time: {time.strftime('%Y-%m-%d %H:%M:%S')}")
     
+    # Staging safety: do not register or execute any automatic jobs when disabled.
+    if os.getenv("WORKER_SCHEDULER_ENABLED", "true").strip().lower() not in ("1", "true", "yes"):
+        print("Worker scheduler disabled; no automatic jobs will run.", flush=True)
+        while True:
+            time.sleep(60)
+
     # تنظیم برنامه‌های زمانی
     schedule.every().day.at("09:00").do(job_crawl_and_process)
     schedule.every().day.at("15:00").do(job_crawl_and_process)
