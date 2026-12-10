@@ -1,21 +1,21 @@
-import time
+"""Lightweight, serial scheduler; each job gets a fresh Python process."""
 import os
+import signal
 import subprocess
 import sys
+import time
+
 import schedule
-from core.database import get_db
-from core.config import BATCH_SIZE, TARGET_PAGE
-from core.models import RawListing
-from pipeline import DivarEnterpriseCrawler
-from tasks.process_batch import run_processing_cycle
-from tasks.zero_prices_task import sync_zero_prices_task
-from tasks.fetch_Dollar_price import sync_dollar_price_task
-from tasks.update_processed_listings import update_main
-from tasks.sync_factory_prices import sync_factory_prices
-# from tasks.transfer import sync_to_remote_db # (بعدا اضافه می‌کنید)
+
 
 def job_crawl_and_process():
     """وظیفه 1: کرال کردن و سپس پردازش آنی (ساعات 9,20، 15 و 00)"""
+    from core.database import get_db
+    from core.config import BATCH_SIZE, TARGET_PAGE
+    from core.models import RawListing
+    from pipeline import DivarEnterpriseCrawler
+    from tasks.process_batch import run_processing_cycle
+
     print(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] 🕷️ Starting Crawler Job...")
     
     db_gen = get_db()
@@ -64,53 +64,96 @@ def job_crawl_and_process():
     finally:
         db.close()
 
-def job_train_and_transfer():
-    """وظیفه 2: آموزش مدل و انتقال به سایت (ساعت 3 بامداد)"""
-    print(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] 🤖 Starting Training & Transfer Job...")
-    
+
+def enabled(name):
+    return os.getenv(name, "true").strip().lower() in ("1", "true", "yes")
+
+
+def run_child_job(name):
+    # Imports happen only inside the child, never in the long-lived scheduler.
+    if not enabled("WORKER_SCHEDULER_ENABLED"):
+        raise SystemExit("Worker scheduler disabled; job execution refused.")
+    if name == "crawl_and_process":
+        job_crawl_and_process()
+    elif name == "zero_prices":
+        from tasks.zero_prices_task import sync_zero_prices_task
+        sync_zero_prices_task()
+    elif name == "factory_prices":
+        from tasks.sync_factory_prices import sync_factory_prices
+        sync_factory_prices()
+    elif name == "dollar_price":
+        from tasks.fetch_Dollar_price import sync_dollar_price_task
+        sync_dollar_price_task()
+    elif name == "update_main":
+        from tasks.update_processed_listings import update_main
+        update_main()
+    else:
+        raise SystemExit(f"Unknown Worker job: {name}")
+
+
+def run_scheduled_job(name):
+    if not enabled("WORKER_SCHEDULER_ENABLED"):
+        return
+    env = dict(os.environ)
+    for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+                "NUMEXPR_NUM_THREADS", "BLIS_NUM_THREADS"):
+        env[key] = "1"
+    env["MALLOC_ARENA_MAX"] = "2"
+    if name == "estimator":
+        if not enabled("ESTIMATOR_ENABLED"):
+            return
+        command = [sys.executable, "-u", "-m", "tasks.estimator_runner", "--publish"]
+    else:
+        command = [sys.executable, "-u", os.path.abspath(__file__), "--run-job", name]
+    print(f"Starting isolated Worker job: {name}", flush=True)
     try:
-        # 1. اجرای ماژول آموزش مدل (CatBoost)
-        print("Training models and estimations...")
-        subprocess.run([sys.executable, '-m', 'tasks.estimator_runner', '--publish'],
-                       check=True, env={**os.environ, 'MALLOC_ARENA_MAX': '2'})
-        
-        # 2. انتقال به دیتابیس سایت
-        # print("Transferring data to remote site...")
-        # sync_to_remote_db()
-        
-        print("✅ Nightly Train & Transfer Completed.")
-    except Exception as e:
-        print(f"🔥 Error in Train/Transfer Job: {e}")
+        # Keep the original blocking/serial scheduling semantics.
+        subprocess.run(command, check=True, env=env)
+        print(f"Worker job exited successfully: {name}", flush=True)
+    except (subprocess.CalledProcessError, OSError) as exc:
+        print(f"Worker job process failed: {name}: {exc}", flush=True)
+
+
+def job_train_and_transfer():
+    run_scheduled_job("estimator")
+
+
+def register_jobs():
+    for at in ("09:00", "15:00", "20:30", "00:00"):
+        schedule.every().day.at(at).do(run_scheduled_job, "crawl_and_process")
+    schedule.every().day.at("22:30").do(run_scheduled_job, "zero_prices")
+    schedule.every().day.at("23:00").do(run_scheduled_job, "factory_prices")
+    schedule.every().day.at("23:30").do(run_scheduled_job, "dollar_price")
+    if enabled("ESTIMATOR_ENABLED"):
+        schedule.every().day.at("03:00").do(job_train_and_transfer)
+    schedule.every().day.at("06:00").do(run_scheduled_job, "update_main")
+
+
+def stop_scheduler(signum, frame):
+    raise SystemExit(0)
+
 
 if __name__ == "__main__":
-    print("🚀 Initializing Motor Pricing Worker Daemon...")
-    print(f"time: {time.strftime('%Y-%m-%d %H:%M:%S')}")
-    
-    # Staging safety: do not register or execute any automatic jobs when disabled.
-    if os.getenv("WORKER_SCHEDULER_ENABLED", "true").strip().lower() not in ("1", "true", "yes"):
+    # Preserve the old .env loading behavior without importing core.config.
+    from dotenv import load_dotenv
+    load_dotenv()
+
+    if len(sys.argv) == 3 and sys.argv[1] == "--run-job":
+        run_child_job(sys.argv[2])
+        sys.exit(0)
+    if len(sys.argv) != 1:
+        raise SystemExit("Usage: main.py [--run-job NAME]")
+
+    signal.signal(signal.SIGTERM, stop_scheduler)
+    print("Initializing Motor Pricing Worker Daemon...", flush=True)
+    print(f"time: {time.strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
+    if not enabled("WORKER_SCHEDULER_ENABLED"):
         print("Worker scheduler disabled; no automatic jobs will run.", flush=True)
         while True:
             time.sleep(60)
 
-    # تنظیم برنامه‌های زمانی
-    schedule.every().day.at("09:00").do(job_crawl_and_process)
-    schedule.every().day.at("15:00").do(job_crawl_and_process)
-    schedule.every().day.at("20:30").do(job_crawl_and_process)
-    schedule.every().day.at("00:00").do(job_crawl_and_process)
-
-    schedule.every().day.at("22:30").do(sync_zero_prices_task)
-    schedule.every().day.at("23:00").do(sync_factory_prices)
-    schedule.every().day.at("23:30").do(sync_dollar_price_task)
-    
-    
-    if os.getenv("ESTIMATOR_ENABLED", "true").lower() in ("1", "true", "yes"):
-        schedule.every().day.at("03:00").do(job_train_and_transfer)
-    schedule.every().day.at("06:00").do(update_main)
-    
-    print("⏰ Scheduler is RUNNING. Waiting for next job...")
-    
-    # حلقه بی‌نهایت برای زنده نگه‌داشتن سرور و چک کردن زمان
+    register_jobs()
+    print("Scheduler is RUNNING. Waiting for next job...", flush=True)
     while True:
         schedule.run_pending()
-        time.sleep(60) 
-        
+        time.sleep(60)
