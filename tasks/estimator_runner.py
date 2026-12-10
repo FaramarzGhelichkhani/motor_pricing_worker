@@ -21,7 +21,7 @@ def main():
         for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
                     "NUMEXPR_NUM_THREADS", "BLIS_NUM_THREADS"):
             os.environ[key] = "1"
-        os.environ.setdefault("ML_THREADS", "2")
+        os.environ.setdefault("ML_THREADS", "1")
         if not 1 <= int(os.environ["ML_THREADS"]) <= 64:
             raise ValueError("ML_THREADS must be between 1 and 64")
         for key in ("DATABASE_URL", "DJANGO_DB_URL"):
