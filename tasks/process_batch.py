@@ -10,9 +10,10 @@ from dictionary.classifier_manager import engine
 ai_client = AICritic()
 
 def run_processing_cycle(db: Session, batch_size: int = 30):
-    raw_ads = db.query(RawListing).filter(RawListing.is_processed == 0).limit(batch_size).all()
+    raw_ads = db.query(RawListing).filter(RawListing.is_processed == 0).order_by(RawListing.crawled_at, RawListing.token).limit(batch_size).all()
     if not raw_ads: return 0
 
+    rejected_count = 0
     batch_payloads = []
     features_map = {}
 
@@ -24,6 +25,7 @@ def run_processing_cycle(db: Session, batch_size: int = 30):
             is_valid, reject_reason = validate_pre_conditions(features)
             if not is_valid:
                 _save_rejected(db, raw.token, features, reject_reason)
+                rejected_count += 1
                 continue
 
             sys_brand, sys_model = engine.rule_engine_guess(features["title"], features["description"], features["brand_model_raw"])
@@ -37,18 +39,25 @@ def run_processing_cycle(db: Session, batch_size: int = 30):
                 "engine_volume": features["engine_volume"],
             })
         except Exception as e:
+            db.rollback()
             print(f"Error prepping {raw.token}: {e}")
 
     # فاز 2: هوش مصنوعی
-    print("start to ckeck with Ai")
-    if not batch_payloads: return 0
+    print(f"Batch selected={len(raw_ads)} locally_rejected={rejected_count} Gemini_candidates={len(batch_payloads)}")
+    if not batch_payloads:
+        return rejected_count
+    db.rollback()
     ai_result = ai_client.analyze_batch(batch_payloads)
-    if not ai_result: return 0
+    if not ai_result or not ai_result.results:
+        print("Gemini returned no results; candidates remain pending.")
+        return rejected_count
 
     success_count = 0
+    seen = set()
     for res in ai_result.results:
         token = res.token
-        if token not in features_map: continue
+        if token not in features_map or token in seen: continue
+        seen.add(token)
         
         try:
             features = features_map[token]
@@ -113,7 +122,8 @@ def run_processing_cycle(db: Session, batch_size: int = 30):
             except:
                 db.rollback()
 
-    return success_count
+    print(f"Batch finalized: AI={success_count} locally_rejected={rejected_count}")
+    return success_count + rejected_count
 
 def _save_rejected(db, token, f, reason):
     obj = ProcessedListing(token=token, status=reason, is_valid_ad=0, **f)

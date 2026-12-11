@@ -22,7 +22,7 @@ if __name__ == "__main__":
                 print("💤 No valid records to process. Sleeping for 10s...")
                 time.sleep(10)
             else:
-                print(f"✅ Successfully processed {processed} records.")
+                print(f"✅ Finalized {processed} records (AI or local rejection).")
             time.sleep(random.uniform(3.0, 5.0))
         except Exception as e:
             print(f"🔥 Critical Loop Error: {e}")

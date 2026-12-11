@@ -30,7 +30,7 @@ def job_crawl_and_process():
         print("🧠 Crawler finished. Starting AI Processor immediately...")
 
         total_processed = 0
-        consecutive_api_errors = 0 # شمارنده خطاهای متوالی API
+        consecutive_no_progress = 0 # Batches without finalized listings
         
         while True:
             pending_count = db.query(RawListing).filter(RawListing.is_processed == 0).count()
@@ -43,24 +43,25 @@ def job_crawl_and_process():
             processed_in_batch = run_processing_cycle(db, batch_size=BATCH_SIZE)
             
             if processed_in_batch == 0:
-                # اگر آگهی در دیتابیس هست اما پردازشی انجام نشده، یعنی API ارور داده است
-                consecutive_api_errors += 1
-                print(f"⚠️ API Error or Empty Return (Attempt {consecutive_api_errors}/5). Retrying in 15s...")
+                # No progress may mean preparation, API, or database failure.
+                consecutive_no_progress += 1
+                print(f"⚠️ No processing progress (Attempt {consecutive_no_progress}/5). Retrying in 15s...")
                 time.sleep(15)
                 
-                # اگر 5 بار پشت سر هم API ارور داد، کلا بیخیال شو تا شیفت بعدی
-                if consecutive_api_errors >= 5:
-                    print("🚨 Too many API errors. Aborting processing shift to save system limits.")
+                # Stop after five consecutive batches without progress.
+                if consecutive_no_progress >= 5:
+                    print("🚨 Too many batches without progress. Aborting processing shift.")
                     break
                 continue # رفتن به ابتدای حلقه (تلاش مجدد)
                 
-            consecutive_api_errors = 0
+            consecutive_no_progress = 0
             total_processed += processed_in_batch
-            print(f"📦 Batch done. Total processed this shift: {total_processed}")
+            print(f"📦 Batch done. Total finalized this shift: {total_processed}")
             
             time.sleep(5) # استراحت طبیعی برای جلوگیری از Rate Limit
     except Exception as e:
         print(f"🔥 Error in Crawl/Process Job: {e}")
+        raise
     finally:
         db.close()
 

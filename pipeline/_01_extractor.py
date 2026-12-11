@@ -1,15 +1,38 @@
 import json
+import re
 from pipeline._02_cleaner import clean_engine_volume, clean_year, extract_last_update
+
+
+def _number(value, unit=None):
+    """Parse a nonnegative integer, not a range or installment expression."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if not isinstance(value, str):
+        return None
+    value = value.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
+    value = re.sub(r"[\u200e\u200f\u061c]", "", value).strip()
+    if unit and value.endswith(unit):
+        value = value[:-len(unit)].strip()
+    if not re.fullmatch(r"(?:[0-9]+|[0-9]{1,3}(?:[,٬][0-9]{3})+)", value):
+        return None
+    return int(value.replace(",", "").replace("٬", ""))
 
 
 def extract_raw_cleaned_features(json_data):
     json_data = json.loads(json_data)
-    we = json_data.get("webengage", {})
+    we = json_data.get("webengage") or {}
+    seo = json_data.get("seo") or {}
+    schema = seo.get("post_seo_schema") or {}
+    info = seo.get("web_info") or {}
+    schema_info = schema.get("web_info") or {}
+    city = json_data.get("city") or {}
     raw_dict = {
-        "price": we.get("price", 0),
-        "city": we.get("city", ""),
-        "district": we.get("district", ""),
-        "brand_model_raw": we.get("brand_model", ""),
+        "price": _number(we.get("price")) or 0,
+        "city": we.get("city") or info.get("city_persian") or schema_info.get("city_persian") or city.get("name") or "",
+        "district": we.get("district") or info.get("district_persian") or schema_info.get("district_persian") or "",
+        "brand_model_raw": we.get("brand_model") or schema.get("model") or "",
         "title": json_data.get("share", {}).get("title", ""),
         "description": "",
         "publish_date_raw": ""
@@ -34,6 +57,14 @@ def extract_raw_cleaned_features(json_data):
                     raw_dict[item.get("title", "")] = item.get("value", "")
             elif w_t == "UNEXPANDABLE_ROW":
                 raw_dict[d.get("title", "")] = d.get("value", "")
+                if d.get("title") == "برند و مدل" and not raw_dict["brand_model_raw"]:
+                    log = (w.get("action_log") or {}).get("server_side_info") or {}
+                    brand = (log.get("info") or {}).get("jli") or {}
+                    values = (brand.get("brand_model") or {}).get("value") or []
+                    raw_dict["brand_model_raw"] = (
+                        values[0] if isinstance(values, list) and values
+                        else d.get("value", "")
+                    )
             elif w_t == "DESCRIPTION_ROW":
                 last_desc_title = d.get("text", "")
             elif w_t == "WRAPPER_ROW" and last_desc_title:
@@ -49,16 +80,31 @@ def extract_raw_cleaned_features(json_data):
         for widget in section.get("widgets", []):
             process_w(widget, section.get("section_name"))
 
+    # The captured SEO prices are numerically in toman despite the IRR label.
+    # Prefer displayed price and never turn an explicit negotiable price into a number.
+    if not raw_dict["price"]:
+        if "قیمت" in raw_dict:
+            raw_dict["price"] = _number(raw_dict["قیمت"], unit="تومان") or 0
+        else:
+            raw_dict["price"] = _number((schema.get("offers") or {}).get("price")) or 0
+
+    mileage = _number(raw_dict.get("کارکرد"), unit="کیلومتر")
+    if mileage is None:
+        odometer = schema.get("mileageFromOdometer") or {}
+        if odometer.get("unitCode") == "KMT":
+            # A schema-only zero can be a placeholder.
+            mileage = _number(odometer.get("value")) or None
+
     return {
         "title": raw_dict["title"],
-        "description": raw_dict["description"],
+        "description": raw_dict["description"] or schema.get("description") or "",
         "city": raw_dict["city"],
         "district": raw_dict["district"],
         "brand_model_raw": raw_dict["brand_model_raw"],
         "publish_date": extract_last_update(raw_dict.get("publish_date_raw")),
         "price": raw_dict["price"],
         
-        "mileage": clean_engine_volume(raw_dict.get("کارکرد")),
+        "mileage": mileage,
         "production_year": clean_year(raw_dict.get("مدل (سال تولید)")),
         "engine_volume": clean_engine_volume(raw_dict.get("حجم موتور")),
         
