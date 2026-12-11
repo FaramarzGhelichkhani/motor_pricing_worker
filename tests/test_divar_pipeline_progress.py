@@ -144,8 +144,10 @@ class PipelineProgressTests(unittest.TestCase):
         http.post.return_value.json.return_value = {"unexpected": []}
         output = io.StringIO()
         with patch("pipeline._00_crawler.get_crawler_session", return_value=http), \
-                redirect_stdout(output):
-            DivarEnterpriseCrawler(self.db, target_pages=1).run(force_new_cycle=True)
+                patch("pipeline._00_crawler.time.sleep"), redirect_stdout(output):
+            with self.assertRaisesRegex(RuntimeError, "six page failures"):
+                DivarEnterpriseCrawler(self.db, target_pages=1).run(force_new_cycle=True)
+        self.assertEqual(http.post.call_count, 6)
         self.assertIn("DIVAR_LIST_SCHEMA_SUSPECTED", output.getvalue())
 
     def test_health_warning_and_batch_summary(self):

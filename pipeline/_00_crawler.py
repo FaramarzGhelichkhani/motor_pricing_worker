@@ -154,6 +154,7 @@ class DivarEnterpriseCrawler:
                     if not isinstance(data, dict) or not isinstance(data.get("list_widgets"), list):
                         print(f"WARNING: DIVAR_LIST_SCHEMA_SUSPECTED page={pages_crawled + 1} "
                               "list_widgets missing or not a list", flush=True)
+                        raise RuntimeError("Unexpected Divar list schema")
                     tokens = list(dict.fromkeys(
                         w["data"]["token"] for w in data.get("list_widgets", [])
                         if w.get("widget_type") == "POST_ROW"

@@ -106,8 +106,10 @@ def extract_raw_cleaned_features(json_data, *, health=None):
         def present(value):
             return value is not None and (not isinstance(value, str) or bool(value.strip()))
 
+        offers = schema.get("offers")
         price_source = any(present(value) for value in (
-            we.get("price"), raw_dict.get("قیمت"), (schema.get("offers") or {}).get("price")
+            we.get("price"), raw_dict.get("قیمت"),
+            offers.get("price") if isinstance(offers, dict) else None
         ))
         missing = []
         if not price_source:
