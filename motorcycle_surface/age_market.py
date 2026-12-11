@@ -194,10 +194,10 @@ class AgeRatePredictor:
         self.model = model
         self.feature_columns = list(feature_columns)
 
-    def predict(self, frame):
+    def predict(self, frame, thread_count=-1):
         frame = frame.reset_index(drop=True).copy()
         predicted = np.asarray(
-            self.model.predict(frame[self.feature_columns]), dtype=float
+            self.model.predict(frame[self.feature_columns], thread_count=thread_count), dtype=float
         )
         # Keep the same caps and mixing as the evaluated direct-rate candidate.
         predicted = np.clip(predicted, -0.035, 0.22)
