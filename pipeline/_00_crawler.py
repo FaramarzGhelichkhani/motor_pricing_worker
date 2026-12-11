@@ -6,6 +6,8 @@ import traceback
 import jdatetime
 from datetime import datetime
 from sqlalchemy.orm import Session
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from core.models import RawListing, CrawlerState
 from core.network import get_crawler_session 
 from typing import Optional, Dict, Any
@@ -99,94 +101,107 @@ class DivarEnterpriseCrawler:
             print(f"Error fetching detail for {token}: {str(e)}")
             return None
 
-    def save_raw_data(self, token, raw_json_dict, cycle_id):
-        """ذخیره دیتای خام با ORM"""
-        if not raw_json_dict: return
-            
-        new_listing = RawListing(
-            token=token,
-            raw_json=json.dumps(raw_json_dict, ensure_ascii=False),
-            is_processed=0,
-        )
-        self.db.merge(new_listing) 
+    def _existing_tokens(self, tokens):
+        existing = {
+            row[0] for row in self.db.query(RawListing.token)
+            .filter(RawListing.token.in_(tokens)).all()
+        }
         self.db.commit()
+        return existing
+
+    def save_raw_batch(self, records):
+        """Commit a small batch without overwriting existing tokens."""
+        if not records:
+            return 0
+        dialect = self.db.get_bind().dialect.name
+        insert = {"postgresql": pg_insert, "sqlite": sqlite_insert}[dialect]
+        stmt = insert(RawListing).values([
+            {"token": token, "raw_json": json.dumps(raw, ensure_ascii=False),
+             "is_processed": 0}
+            for token, raw in records
+        ]).on_conflict_do_nothing(index_elements=["token"])
+        result = self.db.execute(stmt)
+        count = result.rowcount
+        self.db.commit()
+        return count
+
+    def save_raw_data(self, token, raw_json_dict, cycle_id):
+        if raw_json_dict:
+            return self.save_raw_batch([(token, raw_json_dict)])
+        return 0
 
     def run(self, force_new_cycle=False):
         pages_crawled, saved_payload, cycle_id = self._get_or_create_state(force_new_cycle)
-        print(f"🚀 Crawler Active | Cycle: {cycle_id} | Progress: {pages_crawled}/{self.target_pages} pages.")
-        while pages_crawled < self.target_pages:
-            request_payload = {
-                "city_ids": ["1"],
-                "search_data": {
-                    "form_data": {
-                        "data": {
-                            "category": {"str": {"value": "motorcycles"}}
-                        }
-                    }
+        print(f"Crawler Active | Cycle: {cycle_id} | Progress: {pages_crawled}/{self.target_pages}")
+        retry_delays = (30, 30, 120, 60, 60)
+        max_attempts = len(retry_delays) + 1
+        consecutive_errors = 0
+        try:
+            while pages_crawled < self.target_pages:
+                payload = {
+                    "city_ids": ["1"],
+                    "search_data": {"form_data": {"data": {
+                        "category": {"str": {"value": "motorcycles"}}
+                    }}},
                 }
-            }
-            
-            if saved_payload:
-                request_payload["pagination_data"] = saved_payload
-
-            try:
-                resp = self.session.post(self.search_url, json=request_payload, headers=self._get_headers(), timeout=15)
-                
-                if resp.status_code != 200:
-                    print(f"Failed to fetch list. HTTP {resp.status_code}. Retrying in 30s...")
-                    time.sleep(30)
-                    continue
-
-                data = resp.json()
-                widgets = data.get("list_widgets", [])
-                tokens = [w["data"]["token"] for w in widgets if w.get("widget_type") == "POST_ROW"]
-
-                if not tokens:
-                    print("No tokens found. Reached end of category.")
-                    break
-
-                print(f"Processing Page {pages_crawled + 1} | Found {len(tokens)} ads.")
-                
-                new_ads_count = 0
-                for token in tokens:
-                    if self._is_token_crawled(token):
-                        continue
-                        
-                    raw_data = self.fetch_raw_detail(token)
-                    if raw_data:
-                        self.save_raw_data(token, raw_data, cycle_id)
-                        new_ads_count += 1
-                        
-                    time.sleep(random.uniform(1.2, 2.8)) 
-                
-                print(f"Saved {new_ads_count} new raw listings.")
-
-                pagination_data = data.get("pagination", {}).get("data")
-                if not pagination_data:
-                    print("No more pagination data available.")
-                    break
-                    
-                pages_crawled += 1
-                saved_payload = pagination_data
-                self._update_state(pages_crawled, saved_payload)
-                
-                time.sleep(random.uniform(3.0, 5.0))
-
-            except Exception as e:
-                print(f"Critical error during crawl loop: {str(e)}")
-                traceback.print_exc()
-                
-                # رفع مشکل PendingRollbackError و پاکسازی وضعیت تراکنش خراب
+                if saved_payload:
+                    payload["pagination_data"] = saved_payload
                 try:
+                    resp = self.session.post(self.search_url, json=payload,
+                                             headers=self._get_headers(), timeout=15)
+                    resp.raise_for_status()
+                    data = resp.json()
+                    if not isinstance(data, dict) or not isinstance(data.get("list_widgets"), list):
+                        print(f"WARNING: DIVAR_LIST_SCHEMA_SUSPECTED page={pages_crawled + 1} "
+                              "list_widgets missing or not a list", flush=True)
+                        raise RuntimeError("Unexpected Divar list schema")
+                    tokens = list(dict.fromkeys(
+                        w["data"]["token"] for w in data.get("list_widgets", [])
+                        if w.get("widget_type") == "POST_ROW"
+                    ))
+                    if not tokens:
+                        print("No tokens found. Reached end of category.")
+                        break
+                    existing = self._existing_tokens(tokens)
+                    new_ads_count = 0
+                    records = []
+                    print(f"Processing Page {pages_crawled + 1} | Found {len(tokens)} ads.")
+                    for token in tokens:
+                        if token in existing:
+                            continue
+                        raw = self.fetch_raw_detail(token)
+                        if raw:
+                            records.append((token, raw))
+                            if len(records) >= 5:
+                                new_ads_count += self.save_raw_batch(records)
+                                records.clear()
+                        time.sleep(random.uniform(1.2, 2.8))
+                    new_ads_count += self.save_raw_batch(records)
+                    print(f"Saved {new_ads_count} new raw listings.")
+                    pagination_data = data.get("pagination", {}).get("data")
+                    if not pagination_data:
+                        break
+                    if pagination_data == saved_payload:
+                        raise RuntimeError("Pagination did not advance")
+                    self._update_state(pages_crawled + 1, pagination_data)
+                    pages_crawled += 1
+                    saved_payload = pagination_data
+                    consecutive_errors = 0
+                    time.sleep(random.uniform(3.0, 5.0))
+                except Exception as exc:
                     self.db.rollback()
-                except Exception as rollback_err:
-                    print(f"Rollback failed: {str(rollback_err)}")
-                    
-                print("Sleeping for 2 minutes before retry...")
-                time.sleep(120)
+                    consecutive_errors += 1
+                    print(f"Crawl page failure {consecutive_errors}/{max_attempts}: {exc}")
+                    if consecutive_errors >= max_attempts:
+                        raise RuntimeError("Crawl stopped after six page failures") from exc
+                    delay = retry_delays[consecutive_errors - 1]
+                    print(f"Retrying page {pages_crawled + 1} in {delay}s", flush=True)
+                    time.sleep(delay)
+            self._reset_state()
+            print(f"Crawl mission (Cycle: {cycle_id}) completed successfully.")
+        finally:
+            self.session.close()
 
-        print(f"Crawl mission (Cycle: {cycle_id}) completed successfully.")
-        self._reset_state()
 
 class BamaZeroPriceCrawler:
     def __init__(self):
