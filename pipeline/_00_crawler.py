@@ -133,6 +133,8 @@ class DivarEnterpriseCrawler:
     def run(self, force_new_cycle=False):
         pages_crawled, saved_payload, cycle_id = self._get_or_create_state(force_new_cycle)
         print(f"Crawler Active | Cycle: {cycle_id} | Progress: {pages_crawled}/{self.target_pages}")
+        retry_delays = (30, 30, 120, 60, 60)
+        max_attempts = len(retry_delays) + 1
         consecutive_errors = 0
         try:
             while pages_crawled < self.target_pages:
@@ -149,6 +151,9 @@ class DivarEnterpriseCrawler:
                                              headers=self._get_headers(), timeout=15)
                     resp.raise_for_status()
                     data = resp.json()
+                    if not isinstance(data, dict) or not isinstance(data.get("list_widgets"), list):
+                        print(f"WARNING: DIVAR_LIST_SCHEMA_SUSPECTED page={pages_crawled + 1} "
+                              "list_widgets missing or not a list", flush=True)
                     tokens = list(dict.fromkeys(
                         w["data"]["token"] for w in data.get("list_widgets", [])
                         if w.get("widget_type") == "POST_ROW"
@@ -185,10 +190,12 @@ class DivarEnterpriseCrawler:
                 except Exception as exc:
                     self.db.rollback()
                     consecutive_errors += 1
-                    print(f"Crawl page failure {consecutive_errors}/3: {exc}")
-                    if consecutive_errors >= 3:
-                        raise RuntimeError("Crawl stopped after three page failures") from exc
-                    time.sleep(30)
+                    print(f"Crawl page failure {consecutive_errors}/{max_attempts}: {exc}")
+                    if consecutive_errors >= max_attempts:
+                        raise RuntimeError("Crawl stopped after six page failures") from exc
+                    delay = retry_delays[consecutive_errors - 1]
+                    print(f"Retrying page {pages_crawled + 1} in {delay}s", flush=True)
+                    time.sleep(delay)
             self._reset_state()
             print(f"Crawl mission (Cycle: {cycle_id}) completed successfully.")
         finally:

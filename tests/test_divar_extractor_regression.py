@@ -72,6 +72,27 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual((f["price"], f["city"], f["brand_model_raw"]),
                          (285000000, "تهران", "یاماها ایروکس 155"))
 
+    def test_health_missing_fields_and_unchanged_features(self):
+        d = fixture()
+        del d["seo"]
+        del d["city"]
+        d["sections"][0]["widgets"] = []
+        health = {}
+        raw = json.dumps(d, ensure_ascii=False)
+        self.assertEqual(extract(raw, health=health), extract(raw))
+        self.assertEqual(set(health["missing"]),
+                         {"price_source", "city", "brand_model_raw", "mileage", "production_year"})
+        self.assertEqual(health["json_keys"], ["sections", "share"])
+
+    def test_health_negotiable_and_missing_district_are_not_schema_warnings(self):
+        d = fixture(price="توافقی", mileage="۰")
+        del d["seo"]["web_info"]["district_persian"]
+        health = {}
+        f = extract(json.dumps(d, ensure_ascii=False), health=health)
+        self.assertEqual((f["price"], f["mileage"], f["district"]), (0, 0, ""))
+        self.assertEqual(health["missing"], [])
+        self.assertEqual(validate_pre_conditions(f), (False, "INVALID_PRICE_RANGE"))
+
     def test_arabic_digits(self):
         self.assertEqual(self.features(fixture(price="\u200f٢٨٥٬٠٠٠٬٠٠٠ تومان"))["price"], 285000000)
 

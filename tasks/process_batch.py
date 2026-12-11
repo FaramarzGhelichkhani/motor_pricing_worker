@@ -1,3 +1,4 @@
+from collections import Counter
 from sqlalchemy.orm import Session
 from core.models import RawListing, ProcessedListing
 from pipeline import extract_raw_cleaned_features
@@ -16,11 +17,28 @@ def run_processing_cycle(db: Session, batch_size: int = 30):
     rejected_count = 0
     batch_payloads = []
     features_map = {}
+    extraction_health = Counter()
 
     # فاز 1: پردازش محلی (پایتون)
     for raw in raw_ads:
         try:
-            features = extract_raw_cleaned_features(raw.raw_json)
+            health = {}
+            try:
+                features = extract_raw_cleaned_features(raw.raw_json, health=health)
+            except Exception as exc:
+                extraction_health["extraction_errors"] += 1
+                extraction_health["schema_warnings"] += 1
+                print(f"WARNING: DIVAR_SCHEMA_SUSPECTED token={raw.token} "
+                      f"error_type={type(exc).__name__} "
+                      f"json_keys={health.get('json_keys', [])}", flush=True)
+                raise
+            missing = health.get("missing", [])
+            if missing:
+                extraction_health.update(missing)
+                extraction_health["schema_warnings"] += 1
+                print(f"WARNING: DIVAR_SCHEMA_SUSPECTED token={raw.token} "
+                      f"missing={','.join(missing)} "
+                      f"json_keys={health.get('json_keys', [])}", flush=True)
 
             is_valid, reject_reason = validate_pre_conditions(features)
             if not is_valid:
@@ -44,6 +62,10 @@ def run_processing_cycle(db: Session, batch_size: int = 30):
 
     # فاز 2: هوش مصنوعی
     print(f"Batch selected={len(raw_ads)} locally_rejected={rejected_count} Gemini_candidates={len(batch_payloads)}")
+    fields = ("extraction_errors", "price_source", "city", "brand_model_raw",
+              "mileage", "title", "production_year", "schema_warnings")
+    print("EXTRACTION HEALTH: " + f"selected={len(raw_ads)} " +
+          " ".join(f"{key}={extraction_health[key]}" for key in fields), flush=True)
     if not batch_payloads:
         return rejected_count
     db.rollback()

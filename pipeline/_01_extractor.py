@@ -20,8 +20,14 @@ def _number(value, unit=None):
     return int(value.replace(",", "").replace("٬", ""))
 
 
-def extract_raw_cleaned_features(json_data):
+def extract_raw_cleaned_features(json_data, *, health=None):
+    """Extract features; optional diagnostics never become database fields."""
+    if health is not None:
+        health.clear()
     json_data = json.loads(json_data)
+    if health is not None:
+        health["json_keys"] = sorted(json_data)[:30] if isinstance(json_data, dict) else []
+        health["json_type"] = type(json_data).__name__
     we = json_data.get("webengage") or {}
     seo = json_data.get("seo") or {}
     schema = seo.get("post_seo_schema") or {}
@@ -94,6 +100,29 @@ def extract_raw_cleaned_features(json_data):
         if odometer.get("unitCode") == "KMT":
             # A schema-only zero can be a placeholder.
             mileage = _number(odometer.get("value")) or None
+
+    if health is not None:
+        # Distinguish an absent price source from an explicit negotiable/zero price.
+        def present(value):
+            return value is not None and (not isinstance(value, str) or bool(value.strip()))
+
+        price_source = any(present(value) for value in (
+            we.get("price"), raw_dict.get("قیمت"), (schema.get("offers") or {}).get("price")
+        ))
+        missing = []
+        if not price_source:
+            missing.append("price_source")
+        if not present(raw_dict["city"]):
+            missing.append("city")
+        if not present(raw_dict["brand_model_raw"]):
+            missing.append("brand_model_raw")
+        if mileage is None:
+            missing.append("mileage")
+        if not present(raw_dict["title"]):
+            missing.append("title")
+        if clean_year(raw_dict.get("مدل (سال تولید)")) is None:
+            missing.append("production_year")
+        health["missing"] = missing
 
     return {
         "title": raw_dict["title"],

@@ -1,5 +1,8 @@
 """SQLite integration tests; all network operations are mocked."""
 import importlib
+import io
+from contextlib import redirect_stdout
+from unittest.mock import call
 import json
 import unittest
 from types import SimpleNamespace
@@ -111,17 +114,56 @@ class PipelineProgressTests(unittest.TestCase):
         self.assertEqual(self.db.query(RawListing).count(), 7)
         http.close.assert_called_once()
 
-    def test_crawler_stops_after_three_list_failures(self):
+    def test_crawler_stops_after_six_list_failures(self):
         http = Mock()
         http.post.side_effect = RuntimeError("offline")
         with patch("pipeline._00_crawler.get_crawler_session", return_value=http), \
-                patch("pipeline._00_crawler.time.sleep"):
+                patch("pipeline._00_crawler.time.sleep") as sleep:
             crawler = DivarEnterpriseCrawler(self.db, target_pages=1)
-            with self.assertRaisesRegex(RuntimeError, "three page failures"):
+            with self.assertRaisesRegex(RuntimeError, "six page failures"):
                 crawler.run(force_new_cycle=True)
-        self.assertEqual(http.post.call_count, 3)
+        self.assertEqual(http.post.call_count, 6)
+        self.assertEqual(sleep.call_args_list, [call(30), call(30), call(120), call(60), call(60)])
         http.close.assert_called_once()
         self.assertEqual(self.db.query(RawListing).count(), 0)
+
+
+    def test_crawler_recovers_on_fourth_attempt(self):
+        http = Mock()
+        response = Mock()
+        response.json.return_value = {"list_widgets": [], "pagination": {}}
+        http.post.side_effect = [RuntimeError("offline")] * 3 + [response]
+        with patch("pipeline._00_crawler.get_crawler_session", return_value=http), \
+                patch("pipeline._00_crawler.time.sleep") as sleep:
+            DivarEnterpriseCrawler(self.db, target_pages=1).run(force_new_cycle=True)
+        self.assertEqual(http.post.call_count, 4)
+        self.assertEqual(sleep.call_args_list, [call(30), call(30), call(120)])
+
+    def test_crawler_logs_missing_list_schema(self):
+        http = Mock()
+        http.post.return_value.json.return_value = {"unexpected": []}
+        output = io.StringIO()
+        with patch("pipeline._00_crawler.get_crawler_session", return_value=http), \
+                redirect_stdout(output):
+            DivarEnterpriseCrawler(self.db, target_pages=1).run(force_new_cycle=True)
+        self.assertIn("DIVAR_LIST_SCHEMA_SUSPECTED", output.getvalue())
+
+    def test_health_warning_and_batch_summary(self):
+        self.add_raw("changed", {"share": {"title": "test"}, "unexpected": "secret-contact"})
+        self.add_raw("bad_shape", ["not", "an", "object"])
+        processor = self.processor()
+        output = io.StringIO()
+        with patch.object(processor, "ai_client") as ai, redirect_stdout(output):
+            self.assertEqual(processor.run_processing_cycle(self.db), 1)
+            ai.analyze_batch.assert_not_called()
+        log = output.getvalue()
+        self.assertIn("DIVAR_SCHEMA_SUSPECTED token=changed", log)
+        self.assertIn("DIVAR_SCHEMA_SUSPECTED token=bad_shape", log)
+        self.assertIn("extraction_errors=1", log)
+        self.assertIn("price_source=1", log)
+        self.assertIn("schema_warnings=2", log)
+        self.assertNotIn("secret-contact", log)
+        self.assertEqual(self.db.get(RawListing, "bad_shape").is_processed, 0)
 
 
 if __name__ == "__main__":
