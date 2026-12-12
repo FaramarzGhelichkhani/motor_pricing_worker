@@ -570,6 +570,85 @@ class TrackingCases:
                 observation.record_detail("x", payload)
                 self.assertEqual(observation.result()["complete"], payload in valid)
 
+    def test_malformed_nested_detail_persists_partial_without_extra_http(self):
+        # Both independent-review reproductions, plus a healthy control.
+        from pipeline._01_extractor import extract_raw_cleaned_features
+        cases = (
+            ({"seo": {"post_seo_schema": {"model": "fixture"}}, "sections": [None]}, False),
+            ({"seo": {"post_seo_schema": {"model": "fixture", "offers": ["invalid"]}}}, False),
+            (fixture(), True),
+        )
+        for i, (payload, complete) in enumerate(cases):
+            with self.subTest(case=i):
+                context = self.context()
+                token = f"nested-review-{i}"
+                http = Mock()
+                http.post.return_value.json.return_value = {
+                    "list_widgets": [{"widget_type": "POST_ROW", "data": {"token": token}}],
+                    "pagination": {"data": {"page": 2}},
+                }
+                http.get.return_value.status_code = 200
+                http.get.return_value.json.return_value = payload
+                with patch("pipeline._00_crawler.time.sleep"):
+                    result = self.crawler(context, http).run(force_new_cycle=True)
+                self.assertEqual(result["complete"], complete)
+                tracking.mark_crawl_complete(self.db, context, result)
+                self.assertEqual((http.post.call_count, http.get.call_count), (1, 1))
+                # Read committed state from a different session.
+                with Session(self.engine) as reader:
+                    run = reader.execute(select(runs).where(
+                        runs.c.run_id == context.run_id)).mappings().one()
+                    raw = reader.get(RawListing, token)
+                    self.assertEqual(raw.raw_json, json.dumps(payload, ensure_ascii=False))
+                    self.assertEqual(raw.is_processed, 0)
+                    self.assertEqual(run["crawl_status"], "COMPLETE" if complete else "PARTIAL")
+                    self.assertEqual(run["run_status"], "RUNNING" if complete else "PARTIAL")
+                    self.assertEqual(run["evaluation_status"], "BLOCKED")
+                    self.assertEqual(run["metrics"]["complete"], complete)
+                    self.assertEqual(run["metrics"]["schema_failures"], 0 if complete else 1)
+                    self.assertEqual(run["metrics"]["inserted_tokens"], 1)
+                    self.assertEqual(reader.execute(select(members.c.token).where(
+                        members.c.run_id == context.run_id)).scalar_one(), token)
+                    # Prove the original extraction failure without changing the extractor.
+                    if complete:
+                        self.assertTrue(extract_raw_cleaned_features(raw.raw_json)["brand_model_raw"])
+                    else:
+                        with self.assertRaises(AttributeError):
+                            extract_raw_cleaned_features(raw.raw_json)
+
+    def test_known_nested_shapes_checked_before_positive_evidence(self):
+        # A valid model must not mask a malformed consumed container.
+        base = {"seo": {"post_seo_schema": {"model": "fixture"}}}
+        for extra in (
+                {"sections": None}, {"sections": [None]}, {"sections": [{"widgets": None}]},
+                {"sections": [{"widgets": [None]}]}, {"share": None}, {"city": ["bad"]},
+                {"seo": {"post_seo_schema": {"model": "fixture", "offers": ["bad"]}}},
+                {"seo": {"post_seo_schema": {"model": "fixture", "mileageFromOdometer": "bad"}}},
+                {"seo": {"post_seo_schema": {"model": "fixture"}, "web_info": ["bad"]}},
+                {"sections": [{"section_name": "LIST_DATA", "widgets": [
+                    {"widget_type": "GROUP_INFO_ROW", "data": {"items": [None]}}]}]},
+                {"sections": [{"section_name": "LIST_DATA", "widgets": [
+                    {"widget_type": "WRAPPER_ROW", "data": {"chip_list": {"chips": [None]}}}]}]},
+                {"sections": [{"section_name": "LIST_DATA", "widgets": [
+                    {"widget_type": "SELECTOR_ROW", "data": {"action": {"payload": {
+                        "modal_page": {"widget_list": [None]}}}}}]}]},
+                {"sections": [{"section_name": "TITLE", "widgets": [
+                    {"widget_type": "EXPANDABLE_SECTION", "data": {"widget_list": [None]}}]}]},
+        ):
+            with self.subTest(extra=extra):
+                self.assertFalse(tracking._detail_has_evidence(dict(base, **extra)))
+        # Missing optional fields, tolerated null maps, and unknown fields
+        # are not schema failures when positive evidence exists.
+        for payload in (
+                base, fixture(), dict(base, sections=[], webengage=None, city=None),
+                {"seo": {"post_seo_schema": {"model": "fixture", "offers": None,
+                                             "mileageFromOdometer": None}, "web_info": None}},
+                dict(base, unknown={"anything": [None]}, sections=[
+                    {"section_name": "OTHER", "widgets": [{"widget_type": "UNKNOWN", "data": None}]}]),
+        ):
+            with self.subTest(payload=payload):
+                self.assertTrue(tracking._detail_has_evidence(payload))
+
     def test_pagination_matrix_preserves_http_behavior(self):
         # Even with a valid detail, empty cursor is not verified terminal evidence.
         for i, pagination in enumerate(({}, {"data": None}, {"data": {}}, {"data": []})):

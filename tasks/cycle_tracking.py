@@ -414,14 +414,118 @@ def _has_value(value):
             or (isinstance(value, (int, float)) and not isinstance(value, bool)))
 
 
-def _detail_has_evidence(raw):
-    """Diagnostic only, based on the paths read by the existing extractor."""
+def _optional_object(parent, key, *, nullable=False):
+    """Missing keys are allowed; explicit null only where supported."""
+    return (key not in parent or isinstance(parent[key], dict)
+            or (nullable and parent[key] is None))
+
+
+def _optional_objects(parent, key):
+    """An existing collection must be a list of objects, not null/scalars."""
+    return key not in parent or (
+        isinstance(parent[key], list) and all(isinstance(item, dict) for item in parent[key])
+    )
+
+
+def _detail_structure_valid(raw):
+    """Validate known consumed container shapes before considering evidence.
+
+    No feature extraction, business validation, or required optional fields.
+    Ignore unknown fields and widget types. Nullable mappings match the
+    existing extractor's null-tolerant paths; direct .get/iteration paths
+    require their expected container when present.
+    """
     if not isinstance(raw, dict):
         return False
-    # Malformed known containers cannot establish trustworthy detail evidence.
-    for key, kind in (("seo", dict), ("webengage", dict), ("sections", list)):
-        if raw.get(key) is not None and not isinstance(raw[key], kind):
+    if not all(_optional_object(raw, key, nullable=True)
+               for key in ("seo", "webengage", "city")):
+        return False
+    if not _optional_object(raw, "share") or not _optional_objects(raw, "sections"):
+        return False
+    seo = _mapping(raw.get("seo"))
+    if not all(_optional_object(seo, key, nullable=True)
+               for key in ("post_seo_schema", "web_info")):
+        return False
+    schema = _mapping(seo.get("post_seo_schema"))
+    if not all(_optional_object(schema, key, nullable=True)
+               for key in ("web_info", "offers", "mileageFromOdometer")):
+        return False
+
+    # Inspect the known widget containers, including nested selector modals.
+    # An explicit stack avoids recursion in this diagnostic.
+    stack = []
+    for section in raw.get("sections", []):
+        if not _optional_objects(section, "widgets"):
             return False
+        stack.extend((section.get("section_name"), w) for w in section.get("widgets", []))
+    while stack:
+        section_name, widget = stack.pop()
+        kind = widget.get("widget_type")
+        if section_name == "TITLE" and kind == "EXPANDABLE_SECTION":
+            if not _optional_object(widget, "data"):
+                return False
+            data = widget.get("data", {})
+            if not _optional_objects(data, "widget_list"):
+                return False
+            for inner in data.get("widget_list", []):
+                if inner.get("widget_type") == "DESCRIPTION_ROW":
+                    if not _optional_object(inner, "data"):
+                        return False
+                    value = inner.get("data", {}).get("text")
+                    if value is not None and not isinstance(value, str):
+                        return False
+        elif section_name == "DESCRIPTION" and kind == "DESCRIPTION_ROW":
+            if not _optional_object(widget, "data"):
+                return False
+        elif section_name == "LIST_DATA" and kind in (
+                "GROUP_INFO_ROW", "UNEXPANDABLE_ROW", "DESCRIPTION_ROW",
+                "WRAPPER_ROW", "SELECTOR_ROW"):
+            if not _optional_object(widget, "data"):
+                return False
+            data = widget.get("data", {})
+            if kind == "GROUP_INFO_ROW":
+                if not _optional_objects(data, "items"):
+                    return False
+                if any(isinstance(item.get("title"), (dict, list))
+                       for item in data.get("items", [])):
+                    return False
+            elif kind == "UNEXPANDABLE_ROW":
+                if isinstance(data.get("title"), (dict, list)):
+                    return False
+                # Known optional action-log identity path.
+                node = widget
+                for key in ("action_log", "server_side_info", "info", "jli", "brand_model"):
+                    if not _optional_object(node, key, nullable=True):
+                        return False
+                    node = _mapping(node.get(key))
+            elif kind == "DESCRIPTION_ROW":
+                if isinstance(data.get("text"), (dict, list)):
+                    return False
+            elif kind == "WRAPPER_ROW":
+                if not _optional_object(data, "chip_list"):
+                    return False
+                chip_list = data.get("chip_list", {})
+                if not _optional_objects(chip_list, "chips"):
+                    return False
+                if any(not isinstance(chip.get("text", ""), str)
+                       for chip in chip_list.get("chips", [])):
+                    return False
+            elif kind == "SELECTOR_ROW":
+                node = data
+                for key in ("action", "payload", "modal_page"):
+                    if not _optional_object(node, key, nullable=(key == "modal_page")):
+                        return False
+                    node = _mapping(node.get(key))
+                if not _optional_objects(node, "widget_list"):
+                    return False
+                stack.extend(("LIST_DATA", w) for w in node.get("widget_list", []))
+    return True
+
+
+def _detail_has_evidence(raw):
+    """Diagnostic only; validate all known shapes before accepting evidence."""
+    if not _detail_structure_valid(raw):
+        return False
     schema = _mapping(_mapping(raw.get("seo")).get("post_seo_schema"))
     if any(_has_value(schema.get(key)) for key in ("model", "description")):
         return True
