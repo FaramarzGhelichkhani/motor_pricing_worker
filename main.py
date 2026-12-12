@@ -8,7 +8,7 @@ import time
 import schedule
 
 
-def job_crawl_and_process():
+def job_crawl_and_process(tracking_ids=None):
     """وظیفه 1: کرال کردن و سپس پردازش آنی (ساعات 9,20، 15 و 00)"""
     from core.database import get_db
     from core.config import BATCH_SIZE, TARGET_PAGE
@@ -21,11 +21,36 @@ def job_crawl_and_process():
     db_gen = get_db()
     db = next(db_gen)
     
+    context = None
     try:
         # 1. اجرای کرالر
         print("start to crawl")
-        crawler = DivarEnterpriseCrawler(db=db, target_pages=TARGET_PAGE)
-        crawler.run(force_new_cycle=True)
+        if tracking_ids is not None:
+            from tasks.cycle_tracking import start_crawl, mark_crawl_complete, mark_crawl_failed
+            context = start_crawl(db, *tracking_ids)
+            crawler = DivarEnterpriseCrawler(db=db, target_pages=TARGET_PAGE, run_context=context)
+            try:
+                result = crawler.run(force_new_cycle=True)
+            except Exception:
+                try:
+                    mark_crawl_failed(db, context, crawler.observation.result())
+                except Exception:
+                    print("TRACKING: crawl failure marker unavailable", flush=True)
+                raise
+            try:
+                mark_crawl_complete(db, context, result)
+            except Exception:
+                # The crawl has already ended. Do not retry its network calls.
+                # Preserve the ordinary queue processor; no verified marker means
+                # no tracked success in Phase 1B.
+                print("TRACKING: crawl completion marker unavailable; processor only", flush=True)
+                try:
+                    mark_crawl_failed(db, context, crawler.observation.result())
+                except Exception:
+                    print("TRACKING: crawl failure marker unavailable", flush=True)
+        else:
+            crawler = DivarEnterpriseCrawler(db=db, target_pages=TARGET_PAGE)
+            crawler.run(force_new_cycle=True)
         
         print("🧠 Crawler finished. Starting AI Processor immediately...")
 
@@ -70,12 +95,26 @@ def enabled(name):
     return os.getenv(name, "true").strip().lower() in ("1", "true", "yes")
 
 
-def run_child_job(name):
+def run_child_job(name, tracking_ids=None, without_tracking=False):
     # Imports happen only inside the child, never in the long-lived scheduler.
     if not enabled("WORKER_SCHEDULER_ENABLED"):
         raise SystemExit("Worker scheduler disabled; job execution refused.")
     if name == "crawl_and_process":
-        job_crawl_and_process()
+        if tracking_ids is None and not without_tracking and run_tracking_enabled():
+            from tasks.cycle_tracking import prepare_run, TrackingUnavailable
+            try:
+                context = prepare_run()
+                tracking_ids = (context.run_id, context.attempt_id)
+            except TrackingUnavailable:
+                print("TRACKING: manual registration unavailable; legacy only", flush=True)
+            except Exception:
+                raise SystemExit("TRACKING: manual registration could not be verified") from None
+        if tracking_ids is None:
+            job_crawl_and_process()
+        else:
+            if not run_tracking_enabled():
+                raise SystemExit("Tracking context supplied while tracking disabled")
+            job_crawl_and_process(tracking_ids)
     elif name == "zero_prices":
         from tasks.zero_prices_task import sync_zero_prices_task
         sync_zero_prices_task()
@@ -92,7 +131,12 @@ def run_child_job(name):
         raise SystemExit(f"Unknown Worker job: {name}")
 
 
-def run_scheduled_job(name):
+def run_tracking_enabled():
+    # New flags default OFF. Do not use enabled(), whose default is true.
+    return os.getenv("WORKER_RUN_TRACKING_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+
+
+def run_scheduled_job(name, scheduled_slot=None):
     if not enabled("WORKER_SCHEDULER_ENABLED"):
         return
     env = dict(os.environ)
@@ -106,6 +150,28 @@ def run_scheduled_job(name):
         command = [sys.executable, "-u", "-m", "tasks.estimator_runner", "--publish"]
     else:
         command = [sys.executable, "-u", os.path.abspath(__file__), "--run-job", name]
+    context = None
+    if name == "crawl_and_process" and scheduled_slot is False:
+        command.append("--without-tracking")
+    elif name == "crawl_and_process" and run_tracking_enabled():
+        from tasks.cycle_tracking import prepare_run, DuplicateSlot, TrackingUnavailable, TrackingAbort
+        try:
+            context = prepare_run(scheduled_slot)
+        except DuplicateSlot:
+            print("TRACKING: duplicate scheduled slot; skipped", flush=True)
+            return
+        except TrackingUnavailable:
+            print("TRACKING: registration unavailable; legacy only", flush=True)
+            command.append("--without-tracking")
+        except TrackingAbort:
+            print("TRACKING: registration outcome unknown; not spawning", flush=True)
+            return
+        except Exception:
+            print("TRACKING: registration could not be verified; not spawning", flush=True)
+            return
+        if context is not None:
+            command.extend(["--tracking-run", str(context.run_id),
+                            "--tracking-attempt", str(context.attempt_id)])
     print(f"Starting isolated Worker job: {name}", flush=True)
     try:
         # Keep the original blocking/serial scheduling semantics.
@@ -113,15 +179,55 @@ def run_scheduled_job(name):
         print(f"Worker job exited successfully: {name}", flush=True)
     except (subprocess.CalledProcessError, OSError) as exc:
         print(f"Worker job process failed: {name}: {exc}", flush=True)
+        if context is not None:
+            from tasks.cycle_tracking import mark_spawn_failed
+            try:
+                mark_spawn_failed(context, "SPAWN_FAILED" if isinstance(exc, OSError)
+                                  else "CHILD_EXIT_BEFORE_CRAWL")
+            except Exception:
+                # The child may already have started. Never overwrite its outcome.
+                print("TRACKING: spawn failure marker not applicable or unavailable", flush=True)
 
 
 def job_train_and_transfer():
     run_scheduled_job("estimator")
 
 
+def register_crawl_job(at):
+    job = schedule.every().day.at(at)
+
+    def callback():
+        if not run_tracking_enabled():
+            return run_scheduled_job("crawl_and_process")
+        from zoneinfo import ZoneInfo
+        # schedule 1.2.2 stores next_run as naive *system-local* time.
+        # It is still the due slot when Job.run invokes the callback.
+        try:
+            due = job.next_run.astimezone(ZoneInfo("Asia/Tehran"))
+        except (ValueError, KeyError, AttributeError):
+            print("TRACKING: due slot unavailable; legacy only", flush=True)
+            return run_legacy_crawl_job()
+        if due.strftime("%H:%M") != at:
+            # No invented timestamp if the runtime timezone disagrees.
+            print("TRACKING: scheduler timezone mismatch; legacy only", flush=True)
+            return run_legacy_crawl_job()
+        return run_scheduled_job("crawl_and_process", scheduled_slot=due)
+
+    job.do(callback)
+    return job
+
+
+def run_legacy_crawl_job():
+    # Keep the parent flag untouched; explicitly suppress tracking for this child.
+    return run_scheduled_job("crawl_and_process", scheduled_slot=False)
+
+
 def register_jobs():
     for at in ("09:00", "15:00", "20:30", "00:00"):
-        schedule.every().day.at(at).do(run_scheduled_job, "crawl_and_process")
+        if run_tracking_enabled():
+            register_crawl_job(at)
+        else:
+            schedule.every().day.at(at).do(run_scheduled_job, "crawl_and_process")
     schedule.every().day.at("22:30").do(run_scheduled_job, "zero_prices")
     schedule.every().day.at("23:00").do(run_scheduled_job, "factory_prices")
     schedule.every().day.at("23:30").do(run_scheduled_job, "dollar_price")
@@ -139,8 +245,18 @@ if __name__ == "__main__":
     from dotenv import load_dotenv
     load_dotenv()
 
-    if len(sys.argv) == 3 and sys.argv[1] == "--run-job":
-        run_child_job(sys.argv[2])
+    if len(sys.argv) >= 3 and sys.argv[1] == "--run-job":
+        name = sys.argv[2]
+        args = sys.argv[3:]
+        if not args:
+            run_child_job(name)
+        elif name == "crawl_and_process" and args == ["--without-tracking"]:
+            run_child_job(name, without_tracking=True)
+        elif (name == "crawl_and_process" and len(args) == 4 and
+              args[0] == "--tracking-run" and args[2] == "--tracking-attempt"):
+            run_child_job(name, tracking_ids=(args[1], args[3]))
+        else:
+            raise SystemExit("Invalid Worker job arguments")
         sys.exit(0)
     if len(sys.argv) != 1:
         raise SystemExit("Usage: main.py [--run-job NAME]")
