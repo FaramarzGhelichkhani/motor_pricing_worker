@@ -18,7 +18,7 @@ import pandas as pd
 from sqlalchemy import Integer
 from tasks import reference_cache as rc
 from tasks import update_processed_listings as task
-from test_reference_cache import fixture, SHA
+from test_reference_cache import fixture, SHA, KEY, directory_sync_fixture
 
 
 def inputs():
@@ -40,6 +40,8 @@ class CaptureTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.directory = Path(temp.name)
+        self.enterContext(directory_sync_fixture())
+        self.receipt = None
 
     def run_update(self, enabled, *, dry=False, fail_batch=False, fail_verify=False, fail_export=False, empty=False):
         target, identity, history = inputs()
@@ -79,14 +81,17 @@ class CaptureTests(unittest.TestCase):
         columns = [{'name': name, 'type': Integer()} for name in ('brand_model_raw', 'created_at',
                                                                     'publish_date', 'is_copy')]
         original_publish = rc.publish_bundle
-        def publish(directory, bundle):
+        def publish(directory, bundle, *, receipt_key):
             events.append('publish')
             if fail_export:
                 raise OSError('synthetic export failure')
-            return original_publish(directory, bundle)
+            result = original_publish(directory, bundle, receipt_key=receipt_key)
+            self.receipt = result[0]
+            return result
         with ExitStack() as stack:
             stack.enter_context(patch.dict(os.environ, {'WORKER_REFERENCE_EXPORT_ENABLED': str(enabled).lower(),
-                'WORKER_REFERENCE_CACHE_DIR': str(self.directory), 'WORKER_REFERENCE_SOURCE_COMMIT': SHA}))
+                'WORKER_REFERENCE_CACHE_DIR': str(self.directory), 'WORKER_REFERENCE_SOURCE_COMMIT': SHA,
+                'WORKER_REFERENCE_RECEIPT_KEY': KEY.hex()}))
             worker = stack.enter_context(patch.object(task, 'SessionLocal', return_value=db))
             site = stack.enter_context(patch.object(task, 'DjangoSession', return_value=django))
             stack.enter_context(patch.object(task, 'inspect', return_value=Mock(get_columns=Mock(return_value=columns))))
@@ -124,7 +129,7 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(off[2], ['commit', 'commit', 'verify'])
         self.assertEqual(on[2], ['commit', 'commit', 'verify', 'publish'])
         file, = self.directory.glob('*.json')
-        data = rc.load_bundle(self.directory, file.stem, expected_source_commit=SHA, expected_year=1405,
+        data = rc.load_bundle(self.directory, self.receipt, receipt_key=KEY, expected_source_commit=SHA, expected_year=1405,
                               min_cutoff=datetime.now(timezone.utc) - timedelta(minutes=5), max_age=timedelta(hours=1))
         self.assertEqual(data['identity_snapshot']['motorcycle_model_id'].tolist(), [7, 8])
         self.assertEqual(data['identity_snapshot']['is_original'].tolist(), [True, False])
@@ -174,11 +179,11 @@ class ScientificRoundtripTests(unittest.TestCase):
         pd.testing.assert_frame_equal(original, labeled)
         identity, _, _ = fixture()
         now = datetime.now(timezone.utc)
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, directory_sync_fixture():
             bundle = rc.make_bundle(identity, reference, registry, source_commit=SHA, cutoff=now,
                                     year=1405, manifest={'status': 'CANONICAL_UPDATE_VERIFIED'})
-            version, _ = rc.publish_bundle(directory, bundle)
-            loaded = rc.load_bundle(directory, version, expected_source_commit=SHA, expected_year=1405,
+            receipt, _ = rc.publish_bundle(directory, bundle, receipt_key=KEY)
+            loaded = rc.load_bundle(directory, receipt, receipt_key=KEY, expected_source_commit=SHA, expected_year=1405,
                                     min_cutoff=now, max_age=timedelta(hours=1))
             pd.testing.assert_frame_equal(predict_price_evidence(target, reference),
                                           predict_price_evidence(target, loaded['copy_price_reference']))
