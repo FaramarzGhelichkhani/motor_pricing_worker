@@ -38,6 +38,7 @@ def isolated_environment(inherited, postgres=False):
         "WORKER_RUN_TRACKING_ENABLED": "false",
         "WORKER_PROCESSING_TRACKING_ENABLED": "false",
         "DIVAR_HEALTH_MONITORING_ENABLED": "false",
+        "WORKER_REFERENCE_EXPORT_ENABLED": "false",
         "PHASE1A_ISOLATED_TEST": "1",
         "PHASE1A_POSTGRES_OPT_IN": "1" if postgres else "0",
         "PYTHON_DOTENV_DISABLED": "1",
@@ -68,6 +69,8 @@ def main():
         "tests/test_worker_processing_tracking.py", "tests/run_phase1a_tests.py",
         "tasks/extraction_health.py", "tests/test_extraction_health.py",
         "tests/test_extraction_health_integration.py",
+        "tasks/reference_cache.py", "tasks/update_processed_listings.py",
+        "tests/test_reference_cache.py", "tests/test_reference_capture.py",
     ):
         source = (root / relative).read_bytes()
         compile(source, relative, "exec")
@@ -132,6 +135,9 @@ def main():
                                       top_level_dir=str(root / "tests")))
         suite.addTests(loader.discover(str(root / "tests"),
                                       pattern="test_extraction_health*.py",
+                                      top_level_dir=str(root / "tests")))
+        suite.addTests(loader.discover(str(root / "tests"),
+                                      pattern="test_reference_*.py",
                                       top_level_dir=str(root / "tests")))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     pg_skips = sum("PostgreSQL" in str(test) for test, _ in result.skipped)
