@@ -58,6 +58,17 @@ def main():
     os.chdir(root)
     sys.path.insert(0, str(root))
     sys.dont_write_bytecode = True
+    # Parse every Phase 1A/1B entry point and affected test module before
+    # imports. Compile in memory only, even when running --baseline.
+    for relative in (
+        "main.py", "core/crawl_schedule.py", "core/operational_models.py",
+        "pipeline/_00_crawler.py", "tasks/cycle_tracking.py", "tasks/process_batch.py",
+        "tasks/processing_tracking.py", "tests/test_worker_run_tracking.py",
+        "tests/test_worker_processing_tracking.py", "tests/run_phase1a_tests.py",
+    ):
+        source = (root / relative).read_bytes()
+        compile(source, relative, "exec")
+    print("Tracking syntax preflight: PASS")
     clean = isolated_environment(os.environ, args.postgres)
     os.environ.clear()
     os.environ.update(clean)

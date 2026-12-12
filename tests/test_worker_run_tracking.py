@@ -824,7 +824,7 @@ class PostgreSQLTrackingTests(TrackingCases, unittest.TestCase):
         # to the isolated UUID schema. Exact public migration has a separate test.
         script = MIGRATION.read_text(encoding="utf-8").replace("public.", f'"{self.schema}".')
         _apply_sql(self.engine, script)
-        _apply_sql(self.engine, MIGRATION_1B.read_text(encoding="utf-8").replace("public.", f\'"{self.schema}".\'))
+        _apply_sql(self.engine, MIGRATION_1B.read_text(encoding="utf-8").replace("public.", f'"{self.schema}".'))
         self.db = Session(self.engine)
         self.addCleanup(self.db.close)
 

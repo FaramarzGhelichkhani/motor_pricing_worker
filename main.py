@@ -286,7 +286,7 @@ if __name__ == "__main__":
         try:
             with SessionLocal() as db:
                 outcome = recover_stopped_run(db, sys.argv[2], sys.argv[3], stopped_owner_confirmed=True)
-            print(f"TRACKING: reconciliation run_status={outcome[\'run_status\']}", flush=True)
+            print(f"TRACKING: reconciliation run_status={outcome['run_status']}", flush=True)
         except (TrackingAbort, ValueError):
             raise SystemExit("Reconciliation refused or unconfirmed; inspect durable state") from None
         sys.exit(0)

@@ -6,6 +6,8 @@ with the same explicitly opted-in disposable PostgreSQL guard.
 import os
 import importlib
 import json
+import runpy
+import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
@@ -17,9 +19,9 @@ from uuid import uuid4
 if os.getenv("PHASE1A_ISOLATED_TEST") != "1":
     raise unittest.SkipTest("Use python tests/run_phase1a_tests.py")
 
-from sqlalchemy import select, update, insert, event
+from sqlalchemy import select, update, insert, delete, event, text
 from sqlalchemy.orm import Session
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from core.models import RawListing, ProcessedListing
 from core.operational_models import cycle_runs as runs, cycle_members as members
 from tasks import cycle_tracking as tracking
@@ -129,6 +131,36 @@ class ProcessingCases:
         run, _ = self.read(ctx)
         self.assertEqual(run["run_status"], "PARTIAL")
         self.assertFalse(run["metrics"]["processing"]["crawl_evidence_valid"])
+        self.assertEqual(run["processing_status"], "UNVERIFIED")
+        self.assertEqual(run["error_code"], "MEMBER_COUNT_UNVERIFIED")
+
+    def test_deleted_membership_cannot_be_vacuously_complete(self):
+        ctx = self.new_run(("lost-member",))
+        self.outcome("lost-member")
+        self.db.execute(delete(members).where(members.c.run_id == ctx.run_id))
+        self.db.commit()
+        self.finish(ctx)
+        run, outcomes = self.read(ctx)
+        self.assertEqual(outcomes, {})
+        self.assertEqual(run["run_status"], "PARTIAL")
+        self.assertEqual(run["processing_status"], "UNVERIFIED")
+        self.assertEqual(run["evaluation_status"], "BLOCKED")
+        summary = run["metrics"]["processing"]
+        self.assertEqual((summary["expected_member_count"], summary["member_count"]), (1, 0))
+        self.assertFalse(summary["member_count_verified"])
+
+    def test_missing_or_noninteger_expected_count_is_unverified(self):
+        for i, bad in enumerate((None, True, 1.0, "1")):
+            ctx = self.new_run((f"bad-count-{i}",))
+            self.outcome(f"bad-count-{i}")
+            row, _ = self.read(ctx)
+            altered = dict(row["metrics"], inserted_tokens=bad)
+            self.db.execute(update(runs).where(runs.c.run_id == ctx.run_id).values(metrics=altered))
+            self.db.commit()
+            self.finish(ctx)
+            run, _ = self.read(ctx)
+            self.assertEqual(run["processing_status"], "UNVERIFIED")
+            self.assertEqual(run["run_status"], "PARTIAL")
 
     def test_partial_crawl_cannot_promote_even_with_all_members_final(self):
         ctx = self.new_run(("x",), complete=False)
@@ -168,9 +200,81 @@ class ProcessingCases:
         self.assertEqual(summary["attempt_metrics"]["backlog_selected"], 2)
         self.assertEqual(summary["backlog_finalized"], 1)
         self.assertEqual(summary["backlog_outcomes"]["PENDING"], 1)
+        self.assertEqual(summary["backlog_scope"], "OBSERVED_SELECTED_TOKENS_ONLY")
+        self.assertTrue(summary["backlog_snapshot_available"])
+        self.assertEqual(summary["global_pending_at_finalization"], 1)
+        self.assertFalse(summary["global_queue_empty_at_finalization"])
         old_run, old_outcomes = self.read(previous)
         self.assertEqual(old_run["run_status"], "PARTIAL")
         self.assertEqual(old_outcomes, {"backlog": "PENDING"})
+
+    def test_optional_backlog_sql_failure_does_not_abort_member_finalization(self):
+        ctx = self.new_run(("member",))
+        self.outcome("member")
+        self.db.add(RawListing(token="old-pending", raw_json="{}", is_processed=0))
+        self.db.commit()
+        metrics = pt.ProcessingMetrics()
+        metrics.note("selected", ("member", "old-pending"))
+        def broken_read(db, tokens):
+            # Real SQL failure inside the optional savepoint; PostgreSQL
+            # aborts that subtransaction until rollback to the savepoint.
+            db.execute(text("SELECT * FROM phase1b_missing_fixture_relation"))
+        with patch.object(pt, "_backlog_snapshot", side_effect=broken_read):
+            self.finish(ctx, metrics=metrics)
+        run, outcomes = self.read(ctx)
+        self.assertEqual((run["run_status"], run["processing_status"]), ("SUCCESS", "COMPLETE"))
+        self.assertEqual(outcomes, {"member": "PROCESSED_OK"})
+        summary = run["metrics"]["processing"]
+        self.assertFalse(summary["backlog_snapshot_available"])
+        self.assertIsNone(summary["backlog_outcomes"])
+        self.assertIsNone(summary["backlog_finalized"])
+        self.assertEqual(summary["global_pending_at_finalization"], 1)
+
+    def test_invalidated_connection_is_not_treated_as_optional_read_failure(self):
+        ctx = self.new_run(("member",))
+        self.outcome("member")
+        metrics = pt.ProcessingMetrics()
+        metrics.note("selected", ("member", "old"))
+        # Synthetic driver failure classification; actual connection closure
+        # and lost COMMIT response remain independent PostgreSQL checks.
+        error = DBAPIError("synthetic read", {}, OSError("test"), connection_invalidated=True)
+        with patch.object(pt, "_backlog_snapshot", side_effect=error):
+            with self.assertRaises(tracking.CompletionUnconfirmed):
+                self.finish(ctx, metrics=metrics)
+        run, outcomes = self.read(ctx)
+        self.assertEqual((run["run_status"], run["processing_status"]), ("RUNNING", "RUNNING"))
+        self.assertEqual(outcomes, {"member": "NOT_VERIFIED"})
+        self.assertEqual(self.db.get(RawListing, "member").is_processed, 1)
+
+    def test_global_queue_failure_is_optional_and_not_reported_as_empty(self):
+        ctx = self.new_run(("member",))
+        self.outcome("member")
+        def broken_read(db):
+            db.execute(text("SELECT * FROM phase1b_missing_fixture_relation"))
+        with patch.object(pt, "_pending_queue_count", side_effect=broken_read):
+            self.finish(ctx)
+        run, outcomes = self.read(ctx)
+        self.assertEqual((run["run_status"], outcomes["member"]), ("SUCCESS", "PROCESSED_OK"))
+        summary = run["metrics"]["processing"]
+        self.assertIsNone(summary["global_pending_at_finalization"])
+        self.assertIsNone(summary["global_queue_empty_at_finalization"])
+        self.assertTrue(summary["backlog_snapshot_available"])
+
+    def test_unobserved_pending_backlog_does_not_disappear_from_global_count(self):
+        ctx = self.new_run(("member",))
+        self.outcome("member")
+        self.db.add(RawListing(token="unselected", raw_json="{}", is_processed=0))
+        self.db.commit()
+        metrics = pt.ProcessingMetrics()
+        metrics.note("selected", ("member",))
+        self.finish(ctx, "NO_PROGRESS", metrics)
+        run, _ = self.read(ctx)
+        summary = run["metrics"]["processing"]
+        self.assertEqual(run["run_status"], "SUCCESS")
+        self.assertEqual(summary["backlog_finalized"], 0)
+        self.assertEqual(summary["backlog_outcomes"], {})
+        self.assertEqual(summary["global_pending_at_finalization"], 1)
+        self.assertFalse(summary["global_queue_empty_at_finalization"])
 
     def test_processor_exception_prevents_success_even_with_final_members(self):
         ctx = self.new_run(("ok",))
@@ -432,6 +536,22 @@ class PostgreSQLProcessingTests(ProcessingCases, unittest.TestCase):
         base_tests.PostgreSQLTrackingTests.setUp(self)
         ProcessedListing.__table__.create(self.engine)
 
+    def test_postgres_backlog_statement_timeout_savepoint(self):
+        ctx = self.new_run(("member",))
+        self.outcome("member")
+        metrics = pt.ProcessingMetrics()
+        metrics.note("selected", ("member", "backlog"))
+        def timeout_read(db, tokens):
+            db.execute(text("SET LOCAL statement_timeout = '50ms'"))
+            db.execute(text("SELECT pg_sleep(0.2)"))
+        with patch.object(pt, "_backlog_snapshot", side_effect=timeout_read):
+            self.finish(ctx, metrics=metrics)
+        run, outcomes = self.read(ctx)
+        self.assertEqual((run["run_status"], run["processing_status"]), ("SUCCESS", "COMPLETE"))
+        self.assertEqual(outcomes, {"member": "PROCESSED_OK"})
+        self.assertIsNone(run["metrics"]["processing"]["backlog_outcomes"])
+        self.assertFalse(run["metrics"]["processing"]["backlog_snapshot_available"])
+
     def test_two_processing_claims_same_run_only_one_succeeds(self):
         ctx = self.new_run(("x",), start=False)
         barrier = Barrier(2)
@@ -463,6 +583,30 @@ class PostgreSQLProcessingTests(ProcessingCases, unittest.TestCase):
 
 
 class ProcessingConfigTests(unittest.TestCase):
+    def test_entrypoint_reconcile_refuses_disabled_flags(self):
+        # Execute the actual entry point in-process; no subprocess or database.
+        with patch.dict(os.environ, {"WORKER_RUN_TRACKING_ENABLED": "false",
+                        "WORKER_PROCESSING_TRACKING_ENABLED": "false"}), patch.object(
+                sys, "argv", ["main.py", "--reconcile-stopped-run", "fake", "fake", "--all-writers-stopped"]):
+            with self.assertRaisesRegex(SystemExit, "Both tracking flags"):
+                runpy.run_path(main.__file__, run_name="__main__")
+
+    def test_entrypoint_reconcile_dispatches_exact_ids(self):
+        db = Mock()
+        context_manager = Mock()
+        context_manager.__enter__ = Mock(return_value=db)
+        context_manager.__exit__ = Mock(return_value=False)
+        with patch.dict(os.environ, {"WORKER_RUN_TRACKING_ENABLED": "true",
+                        "WORKER_PROCESSING_TRACKING_ENABLED": "true"}), patch.object(
+                sys, "argv", ["main.py", "--reconcile-stopped-run", "run-fixture", "attempt-fixture",
+                              "--all-writers-stopped"]), patch(
+                "core.database.SessionLocal", return_value=context_manager), patch.object(
+                pt, "recover_stopped_run", return_value={"run_status": "PARTIAL"}) as recover:
+            with self.assertRaises(SystemExit) as result:
+                runpy.run_path(main.__file__, run_name="__main__")
+        self.assertEqual(result.exception.code, 0)
+        recover.assert_called_once_with(db, "run-fixture", "attempt-fixture", stopped_owner_confirmed=True)
+
     def test_default_off_and_dependency_fail_closed(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertFalse(main.processing_tracking_enabled())

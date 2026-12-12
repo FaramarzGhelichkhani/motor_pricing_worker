@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 from uuid import UUID, uuid4
 
 from sqlalchemy import select, update, func, bindparam
+from sqlalchemy.exc import DBAPIError
 from core.models import RawListing, ProcessedListing
 from core.operational_models import cycle_runs as runs, cycle_members as members
 from tasks.cycle_tracking import (
@@ -172,6 +173,31 @@ def _backlog_snapshot(db, tokens):
     return counts
 
 
+def _optional_snapshot(db, read):
+    """Isolate an optional read in a savepoint, never mask lost connection.
+
+    Savepoint creation, release, or rollback failure propagates: the outer
+    finalization transaction must still be usable before it may commit.
+    """
+    nested = db.begin_nested()
+    try:
+        value = read()
+    except Exception as exc:
+        nested.rollback()
+        if (isinstance(exc, DBAPIError) and exc.connection_invalidated
+                or not db.is_active or not db.in_transaction()):
+            raise
+        return None
+    nested.commit()
+    return value
+
+
+def _pending_queue_count(db):
+    raw = RawListing.__table__
+    return db.execute(select(func.count()).select_from(raw).where(
+        raw.c.is_processed == 0)).scalar_one()
+
+
 def _write_members(db, run_id, outcomes):
     if not outcomes:
         return
@@ -189,11 +215,12 @@ def _finish(db, row, metrics, stop_reason, *, recovery=False, new_attempt=None):
     finalized = sum(counts[s] for s in TERMINAL)
     all_final = finalized == len(outcomes)
     previous = dict(row["metrics"] or {})
+    expected_count = previous.get("inserted_tokens")
+    count_verified = type(expected_count) is int and expected_count == len(outcomes)
     crawl_ok = (row["crawl_status"] == "COMPLETE" and row["crawl_finished_at"] is not None
                 and row["tracking_integrity"] == "VALID"
                 and previous.get("complete") is True
-                and type(previous.get("inserted_tokens")) is int
-                and previous["inserted_tokens"] == len(outcomes)
+                and count_verified
                 and row["completion_reason"] == "PAGE_LIMIT")
     clean_stop = stop_reason in NORMAL_STOPS or (recovery and stop_reason == "RECOVERED_SNAPSHOT")
     success = crawl_ok and all_final and clean_stop
@@ -209,26 +236,43 @@ def _finish(db, row, metrics, stop_reason, *, recovery=False, new_attempt=None):
         overall = "FAILED"
     else:
         overall = "PARTIAL"
-    proc_status = "COMPLETE" if all_final and clean_stop and _crawl_closed(row) else (
+    proc_status = "COMPLETE" if count_verified and all_final and clean_stop and _crawl_closed(row) else (
         "PARTIAL" if finalized else "FAILED" if stop_reason == "PROCESSOR_EXCEPTION" else "PARTIAL")
+    if not count_verified and _crawl_closed(row):
+        proc_status = "UNVERIFIED"
     if recovery and (not _crawl_closed(row) or row["completion_reason"] in
                      ("CRAWL_NOT_COMPLETED", "INTERRUPTED_BEFORE_VERIFIED_CRAWL_END")):
         proc_status = "UNVERIFIED"
     summary = {
         "stop_reason": stop_reason, "member_count": len(outcomes),
+        "expected_member_count": expected_count if type(expected_count) is int else None,
+        "member_count_verified": count_verified,
         "member_finalized": finalized,
         "remaining_member_pending": counts["PENDING"],
         "member_outcomes": {s: counts[s] for s in sorted(TERMINAL | {"PENDING", "DB_FAILED", "INCONSISTENT"})},
         "crawl_evidence_valid": crawl_ok,
         "attempt_metrics": None, "backlog_outcomes": None, "backlog_finalized": None,
+        "backlog_scope": "OBSERVED_SELECTED_TOKENS_ONLY",
+        "backlog_snapshot_available": False,
+        "global_pending_at_finalization": None,
+        "global_queue_empty_at_finalization": None,
         "recovered": recovery,
     }
     if metrics is not None:
         summary["attempt_metrics"] = metrics.summary(set(outcomes))
         if not metrics.observation_failed:
-            backlog = _backlog_snapshot(db, metrics.tokens["selected"] - set(outcomes))
-            summary["backlog_outcomes"] = dict(backlog)
-            summary["backlog_finalized"] = sum(backlog[s] for s in TERMINAL)
+            backlog = _optional_snapshot(db, lambda: _backlog_snapshot(
+                db, metrics.tokens["selected"] - set(outcomes)))
+            if backlog is not None:
+                summary["backlog_outcomes"] = dict(backlog)
+                summary["backlog_finalized"] = sum(backlog[s] for s in TERMINAL)
+                summary["backlog_snapshot_available"] = True
+    # Global pending count is an independent optional snapshot, not a SUCCESS
+    # condition and not a count of all historical failures.
+    pending = _optional_snapshot(db, lambda: _pending_queue_count(db))
+    if pending is not None:
+        summary["global_pending_at_finalization"] = pending
+        summary["global_queue_empty_at_finalization"] = pending == 0
     if recovery:
         summary["previous_attempt_id"] = str(row["attempt_id"])
         summary["recovery_policy"] = "STOPPED_OWNER_SNAPSHOT_ONLY"
@@ -251,6 +295,7 @@ def _finish(db, row, metrics, stop_reason, *, recovery=False, new_attempt=None):
     if overall != "SUCCESS":
         values["failure_stage"] = row["failure_stage"] or ("RECOVERY" if recovery else "PROCESSING")
         values["error_code"] = row["error_code"] or (
+            "MEMBER_COUNT_UNVERIFIED" if not count_verified and _crawl_closed(row) else
             "CRAWL_EVIDENCE_INCOMPLETE" if not crawl_ok else
             "MEMBER_OUTCOMES_INCOMPLETE" if not all_final else stop_reason)
     _change(db, row, **values)
