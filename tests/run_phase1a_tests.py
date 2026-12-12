@@ -36,6 +36,7 @@ def isolated_environment(inherited, postgres=False):
         "MODEL_NAME": "test-model",
         "PROXY_URL": "",
         "WORKER_RUN_TRACKING_ENABLED": "false",
+        "WORKER_PROCESSING_TRACKING_ENABLED": "false",
         "PHASE1A_ISOLATED_TEST": "1",
         "PHASE1A_POSTGRES_OPT_IN": "1" if postgres else "0",
         "PYTHON_DOTENV_DISABLED": "1",
@@ -111,6 +112,9 @@ def main():
     if not args.baseline:
         suite.addTests(loader.discover(str(root / "tests"),
                                       pattern="test_worker_run_tracking.py",
+                                      top_level_dir=str(root / "tests")))
+        suite.addTests(loader.discover(str(root / "tests"),
+                                      pattern="test_worker_processing_tracking.py",
                                       top_level_dir=str(root / "tests")))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     pg_skips = sum("PostgreSQL" in str(test) for test, _ in result.skipped)

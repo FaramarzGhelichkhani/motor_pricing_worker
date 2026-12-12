@@ -10,9 +10,19 @@ from dictionary.classifier_manager import engine
 
 ai_client = AICritic()
 
-def run_processing_cycle(db: Session, batch_size: int = 30):
+def _observe(metrics, event, tokens=()):
+    if metrics is not None:
+        try:
+            metrics.note(event, tokens)
+        except Exception:
+            # Telemetry cannot convert a committed canonical outcome to failure.
+            metrics.observation_failed = True
+
+
+def run_processing_cycle(db: Session, batch_size: int = 30, *, metrics=None):
     raw_ads = db.query(RawListing).filter(RawListing.is_processed == 0).order_by(RawListing.crawled_at, RawListing.token).limit(batch_size).all()
     if not raw_ads: return 0
+    _observe(metrics, "selected", (raw.token for raw in raw_ads))
 
     rejected_count = 0
     batch_payloads = []
@@ -42,8 +52,10 @@ def run_processing_cycle(db: Session, batch_size: int = 30):
 
             is_valid, reject_reason = validate_pre_conditions(features)
             if not is_valid:
-                _save_rejected(db, raw.token, features, reject_reason)
+                token = raw.token
+                _save_rejected(db, token, features, reject_reason)
                 rejected_count += 1
+                _observe(metrics, "local_finalized", (token,))
                 continue
 
             sys_brand, sys_model = engine.rule_engine_guess(features["title"], features["description"], features["brand_model_raw"])
@@ -59,6 +71,7 @@ def run_processing_cycle(db: Session, batch_size: int = 30):
         except Exception as e:
             db.rollback()
             print(f"Error prepping {raw.token}: {e}")
+            _observe(metrics, "prep_failed", (raw.token,))
 
     # فاز 2: هوش مصنوعی
     print(f"Batch selected={len(raw_ads)} locally_rejected={rejected_count} Gemini_candidates={len(batch_payloads)}")
@@ -69,15 +82,18 @@ def run_processing_cycle(db: Session, batch_size: int = 30):
     if not batch_payloads:
         return rejected_count
     db.rollback()
+    _observe(metrics, "ai_submitted", (item["token"] for item in batch_payloads))
     ai_result = ai_client.analyze_batch(batch_payloads)
     if not ai_result or not ai_result.results:
         print("Gemini returned no results; candidates remain pending.")
+        _observe(metrics, "ai_empty_response", (item["token"] for item in batch_payloads))
         return rejected_count
 
     success_count = 0
     seen = set()
     for res in ai_result.results:
         token = res.token
+        _observe(metrics, "ai_returned", (token,))
         if token not in features_map or token in seen: continue
         seen.add(token)
         
@@ -136,6 +152,7 @@ def run_processing_cycle(db: Session, batch_size: int = 30):
         except Exception as e:
             db.rollback() # اگر ارور داد، فقط همین تراکنش لغو می‌شود
             print(f"❌ DB Save Error on token {token}: {e}")
+            _observe(metrics, "db_failed", (token,))
             try:
                 failed_raw = db.query(RawListing).filter(RawListing.token == token).first()
                 if failed_raw:
@@ -143,6 +160,8 @@ def run_processing_cycle(db: Session, batch_size: int = 30):
                     db.commit()
             except:
                 db.rollback()
+        else:
+            _observe(metrics, "ai_finalized", (token,))
 
     print(f"Batch finalized: AI={success_count} locally_rejected={rejected_count}")
     return success_count + rejected_count

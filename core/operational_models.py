@@ -25,6 +25,7 @@ cycle_runs = Table(
     Column("evaluation_status", String, nullable=False),
     Column("started_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("crawl_finished_at", DateTime(timezone=True)),
+    Column("process_finished_at", DateTime(timezone=True)),
     Column("finished_at", DateTime(timezone=True)),
     Column("completion_reason", String),
     Column("failure_stage", String),
@@ -39,7 +40,17 @@ cycle_runs = Table(
         name="ck_worker_cycle_trigger",
     ),
     CheckConstraint("tracking_integrity IN ('VALID', 'INVALID')", name="ck_worker_cycle_integrity"),
-    CheckConstraint("run_status IN ('RUNNING', 'PARTIAL', 'FAILED')", name="ck_worker_cycle_run_status"),
+    CheckConstraint("run_status IN ('RUNNING', 'SUCCESS', 'PARTIAL', 'FAILED')", name="ck_worker_cycle_run_status"),
+    CheckConstraint(
+        "processing_status IN ('NOT_VERIFIED', 'RUNNING', 'COMPLETE', 'PARTIAL', 'FAILED', 'UNVERIFIED')",
+        name="ck_worker_cycle_processing_status",
+    ),
+    CheckConstraint(
+        "run_status <> 'SUCCESS' OR (tracking_integrity = 'VALID' AND crawl_status = 'COMPLETE' "
+        "AND processing_status = 'COMPLETE' AND crawl_finished_at IS NOT NULL "
+        "AND process_finished_at IS NOT NULL AND finished_at IS NOT NULL)",
+        name="ck_worker_cycle_success_evidence",
+    ),
     CheckConstraint(
         "crawl_status IN ('NOT_STARTED', 'RUNNING', 'COMPLETE', 'PARTIAL', 'FAILED')",
         name="ck_worker_cycle_crawl_status",
@@ -56,4 +67,9 @@ cycle_members = Table(
     Column("registered_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("processing_status", String, nullable=False, server_default="NOT_VERIFIED"),
     UniqueConstraint("token", name="uq_worker_cycle_member_token"),
+    CheckConstraint(
+        "processing_status IN ('NOT_VERIFIED', 'LOCAL_REJECTED', 'INVALID_AD', 'QUARANTINE', "
+        "'PROCESSED_OK', 'PENDING', 'DB_FAILED', 'INCONSISTENT')",
+        name="ck_worker_cycle_member_processing_status",
+    ),
 )

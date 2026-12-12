@@ -23,6 +23,8 @@ def job_crawl_and_process(tracking_ids=None):
     db = next(db_gen)
     
     context = None
+    processing = None
+    processing_active = False
     try:
         # 1. اجرای کرالر
         print("start to crawl")
@@ -48,6 +50,11 @@ def job_crawl_and_process(tracking_ids=None):
             # Do not retry the crawl or overwrite a possibly committed marker.
             mark_crawl_complete(db, context, result)
             verify_processing_owner(db, context)
+            if processing_tracking_enabled():
+                from tasks.processing_tracking import ProcessingMetrics, start_processing, verify_processing_attempt, finalize_run
+                processing = ProcessingMetrics()
+                start_processing(db, context)
+                processing_active = True
         else:
             crawler = DivarEnterpriseCrawler(db=db, target_pages=TARGET_PAGE)
             crawler.run(force_new_cycle=True)
@@ -57,6 +64,7 @@ def job_crawl_and_process(tracking_ids=None):
         total_processed = 0
         consecutive_no_progress = 0 # Batches without finalized listings
         
+        stop_reason = "QUEUE_EMPTY"
         while True:
             pending_count = db.query(RawListing).filter(RawListing.is_processed == 0).count()
             if pending_count == 0:
@@ -65,9 +73,14 @@ def job_crawl_and_process(tracking_ids=None):
                 
             print(f"⏳ Remaining raw listings to process: {pending_count}")
             
-            if context is not None:
-                verify_processing_owner(db, context)
-            processed_in_batch = run_processing_cycle(db, batch_size=BATCH_SIZE)
+            if processing is not None:
+                verify_processing_attempt(db, context)
+                processed_in_batch = run_processing_cycle(db, batch_size=BATCH_SIZE, metrics=processing)
+                processing.returned_finalized += processed_in_batch
+            else:
+                if context is not None:
+                    verify_processing_owner(db, context)
+                processed_in_batch = run_processing_cycle(db, batch_size=BATCH_SIZE)
             
             if processed_in_batch == 0:
                 # No progress may mean preparation, API, or database failure.
@@ -78,6 +91,7 @@ def job_crawl_and_process(tracking_ids=None):
                 # Stop after five consecutive batches without progress.
                 if consecutive_no_progress >= 5:
                     print("🚨 Too many batches without progress. Aborting processing shift.")
+                    stop_reason = "NO_PROGRESS"
                     break
                 continue # رفتن به ابتدای حلقه (تلاش مجدد)
                 
@@ -86,7 +100,18 @@ def job_crawl_and_process(tracking_ids=None):
             print(f"📦 Batch done. Total finalized this shift: {total_processed}")
             
             time.sleep(5) # استراحت طبیعی برای جلوگیری از Rate Limit
+        if processing_active:
+            processing_active = False  # never blindly replay an uncertain finalization
+            outcome = finalize_run(db, context, processing, stop_reason)
+            print(f"TRACKING: processing finalized run_status={outcome['run_status']}", flush=True)
     except Exception as e:
+        if processing_active:
+            from tasks.cycle_tracking import TrackingAbort
+            if not isinstance(e, TrackingAbort):
+                try:
+                    finalize_run(db, context, processing, "PROCESSOR_EXCEPTION")
+                except TrackingAbort:
+                    print("TRACKING: failure finalization unavailable", flush=True)
         print(f"🔥 Error in Crawl/Process Job: {e}")
         raise
     finally:
@@ -102,6 +127,8 @@ def run_child_job(name, tracking_ids=None, without_tracking=False):
     if not enabled("WORKER_SCHEDULER_ENABLED"):
         raise SystemExit("Worker scheduler disabled; job execution refused.")
     if name == "crawl_and_process":
+        if processing_tracking_enabled() and not run_tracking_enabled():
+            raise SystemExit("Processing tracking requires run tracking")
         if without_tracking and run_tracking_enabled():
             raise SystemExit("TRACKING: untracked override refused while tracking enabled")
         if tracking_ids is None and run_tracking_enabled():
@@ -135,6 +162,10 @@ def run_child_job(name, tracking_ids=None, without_tracking=False):
         raise SystemExit(f"Unknown Worker job: {name}")
 
 
+def processing_tracking_enabled():
+    return os.getenv("WORKER_PROCESSING_TRACKING_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+
+
 def run_tracking_enabled():
     # New flags default OFF. Do not use enabled(), whose default is true.
     return os.getenv("WORKER_RUN_TRACKING_ENABLED", "false").strip().lower() in ("1", "true", "yes")
@@ -155,6 +186,9 @@ def run_scheduled_job(name, scheduled_slot=None):
     else:
         command = [sys.executable, "-u", os.path.abspath(__file__), "--run-job", name]
     context = None
+    if name == "crawl_and_process" and processing_tracking_enabled() and not run_tracking_enabled():
+        print("TRACKING: processing tracking requires run tracking; not spawning", flush=True)
+        return
     if name == "crawl_and_process" and run_tracking_enabled():
         from tasks.cycle_tracking import prepare_run, DuplicateSlot, TrackingAbort
         if scheduled_slot is None or scheduled_slot is False:
@@ -242,6 +276,21 @@ if __name__ == "__main__":
     from dotenv import load_dotenv
     load_dotenv()
 
+    if len(sys.argv) == 5 and sys.argv[1] == "--reconcile-stopped-run" and sys.argv[4] == "--all-writers-stopped":
+        # Explicit operator-only reconciliation; never automatically invoked.
+        if not (run_tracking_enabled() and processing_tracking_enabled()):
+            raise SystemExit("Both tracking flags must be enabled for reconciliation")
+        from core.database import SessionLocal
+        from tasks.processing_tracking import recover_stopped_run
+        from tasks.cycle_tracking import TrackingAbort
+        try:
+            with SessionLocal() as db:
+                outcome = recover_stopped_run(db, sys.argv[2], sys.argv[3], stopped_owner_confirmed=True)
+            print(f"TRACKING: reconciliation run_status={outcome[\'run_status\']}", flush=True)
+        except (TrackingAbort, ValueError):
+            raise SystemExit("Reconciliation refused or unconfirmed; inspect durable state") from None
+        sys.exit(0)
+
     if len(sys.argv) >= 3 and sys.argv[1] == "--run-job":
         name = sys.argv[2]
         args = sys.argv[3:]
@@ -256,7 +305,7 @@ if __name__ == "__main__":
             raise SystemExit("Invalid Worker job arguments")
         sys.exit(0)
     if len(sys.argv) != 1:
-        raise SystemExit("Usage: main.py [--run-job NAME]")
+        raise SystemExit("Usage: main.py [--run-job NAME | --reconcile-stopped-run RUN_ID ATTEMPT_ID --all-writers-stopped]")
 
     signal.signal(signal.SIGTERM, stop_scheduler)
     print("Initializing Motor Pricing Worker Daemon...", flush=True)

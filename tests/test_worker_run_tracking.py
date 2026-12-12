@@ -512,7 +512,7 @@ class TrackingCases:
         from sqlalchemy.exc import IntegrityError
         context = tracking.create_run(self.db)
         for values in ({"tracking_integrity": "UNKNOWN"}, {"trigger_type": "SCHEDULED"},
-                       {"run_status": "SUCCESS"}, {"crawl_status": "UNKNOWN"},
+                       {"run_status": "UNKNOWN"}, {"run_status": "SUCCESS"}, {"crawl_status": "UNKNOWN"},
                        {"finished_at": datetime(2000, 1, 1, tzinfo=timezone.utc)}):
             with self.subTest(values=values):
                 with self.assertRaises(IntegrityError):
@@ -767,6 +767,7 @@ class SQLiteTrackingTests(TrackingCases, unittest.TestCase):
 
 PG_OPT_IN = os.getenv("PHASE1A_POSTGRES_OPT_IN") == "1"
 MIGRATION = Path(__file__).resolve().parents[1] / "migrations" / "001_worker_cycle_tracking.sql"
+MIGRATION_1B = MIGRATION.with_name("002_worker_processing_completion.sql")
 
 
 def _pg_admin(test):
@@ -823,6 +824,7 @@ class PostgreSQLTrackingTests(TrackingCases, unittest.TestCase):
         # to the isolated UUID schema. Exact public migration has a separate test.
         script = MIGRATION.read_text(encoding="utf-8").replace("public.", f'"{self.schema}".')
         _apply_sql(self.engine, script)
+        _apply_sql(self.engine, MIGRATION_1B.read_text(encoding="utf-8").replace("public.", f\'"{self.schema}".\'))
         self.db = Session(self.engine)
         self.addCleanup(self.db.close)
 
@@ -967,6 +969,20 @@ class PostgreSQLMigrationTests(unittest.TestCase):
                 self.assertNotIn(members.name, inspect(conn).get_table_names(schema="public"))
                 conn.exec_driver_sql(script)
                 try:
+                    upgrade = MIGRATION_1B.read_text(encoding="utf-8")
+                    bad_upgrade = upgrade.rsplit("COMMIT;", 1)[0] + "SELECT 1/0; COMMIT;"
+                    with self.assertRaises(DBAPIError):
+                        try:
+                            conn.exec_driver_sql(bad_upgrade)
+                        finally:
+                            conn.exec_driver_sql("ROLLBACK")
+                    self.assertNotIn("process_finished_at", {c["name"] for c in
+                        inspect(conn).get_columns(runs.name, schema="public")})
+                    try:
+                        conn.exec_driver_sql(upgrade)
+                    except Exception:
+                        conn.exec_driver_sql("ROLLBACK")
+                        raise
                     inspector = inspect(conn)
                     for table in (runs, members):
                         columns = {c["name"]: c for c in inspector.get_columns(table.name, schema="public")}
