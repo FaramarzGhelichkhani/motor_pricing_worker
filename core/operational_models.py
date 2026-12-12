@@ -39,7 +39,13 @@ cycle_runs = Table(
         name="ck_worker_cycle_trigger",
     ),
     CheckConstraint("tracking_integrity IN ('VALID', 'INVALID')", name="ck_worker_cycle_integrity"),
-    CheckConstraint("run_status IN ('RUNNING', 'PARTIAL', 'FAILED')", name="ck_worker_cycle_run_status"),
+    CheckConstraint(
+        "run_status IN ('RUNNING', 'PARTIAL', 'FAILED') OR "
+        "(run_status = 'SUCCESS' AND crawl_status = 'COMPLETE' "
+        "AND tracking_integrity = 'VALID' AND processing_status = 'COMPLETE' "
+        "AND crawl_finished_at IS NOT NULL AND finished_at IS NOT NULL)",
+        name="ck_worker_cycle_run_status",
+    ),
     CheckConstraint(
         "crawl_status IN ('NOT_STARTED', 'RUNNING', 'COMPLETE', 'PARTIAL', 'FAILED')",
         name="ck_worker_cycle_crawl_status",

@@ -1,4 +1,4 @@
-"""Isolated test runner; no Docker, real network or production credentials.
+"""Isolated Phase 1A + 1B test runner; no Docker, real network or production credentials.
 
     python tests/run_phase1a_tests.py --baseline
     python tests/run_phase1a_tests.py
@@ -111,6 +111,10 @@ def main():
     if not args.baseline:
         suite.addTests(loader.discover(str(root / "tests"),
                                       pattern="test_worker_run_tracking.py",
+                                      top_level_dir=str(root / "tests")))
+    if not args.baseline:
+        suite.addTests(loader.discover(str(root / "tests"),
+                                      pattern="test_worker_processing_completion.py",
                                       top_level_dir=str(root / "tests")))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     pg_skips = sum("PostgreSQL" in str(test) for test, _ in result.skipped)

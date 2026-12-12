@@ -10,9 +10,21 @@ from dictionary.classifier_manager import engine
 
 ai_client = AICritic()
 
-def run_processing_cycle(db: Session, batch_size: int = 30):
+def _observe(metrics, event, token=None):
+    # Observability must not turn a committed canonical result into a failed save.
+    if metrics is not None and metrics.valid:
+        try:
+            metrics.record(event, token)
+        except Exception:
+            metrics.valid = False
+
+
+def run_processing_cycle(db: Session, batch_size: int = 30, *, metrics=None):
     raw_ads = db.query(RawListing).filter(RawListing.is_processed == 0).order_by(RawListing.crawled_at, RawListing.token).limit(batch_size).all()
     if not raw_ads: return 0
+    if metrics is not None:
+        for raw in raw_ads:
+            _observe(metrics, "selected_attempts", raw.token)
 
     rejected_count = 0
     batch_payloads = []
@@ -21,7 +33,11 @@ def run_processing_cycle(db: Session, batch_size: int = 30):
 
     # فاز 1: پردازش محلی (پایتون)
     for raw in raw_ads:
+        observed_token = None
+        saving_local = False
         try:
+            if metrics is not None:
+                observed_token = raw.token
             health = {}
             try:
                 features = extract_raw_cleaned_features(raw.raw_json, health=health)
@@ -42,8 +58,11 @@ def run_processing_cycle(db: Session, batch_size: int = 30):
 
             is_valid, reject_reason = validate_pre_conditions(features)
             if not is_valid:
+                saving_local = True
                 _save_rejected(db, raw.token, features, reject_reason)
                 rejected_count += 1
+                _observe(metrics, "locally_rejected", observed_token)
+                _observe(metrics, "invalid", observed_token)
                 continue
 
             sys_brand, sys_model = engine.rule_engine_guess(features["title"], features["description"], features["brand_model_raw"])
@@ -59,6 +78,7 @@ def run_processing_cycle(db: Session, batch_size: int = 30):
         except Exception as e:
             db.rollback()
             print(f"Error prepping {raw.token}: {e}")
+            _observe(metrics, "db_failed" if saving_local else "preparation_failed", observed_token)
 
     # فاز 2: هوش مصنوعی
     print(f"Batch selected={len(raw_ads)} locally_rejected={rejected_count} Gemini_candidates={len(batch_payloads)}")
@@ -66,18 +86,29 @@ def run_processing_cycle(db: Session, batch_size: int = 30):
               "mileage", "title", "production_year", "schema_warnings")
     print("EXTRACTION HEALTH: " + f"selected={len(raw_ads)} " +
           " ".join(f"{key}={extraction_health[key]}" for key in fields), flush=True)
+    if metrics is not None and metrics.valid:
+        try:
+            # Attempt counts only; deduplicated health and alert policy are Phase 2.
+            metrics.extraction_health.update(extraction_health)
+        except Exception:
+            metrics.valid = False
     if not batch_payloads:
         return rejected_count
     db.rollback()
+    if metrics is not None:
+        for payload in batch_payloads:
+            _observe(metrics, "ai_submitted", payload["token"])
     ai_result = ai_client.analyze_batch(batch_payloads)
     if not ai_result or not ai_result.results:
         print("Gemini returned no results; candidates remain pending.")
+        _observe(metrics, "ai_empty_batches")
         return rejected_count
 
     success_count = 0
     seen = set()
     for res in ai_result.results:
         token = res.token
+        _observe(metrics, "ai_returned", token)
         if token not in features_map or token in seen: continue
         seen.add(token)
         
@@ -132,10 +163,14 @@ def run_processing_cycle(db: Session, batch_size: int = 30):
             
             db.commit() 
             success_count += 1
+            _observe(metrics, "ai_finalized", token)
+            _observe(metrics, {"PROCESSED_OK": "processed_ok", "INVALID_AD": "invalid",
+                               "QUARANTINE": "quarantine"}[features["status"]], token)
             
         except Exception as e:
             db.rollback() # اگر ارور داد، فقط همین تراکنش لغو می‌شود
             print(f"❌ DB Save Error on token {token}: {e}")
+            _observe(metrics, "db_failed", token)
             try:
                 failed_raw = db.query(RawListing).filter(RawListing.token == token).first()
                 if failed_raw:

@@ -23,7 +23,21 @@ def job_crawl_and_process(tracking_ids=None):
     db = next(db_gen)
     
     context = None
+    completion = None
+    gate = None
+    metrics = None
+    processing_started = False
     try:
+        if processing_completion_enabled():
+            if tracking_ids is None or not processing_configuration_ready():
+                raise SystemExit("Phase 1B requires enabled Run Tracking and single-processor confirmation")
+            from tasks import processing_completion as completion
+            pending_gate = completion.processor_gate(db)
+            held_gate = pending_gate.__enter__()
+            gate = pending_gate
+            held_gate.check()
+            completion.require_completion_schema(db)
+            metrics = completion.ProcessingMetrics()
         # 1. اجرای کرالر
         print("start to crawl")
         if tracking_ids is not None:
@@ -54,6 +68,7 @@ def job_crawl_and_process(tracking_ids=None):
         
         print("🧠 Crawler finished. Starting AI Processor immediately...")
 
+        processing_started = True
         total_processed = 0
         consecutive_no_progress = 0 # Batches without finalized listings
         
@@ -67,7 +82,11 @@ def job_crawl_and_process(tracking_ids=None):
             
             if context is not None:
                 verify_processing_owner(db, context)
-            processed_in_batch = run_processing_cycle(db, batch_size=BATCH_SIZE)
+            if completion is not None:
+                held_gate.check()
+                processed_in_batch = run_processing_cycle(db, batch_size=BATCH_SIZE, metrics=metrics)
+            else:
+                processed_in_batch = run_processing_cycle(db, batch_size=BATCH_SIZE)
             
             if processed_in_batch == 0:
                 # No progress may mean preparation, API, or database failure.
@@ -86,11 +105,33 @@ def job_crawl_and_process(tracking_ids=None):
             print(f"📦 Batch done. Total finalized this shift: {total_processed}")
             
             time.sleep(5) # استراحت طبیعی برای جلوگیری از Rate Limit
+        if completion is not None:
+            # Release the queue read transaction before finalization.
+            db.rollback()
+            held_gate.check()
+            processing_started = False  # no second finalization on unknown commit
+            outcome = completion.finalize_run(db, context, metrics, queue_pending=pending_count,
+                                              gate=held_gate)
+            print(f"TRACKING: processing outcome={outcome['run_status']}", flush=True)
     except Exception as e:
-        print(f"🔥 Error in Crawl/Process Job: {e}")
+        if completion is not None and processing_started:
+            try:
+                db.rollback()
+                held_gate.check()
+                completion.finalize_run(db, context, metrics, processing_error=True, gate=held_gate)
+            except Exception:
+                print("TRACKING: processing failure marker unavailable", flush=True)
+        if completion is not None:
+            print(f"TRACKING: child stopped ({type(e).__name__})", flush=True)
+        else:
+            print(f"🔥 Error in Crawl/Process Job: {e}")
         raise
     finally:
-        db.close()
+        try:
+            db.close()
+        finally:
+            if gate is not None:
+                gate.__exit__(None, None, None)
 
 
 def enabled(name):
@@ -102,6 +143,8 @@ def run_child_job(name, tracking_ids=None, without_tracking=False):
     if not enabled("WORKER_SCHEDULER_ENABLED"):
         raise SystemExit("Worker scheduler disabled; job execution refused.")
     if name == "crawl_and_process":
+        if not processing_configuration_ready():
+            raise SystemExit("Phase 1B configuration not confirmed")
         if without_tracking and run_tracking_enabled():
             raise SystemExit("TRACKING: untracked override refused while tracking enabled")
         if tracking_ids is None and run_tracking_enabled():
@@ -140,8 +183,22 @@ def run_tracking_enabled():
     return os.getenv("WORKER_RUN_TRACKING_ENABLED", "false").strip().lower() in ("1", "true", "yes")
 
 
+def processing_completion_enabled():
+    return os.getenv("WORKER_PROCESSING_COMPLETION_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+
+
+def processing_configuration_ready():
+    if not processing_completion_enabled():
+        return True
+    return (run_tracking_enabled()
+            and os.getenv("WORKER_SINGLE_PROCESSOR_CONFIRMED", "").strip().lower() == "true")
+
+
 def run_scheduled_job(name, scheduled_slot=None):
     if not enabled("WORKER_SCHEDULER_ENABLED"):
+        return
+    if name == "crawl_and_process" and not processing_configuration_ready():
+        print("TRACKING: Phase 1B configuration not confirmed; not spawning", flush=True)
         return
     env = dict(os.environ)
     for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
@@ -242,6 +299,22 @@ if __name__ == "__main__":
     from dotenv import load_dotenv
     load_dotenv()
 
+    if len(sys.argv) == 5 and sys.argv[1] == "--recover-run" and sys.argv[4] == "--confirm-stopped":
+        # Explicit operator-only reconciliation. No automatic startup recovery.
+        if not processing_completion_enabled() or not processing_configuration_ready():
+            raise SystemExit("Recovery refused: Phase 1B not enabled and confirmed")
+        # A stopped/disabled scheduler is compatible with reconcile-only recovery.
+        from tasks.processing_completion import recover_run
+        from core.database import SessionLocal
+        try:
+            with SessionLocal() as db:
+                result = recover_run(db, sys.argv[2], sys.argv[3], stopped_owner_confirmed=True)
+            print(result, flush=True)
+        except Exception as exc:
+            from tasks.cycle_tracking import TrackingAbort
+            raise SystemExit(str(exc) if isinstance(exc, TrackingAbort) else "RECOVERY_UNCONFIRMED") from None
+        sys.exit(0)
+
     if len(sys.argv) >= 3 and sys.argv[1] == "--run-job":
         name = sys.argv[2]
         args = sys.argv[3:]
@@ -256,7 +329,7 @@ if __name__ == "__main__":
             raise SystemExit("Invalid Worker job arguments")
         sys.exit(0)
     if len(sys.argv) != 1:
-        raise SystemExit("Usage: main.py [--run-job NAME]")
+        raise SystemExit("Usage: main.py [--run-job NAME | --recover-run RUN_ID ATTEMPT_ID --confirm-stopped]")
 
     signal.signal(signal.SIGTERM, stop_scheduler)
     print("Initializing Motor Pricing Worker Daemon...", flush=True)
