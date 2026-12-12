@@ -25,6 +25,7 @@ def job_crawl_and_process(tracking_ids=None):
     context = None
     processing = None
     processing_active = False
+    monitor = None
     try:
         # 1. اجرای کرالر
         print("start to crawl")
@@ -32,30 +33,52 @@ def job_crawl_and_process(tracking_ids=None):
             from tasks.cycle_tracking import (start_crawl, mark_crawl_complete, mark_crawl_failed,
                                               verify_processing_owner, TrackingAbort, OwnershipLost)
             context = start_crawl(db, *tracking_ids)
+            if health_monitoring_enabled():
+                if processing_tracking_enabled():
+                    from tasks.extraction_health import HealthMonitor, observe
+                    monitor = HealthMonitor()
+                    observe(monitor, "start_stage", "crawl")
+                else:
+                    print("HEALTH: monitoring requires processing tracking; disabled", flush=True)
             crawler = None
             try:
                 crawler = DivarEnterpriseCrawler(db=db, target_pages=TARGET_PAGE, run_context=context)
+                if monitor is not None:
+                    crawler.health_monitor = monitor
                 result = crawler.run(force_new_cycle=True)
             except Exception as exc:
+                if monitor is not None:
+                    observe(monitor, "end_stage", "crawl")
                 if not isinstance(exc, OwnershipLost):
                     try:
                         # Tracking errors are sanitized codes; never persist external exception text.
                         code = str(exc) if isinstance(exc, TrackingAbort) else "CRAWL_NOT_COMPLETED"
                         observation = getattr(crawler, "observation", None)
-                        mark_crawl_failed(db, context, observation.result() if observation else {}, error_code=code)
+                        failure_result = observation.result() if observation else {}
+                        if monitor is not None:
+                            failure_result["health"] = observe(monitor, "crawl_report")
+                        mark_crawl_failed(db, context, failure_result, error_code=code)
                     except Exception:
                         print("TRACKING: crawl failure marker unavailable", flush=True)
                 raise
             # A failed/ambiguous completion marker cannot authorize processing.
             # Do not retry the crawl or overwrite a possibly committed marker.
+            if monitor is not None:
+                observe(monitor, "end_stage", "crawl")
+                result["health"] = observe(monitor, "crawl_report")
             mark_crawl_complete(db, context, result)
             verify_processing_owner(db, context)
             if processing_tracking_enabled():
                 from tasks.processing_tracking import ProcessingMetrics, start_processing, verify_processing_attempt, finalize_run
                 processing = ProcessingMetrics()
+                processing.health_monitor = monitor
                 start_processing(db, context)
                 processing_active = True
+                if monitor is not None:
+                    observe(monitor, "start_stage", "processing")
         else:
+            if health_monitoring_enabled():
+                print("HEALTH: monitoring requires run and processing tracking; disabled", flush=True)
             crawler = DivarEnterpriseCrawler(db=db, target_pages=TARGET_PAGE)
             crawler.run(force_new_cycle=True)
         
@@ -100,11 +123,15 @@ def job_crawl_and_process(tracking_ids=None):
             print(f"📦 Batch done. Total finalized this shift: {total_processed}")
             
             time.sleep(5) # استراحت طبیعی برای جلوگیری از Rate Limit
+        if monitor is not None:
+            observe(monitor, "end_stage", "processing")
         if processing_active:
             processing_active = False  # never blindly replay an uncertain finalization
             outcome = finalize_run(db, context, processing, stop_reason)
             print(f"TRACKING: processing finalized run_status={outcome['run_status']}", flush=True)
     except Exception as e:
+        if monitor is not None:
+            observe(monitor, "end_stage", "processing")
         if processing_active:
             from tasks.cycle_tracking import TrackingAbort
             if not isinstance(e, TrackingAbort):
@@ -160,6 +187,10 @@ def run_child_job(name, tracking_ids=None, without_tracking=False):
         update_main()
     else:
         raise SystemExit(f"Unknown Worker job: {name}")
+
+
+def health_monitoring_enabled():
+    return os.getenv("DIVAR_HEALTH_MONITORING_ENABLED", "false").strip().lower() in ("1", "true", "yes")
 
 
 def processing_tracking_enabled():

@@ -1,4 +1,5 @@
 from collections import Counter
+from tasks.extraction_health import observe
 from sqlalchemy.orm import Session
 from core.models import RawListing, ProcessedListing
 from pipeline import extract_raw_cleaned_features
@@ -28,6 +29,7 @@ def run_processing_cycle(db: Session, batch_size: int = 30, *, metrics=None):
     batch_payloads = []
     features_map = {}
     extraction_health = Counter()
+    monitor = getattr(metrics, "health_monitor", None)
 
     # فاز 1: پردازش محلی (پایتون)
     for raw in raw_ads:
@@ -36,12 +38,16 @@ def run_processing_cycle(db: Session, batch_size: int = 30, *, metrics=None):
             try:
                 features = extract_raw_cleaned_features(raw.raw_json, health=health)
             except Exception as exc:
+                if monitor is not None:
+                    observe(monitor, "record_extraction", raw.token, health, None)
                 extraction_health["extraction_errors"] += 1
                 extraction_health["schema_warnings"] += 1
                 print(f"WARNING: DIVAR_SCHEMA_SUSPECTED token={raw.token} "
                       f"error_type={type(exc).__name__} "
                       f"json_keys={health.get('json_keys', [])}", flush=True)
                 raise
+            if monitor is not None:
+                observe(monitor, "record_extraction", raw.token, health, features)
             missing = health.get("missing", [])
             if missing:
                 extraction_health.update(missing)

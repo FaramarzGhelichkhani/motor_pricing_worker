@@ -12,6 +12,7 @@ from core.models import RawListing, CrawlerState
 from core.network import get_crawler_session 
 from typing import Optional, Dict, Any
 from tasks.cycle_tracking import TrackingAbort, RawStorageFailed, CrawlObservation, save_tracked_batch
+from tasks.extraction_health import observe
 
 class DivarEnterpriseCrawler:
     def __init__(self, db: Session, target_pages=30, *, run_context=None):
@@ -19,6 +20,7 @@ class DivarEnterpriseCrawler:
         self.target_pages = target_pages
         self.run_context = run_context
         self.observation = CrawlObservation() if run_context is not None else None
+        self.health_monitor = None
         self.search_url = "https://api.divar.ir/v8/postlist/w/search"
         self.details_url = "https://api.divar.ir/v8/posts-v2/web/{token}"
         
@@ -92,15 +94,21 @@ class DivarEnterpriseCrawler:
 
     def fetch_raw_detail(self, token):
         url = self.details_url.format(token=token)
+        step = "http"
         try:
+            observe(self.health_monitor, "detail_attempt", token)
             resp = self.session.get(url, headers=self._get_headers(f"https://divar.ir/v/{token}"), timeout=10)
+            if self.health_monitor is not None:
+                observe(self.health_monitor, "detail_status", resp.status_code)
             if resp.status_code == 200:
+                step = "json"
                 return resp.json()
             elif resp.status_code == 429:
                 print("Rate limit hit! Sleeping for 60 seconds...")
                 time.sleep(60)
             return None
         except Exception as e:
+            observe(self.health_monitor, "detail_error", step)
             print(f"Error fetching detail for {token}: {str(e)}")
             return None
 
@@ -171,15 +179,22 @@ class DivarEnterpriseCrawler:
                 }
                 if saved_payload:
                     payload["pagination_data"] = saved_payload
+                list_step = "http"
                 try:
                     if self.observation is not None:
                         self.observation.requested_pages.add(pages_crawled + 1)
                         if consecutive_errors:
                             self.observation.retry_attempts += 1
+                    observe(self.health_monitor, "list_attempt", pages_crawled + 1)
                     resp = self.session.post(self.search_url, json=payload,
                                              headers=self._get_headers(), timeout=15)
+                    if self.health_monitor is not None:
+                        observe(self.health_monitor, "list_status", resp.status_code)
                     resp.raise_for_status()
+                    list_step = "json"
                     data = resp.json()
+                    list_step = "payload"
+                    observe(self.health_monitor, "list_payload", pages_crawled + 1, data)
                     if not isinstance(data, dict) or not isinstance(data.get("list_widgets"), list):
                         print(f"WARNING: DIVAR_LIST_SCHEMA_SUSPECTED page={pages_crawled + 1} "
                               "list_widgets missing or not a list", flush=True)
@@ -211,6 +226,8 @@ class DivarEnterpriseCrawler:
                         raw = self.fetch_raw_detail(token)
                         if self.observation is not None:
                             self.observation.record_detail(token, raw)
+                            observe(self.health_monitor, "detail_result", token, raw,
+                                    raw is not None and token in self.observation.schema_details)
                         if raw:
                             records.append((token, raw))
                             if len(records) >= 5:
@@ -241,6 +258,8 @@ class DivarEnterpriseCrawler:
                     raise
                 except Exception as exc:
                     self.db.rollback()
+                    observe(self.health_monitor, "list_error", pages_crawled + 1, list_step)
+                    observe(self.health_monitor, "checkpoint", pages_crawled + 1)
                     consecutive_errors += 1
                     if self.observation is not None:
                         self.observation.page_failures += 1

@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import select, update, func, bindparam
 from sqlalchemy.exc import DBAPIError
+from tasks.extraction_health import observe, load_baseline, VERSION
 from core.models import RawListing, ProcessedListing
 from core.operational_models import cycle_runs as runs, cycle_members as members
 from tasks.cycle_tracking import (
@@ -30,6 +31,7 @@ class ProcessingMetrics:
         self.tokens = defaultdict(set)
         self.observation_failed = False
         self.returned_finalized = 0
+        self.health_monitor = None
 
     def note(self, event, tokens=()):
         for token in tokens:
@@ -173,7 +175,7 @@ def _backlog_snapshot(db, tokens):
     return counts
 
 
-def _optional_snapshot(db, read):
+def _optional_snapshot(db, read, *, monitor=None, name="read"):
     """Isolate an optional read in a savepoint, never mask lost connection.
 
     Savepoint creation, release, or rollback failure propagates: the outer
@@ -187,6 +189,7 @@ def _optional_snapshot(db, read):
         if (isinstance(exc, DBAPIError) and exc.connection_invalidated
                 or not db.is_active or not db.in_transaction()):
             raise
+        observe(monitor, "note_optional_error", name, exc)
         return None
     nested.commit()
     return value
@@ -258,18 +261,19 @@ def _finish(db, row, metrics, stop_reason, *, recovery=False, new_attempt=None):
         "global_queue_empty_at_finalization": None,
         "recovered": recovery,
     }
+    monitor = getattr(metrics, "health_monitor", None)
     if metrics is not None:
         summary["attempt_metrics"] = metrics.summary(set(outcomes))
         if not metrics.observation_failed:
             backlog = _optional_snapshot(db, lambda: _backlog_snapshot(
-                db, metrics.tokens["selected"] - set(outcomes)))
+                db, metrics.tokens["selected"] - set(outcomes)), monitor=monitor, name="backlog")
             if backlog is not None:
                 summary["backlog_outcomes"] = dict(backlog)
                 summary["backlog_finalized"] = sum(backlog[s] for s in TERMINAL)
                 summary["backlog_snapshot_available"] = True
     # Global pending count is an independent optional snapshot, not a SUCCESS
     # condition and not a count of all historical failures.
-    pending = _optional_snapshot(db, lambda: _pending_queue_count(db))
+    pending = _optional_snapshot(db, lambda: _pending_queue_count(db), monitor=monitor, name="queue")
     if pending is not None:
         summary["global_pending_at_finalization"] = pending
         summary["global_queue_empty_at_finalization"] = pending == 0
@@ -279,6 +283,30 @@ def _finish(db, row, metrics, stop_reason, *, recovery=False, new_attempt=None):
         # This is the time of reconciliation, not the actual historical
         # processor exit time. No opportunity or replay authorization here.
         summary["process_finished_at_is_reconciliation"] = proc_status != "UNVERIFIED"
+    if monitor is not None:
+        baseline = _optional_snapshot(db, lambda: load_baseline(db, row), monitor=monitor, name="baseline")
+        try:
+            previous["health"] = monitor.report(outcomes, baseline,
+                natural=success and row["trigger_type"] == "SCHEDULED" and not recovery,
+                collector_complete=not metrics.observation_failed,
+                evidence_valid=crawl_ok and count_verified)
+        except Exception:
+            # Unknown diagnostics cannot roll back already verified outcomes.
+            prior_health = previous.get("health")
+            prior_health = dict(prior_health) if isinstance(prior_health, dict) else {}
+            assessment = dict(prior_health.get("assessment") or {})
+            if assessment.get("severity") not in ("CRITICAL", "WARNING"):
+                assessment["severity"] = "INSUFFICIENT_DATA"
+            assessment.update(reason_codes=list(assessment.get("reason_codes", ())) +
+                              ["HEALTH_REPORT_UNAVAILABLE"], live_alert_authorized=False,
+                              evaluation_authorized=False)
+            previous["health"] = dict(prior_health, version=VERSION, mode="SHADOW",
+                                      collection_complete=False, baseline_sample=None,
+                                      assessment=assessment)
+    elif recovery and isinstance(previous.get("health"), dict):
+        # No reconstruction of lost extraction attempts or timing.
+        previous["health"] = dict(previous["health"], collection_complete=False,
+                                  baseline_sample=None, recovered=True)
     previous["processing"] = summary
     _write_members(db, row["run_id"], outcomes)
     values = dict(run_status=overall, processing_status=proc_status,
