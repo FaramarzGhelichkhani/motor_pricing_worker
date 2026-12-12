@@ -61,6 +61,43 @@ class HealthTests(unittest.TestCase):
         r = sample(40).report({str(i): "PROCESSED_OK" for i in range(40)}, base)
         self.assertEqual(r["assessment"]["severity"], "INSUFFICIENT_DATA")
 
+    def test_exact_warning_boundaries(self):
+        samples = [sample(30, n).report({str(i): "PROCESSED_OK" for i in range(30)},
+                   None, natural=True)["baseline_sample"] for n in (4, 4, 4, 4, 5)]
+        base = h.build_baseline(samples)
+        for missing, severity in ((28, "NORMAL"), (29, "WARNING"), (30, "WARNING")):
+            with self.subTest(missing=missing):
+                result = sample(100, missing).report({str(i): "PROCESSED_OK" for i in range(100)}, base)
+                self.assertEqual(result["assessment"]["severity"], severity)
+        base = h.build_baseline([sample(40, 6).report({str(i): "PROCESSED_OK" for i in range(40)},
+                                 None, natural=True)["baseline_sample"] for _ in range(5)])
+        for missing, severity in ((29, "NORMAL"), (30, "WARNING"), (31, "WARNING")):
+            result = sample(100, missing).report({str(i): "PROCESSED_OK" for i in range(100)}, base)
+            self.assertEqual(result["assessment"]["severity"], severity)
+
+    def test_truncated_baseline_cannot_report_normal(self):
+        base = dict(baseline(), scan_complete=False)
+        assessment = sample(40).report({str(i): "PROCESSED_OK" for i in range(40)}, base)["assessment"]
+        self.assertEqual(assessment["severity"], "INSUFFICIENT_DATA")
+        self.assertIn("BASELINE_SCAN_LIMIT_REACHED", assessment["reason_codes"])
+        self.assertFalse(assessment["baseline_scan_complete"])
+
+    def test_unavailable_report_handles_malformed_storage(self):
+        for prior in (None, 1, [], {"assessment": 1}, {"assessment": {"reason_codes": 1}},
+                      {"assessment": {"severity": [], "reason_codes": {"bad": 1}}}):
+            with self.subTest(prior=prior):
+                report = h.unavailable_report(prior)
+                self.assertFalse(report["collection_complete"])
+                self.assertIsNone(report["baseline_sample"])
+                self.assertEqual(report["assessment"]["reason_codes"], ["HEALTH_REPORT_UNAVAILABLE"])
+                self.assertEqual(report["assessment"]["severity"], "INSUFFICIENT_DATA")
+        report = h.unavailable_report({"assessment": {"severity": "CRITICAL",
+            "reason_codes": ["PERSISTENT_LIST_SHAPE_SUSPECTED", "arbitrary text"]}})
+        self.assertEqual(report["assessment"]["severity"], "CRITICAL")
+        self.assertEqual(report["assessment"]["reason_codes"],
+                         ["PERSISTENT_LIST_SHAPE_SUSPECTED", "HEALTH_REPORT_UNAVAILABLE"])
+        self.assertFalse(report["assessment"]["evaluation_authorized"])
+
     def test_invalid_cohort_and_truncated_collection_not_normal(self):
         m = sample(40)
         outcomes = {str(i): "PROCESSED_OK" for i in range(40)}

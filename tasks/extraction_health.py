@@ -14,6 +14,7 @@ FIELDS = ("price_source", "city", "brand_model_raw", "mileage", "title", "produc
 SIGNALS = ("extraction_errors", "schema_warnings", *FIELDS, "default_date_signal")
 MAX_TOKENS = 20000
 BASELINE_LIMIT = 32
+BASELINE_SCAN_LIMIT = 128
 MIN_RUNS = 5
 MIN_BASELINE = 150
 MIN_CURRENT = 30
@@ -26,6 +27,26 @@ def observe(monitor, method, *args):
             return getattr(monitor, method)(*args)
         except Exception:
             monitor.incomplete = True
+
+
+def unavailable_report(prior):
+    """Fixed safe fallback; never trust types or arbitrary reason text from storage."""
+    prior = prior if isinstance(prior, dict) else {}
+    assessment = prior.get("assessment")
+    assessment = assessment if isinstance(assessment, dict) else {}
+    severity = assessment.get("severity")
+    if severity not in ("WARNING", "CRITICAL"):
+        severity = "INSUFFICIENT_DATA"
+    codes = assessment.get("reason_codes")
+    # Only known crawl signals survive; never copy arbitrary stored text.
+    reasons = [code for code in ("PERSISTENT_LIST_SHAPE_SUSPECTED", "CRAWL_SHAPE_SUSPECTED")
+               if isinstance(codes, list) and code in codes]
+    return {"version": VERSION, "mode": "SHADOW", "collection_complete": False,
+            "crawl": prior.get("crawl") if isinstance(prior.get("crawl"), dict) else None,
+            "stages": prior.get("stages") if isinstance(prior.get("stages"), dict) else None,
+            "members": None, "observed_backlog": None, "baseline_sample": None,
+            "assessment": {"severity": severity, "reason_codes": reasons + ["HEALTH_REPORT_UNAVAILABLE"],
+                           "live_alert_authorized": False, "evaluation_authorized": False}}
 
 
 def optional_error_code(exc):
@@ -273,25 +294,55 @@ def build_baseline(samples):
         for key, a, n in pairs:
             counts[key] += a
             denominators[key] += n
+        if runs >= BASELINE_LIMIT:
+            break
     return {"runs": runs, "affected": dict(counts), "denominators": dict(denominators)}
 
 
 def load_baseline(db, row):
-    """At most 32 preceding successful scheduled runs over 14 operational days.
+    """Newest 32 valid samples, scanning at most 128 SQL-filtered candidates.
 
-    Project JSON path only; do not load per-member evidence or canonical history.
-    Called inside optional savepoint by Phase 1B finalization.
+    Filter eligibility and JSON types before LIMIT. Fetch only the aggregate
+    sample, never the large evidence document. Invalid counters are skipped in
+    Python; a truncated scan cannot establish NORMAL from a partial baseline.
     """
-    from sqlalchemy import select
+    from sqlalchemy import and_, or_, func, select
     from core.operational_models import cycle_runs as runs
-    samples = db.execute(select(runs.c.metrics["health"]["baseline_sample"].as_json()).where(
+    health = runs.c.metrics["health"]
+    sample = health["baseline_sample"]
+    dialect = db.get_bind().dialect.name
+
+    def flag(path, value, *, absent_ok=False):
+        if dialect == "postgresql":
+            field = runs.c.metrics
+            for key in path:
+                field = field[key]
+            kind = func.jsonb_typeof(field)
+            valid = and_(kind == "boolean", field.as_string() == ("true" if value else "false"))
+        elif dialect == "sqlite":
+            kind = func.json_type(runs.c.metrics, "$." + ".".join(path))
+            valid = kind == ("true" if value else "false")
+        else:
+            raise ValueError("Unsupported health baseline dialect")
+        return or_(kind.is_(None), valid) if absent_ok else valid
+
+    samples = db.execute(select(sample.as_json()).where(
         runs.c.run_id != row["run_id"], runs.c.job_name == row["job_name"],
         runs.c.schedule_version == row["schedule_version"], runs.c.trigger_type == "SCHEDULED",
         runs.c.run_status == "SUCCESS", runs.c.tracking_integrity == "VALID",
         runs.c.finished_at < row["started_at"],
         runs.c.operational_day >= row["operational_day"] - timedelta(days=14),
-    ).order_by(runs.c.finished_at.desc(), runs.c.run_id).limit(BASELINE_LIMIT)).scalars().all()
-    return build_baseline(samples)
+        health["version"].as_string() == VERSION,
+        sample["version"].as_string() == VERSION,
+        flag(("health", "collection_complete"), True),
+        flag(("health", "cohort_evidence_valid"), True),
+        flag(("health", "recovered"), False, absent_ok=True),
+        flag(("processing", "recovered"), False, absent_ok=True),
+        flag(("health", "baseline_sample", "eligible"), True),
+    ).order_by(runs.c.finished_at.desc(), runs.c.run_id).limit(BASELINE_SCAN_LIMIT + 1)).scalars().all()
+    result = build_baseline(samples[:BASELINE_SCAN_LIMIT])
+    result["scan_complete"] = len(samples) <= BASELINE_SCAN_LIMIT or result["runs"] == BASELINE_LIMIT
+    return result
 
 
 def evaluate_extraction_health(member, crawl, baseline, *, complete, expected_members):
@@ -306,7 +357,7 @@ def evaluate_extraction_health(member, crawl, baseline, *, complete, expected_me
     if warning:
         reasons.append("CRAWL_SHAPE_SUSPECTED")
     ready = bool(complete and member["unique_attempted"] == expected_members and baseline and
-                 baseline["runs"] >= MIN_RUNS)
+                 baseline["runs"] >= MIN_RUNS and baseline.get("scan_complete", True))
     for key in SIGNALS:
         n = _denominator(member, key)
         a = member["unique_affected"][key]
@@ -317,17 +368,22 @@ def evaluate_extraction_health(member, crawl, baseline, *, complete, expected_me
         rates[key] = {"affected": a, "n": n, "rate": rate, "baseline_n": bn,
                       "baseline_rate": br}
         enough = n >= MIN_CURRENT and bn >= MIN_BASELINE
-        if key in ("extraction_errors", "price_source") and complete and n >= MIN_CURRENT and rate >= .5:
+        if key in ("extraction_errors", "price_source") and complete and n >= MIN_CURRENT and 2*a >= n:
             critical = True
             reasons.append(f"HIGH_{key.upper()}_RATE_SUSPECTED")
-        if ready and enough and rate - br >= .15 and rate >= 2*br:
+        # Exact inclusive thresholds: 15 percentage points and 2x baseline.
+        if ready and enough and 100*(a*bn - ba*n) >= 15*n*bn and a*bn >= 2*ba*n:
             warning = True
             reasons.append(f"ELEVATED_{key.upper()}_RATE")
     ready = bool(ready and all(r["n"] >= MIN_CURRENT and r["baseline_n"] >= MIN_BASELINE for r in rates.values()))
     severity = "CRITICAL" if critical else "WARNING" if warning else "NORMAL" if ready else "INSUFFICIENT_DATA"
+    if baseline is not None and not baseline.get("scan_complete", True):
+        reasons.append("BASELINE_SCAN_LIMIT_REACHED")
     if not ready:
         reasons.append("BASELINE_OR_SAMPLE_INSUFFICIENT")
     return {"severity": severity, "reason_codes": reasons, "rates": rates,
             "baseline_runs": baseline["runs"] if baseline else None,
-            "baseline_available": baseline is not None, "threshold_policy": "PROVISIONAL_SHADOW_ONLY",
+            "baseline_available": baseline is not None,
+            "baseline_scan_complete": baseline.get("scan_complete", True) if baseline is not None else None,
+            "threshold_policy": "PROVISIONAL_SHADOW_ONLY",
             "live_alert_authorized": False, "evaluation_authorized": False}

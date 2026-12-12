@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import select, update, func, bindparam
 from sqlalchemy.exc import DBAPIError
-from tasks.extraction_health import observe, load_baseline, VERSION
+from tasks.extraction_health import observe, load_baseline, unavailable_report
 from core.models import RawListing, ProcessedListing
 from core.operational_models import cycle_runs as runs, cycle_members as members
 from tasks.cycle_tracking import (
@@ -292,17 +292,7 @@ def _finish(db, row, metrics, stop_reason, *, recovery=False, new_attempt=None):
                 evidence_valid=crawl_ok and count_verified)
         except Exception:
             # Unknown diagnostics cannot roll back already verified outcomes.
-            prior_health = previous.get("health")
-            prior_health = dict(prior_health) if isinstance(prior_health, dict) else {}
-            assessment = dict(prior_health.get("assessment") or {})
-            if assessment.get("severity") not in ("CRITICAL", "WARNING"):
-                assessment["severity"] = "INSUFFICIENT_DATA"
-            assessment.update(reason_codes=list(assessment.get("reason_codes", ())) +
-                              ["HEALTH_REPORT_UNAVAILABLE"], live_alert_authorized=False,
-                              evaluation_authorized=False)
-            previous["health"] = dict(prior_health, version=VERSION, mode="SHADOW",
-                                      collection_complete=False, baseline_sample=None,
-                                      assessment=assessment)
+            previous["health"] = unavailable_report(previous.get("health"))
     elif recovery and isinstance(previous.get("health"), dict):
         # No reconstruction of lost extraction attempts or timing.
         previous["health"] = dict(previous["health"], collection_complete=False,

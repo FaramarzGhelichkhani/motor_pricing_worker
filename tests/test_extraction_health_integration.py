@@ -167,12 +167,35 @@ class HealthIntegrationCases:
         self.assertFalse(row["metrics"]["health"]["collection_complete"])
         self.assertFalse(row["metrics"]["health"]["baseline_sample"]["eligible"])
 
+    def test_report_failure_with_corrupt_prior_health_commits(self):
+        for i, bad in enumerate(({"assessment": 1}, {"assessment": {"reason_codes": 1}},
+                                 {"assessment": {"severity": "CRITICAL", "reason_codes": None}})):
+            token = f"member-{i}"
+            ctx = self.new_run((token,))
+            self.outcome(token)
+            row, _ = self.read(ctx)
+            self.db.execute(update(runs).where(runs.c.run_id == ctx.run_id).values(
+                metrics=dict(row["metrics"], health=bad)))
+            self.db.commit()
+            metrics = pt.ProcessingMetrics()
+            metrics.health_monitor = h.HealthMonitor()
+            with patch.object(metrics.health_monitor, "report", side_effect=ValueError("fixture")):
+                self.finish(ctx, metrics=metrics)
+            row, outcomes = self.read(ctx)
+            self.assertEqual((row["run_status"], outcomes[token]), ("SUCCESS", "PROCESSED_OK"))
+            health = row["metrics"]["health"]
+            self.assertFalse(health["collection_complete"])
+            self.assertIsNone(health["baseline_sample"])
+            self.assertIn("HEALTH_REPORT_UNAVAILABLE", health["assessment"]["reason_codes"])
+            self.assertFalse(health["assessment"]["evaluation_authorized"])
+
     def test_baseline_query_excludes_late_manual_invalid_and_old_samples(self):
         now = datetime.now(timezone.utc)
         row = {"run_id": uuid4(), "job_name": "crawl_and_process", "schedule_version": "test-version",
                "started_at": now, "operational_day": now.date()}
-        baseline_sample = sample(40).report({str(i): "PROCESSED_OK" for i in range(40)},
-                                             None, natural=True)["baseline_sample"]
+        report = sample(40).report({str(i): "PROCESSED_OK" for i in range(40)}, None, natural=True)
+        baseline_sample = report["baseline_sample"]
+        health = {key: report[key] for key in ("version", "collection_complete", "cohort_evidence_valid", "baseline_sample")}
         def add(i, **overrides):
             start = now - timedelta(days=2, minutes=i)
             finish = start + timedelta(seconds=30)
@@ -182,7 +205,7 @@ class HealthIntegrationCases:
                           run_status="SUCCESS", crawl_status="COMPLETE", processing_status="COMPLETE",
                           evaluation_status="BLOCKED", started_at=start, crawl_finished_at=finish,
                           process_finished_at=finish, finished_at=finish,
-                          metrics={"health": {"baseline_sample": baseline_sample}})
+                          metrics={"health": health})
             values.update(overrides)
             self.db.execute(insert(runs).values(**values))
         for i in range(5):
@@ -192,11 +215,44 @@ class HealthIntegrationCases:
         add(8, operational_day=(now-timedelta(days=20)).date())
         add(9, schedule_version="wrong")
         add(10, run_status="PARTIAL", tracking_integrity="INVALID")
-        add(11, metrics={"health": {"baseline_sample": dict(baseline_sample, version="old")}})
+        add(11, metrics={"health": dict(health, baseline_sample=dict(baseline_sample, version="old"))})
+        # Newer ineligible rows must not consume the valid sample limit.
+        for i in range(32):
+            add(-i-1, metrics={})
+        add(-40, metrics={"health": dict(health, recovered=True, collection_complete=False)})
+        add(-41, metrics={"health": dict(health, recovered=True)})
+        add(-42, metrics={"health": dict(health, collection_complete=False)})
+        add(-43, metrics={"health": dict(health, collection_complete="true")})
+        add(-44, metrics={"health": dict(health, collection_complete=1)})
+        add(-45, metrics={"health": health, "processing": {"recovered": True}})
+        add(-46, metrics={"health": dict(health, cohort_evidence_valid=False)})
+        add(-47, metrics={"health": dict(health, baseline_sample=dict(baseline_sample, eligible="true"))})
+        add(-48, metrics={"health": dict(health, recovered=None)})
+        add(-49, metrics={"health": dict(health, version="old")})
+        # Structurally eligible but invalid counters: Python must skip these.
+        bad = dict(baseline_sample, member=dict(baseline_sample["member"], unique_attempted=-1))
+        for i in range(32):
+            add(-100-i, metrics={"health": dict(health, baseline_sample=bad)})
         self.db.commit()
         result = h.load_baseline(self.db, row)
         self.assertEqual(result["runs"], 5)
         self.assertEqual(result["denominators"]["price_source"], 200)
+        self.assertTrue(result["scan_complete"])
+        self.db.rollback()
+        for i in range(h.BASELINE_SCAN_LIMIT):
+            add(-200-i, metrics={"health": dict(health, baseline_sample=bad)})
+        self.db.commit()
+        truncated = h.load_baseline(self.db, row)
+        self.assertEqual(truncated["runs"], 0)
+        self.assertFalse(truncated["scan_complete"])
+        self.db.rollback()
+        # More than the scan budget exists, but newest 32 valid samples suffice.
+        for i in range(h.BASELINE_LIMIT + 1):
+            add(-400-i)
+        self.db.commit()
+        capped = h.load_baseline(self.db, row)
+        self.assertEqual(capped["runs"], h.BASELINE_LIMIT)
+        self.assertTrue(capped["scan_complete"])
         self.db.rollback()
 
     def test_recovery_does_not_invent_health_or_baseline(self):
