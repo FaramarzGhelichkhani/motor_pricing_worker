@@ -6,7 +6,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB
 
-operational_metadata = MetaData()
+operational_metadata = MetaData(schema="public")
 json_type = JSON().with_variant(JSONB(), "postgresql")
 
 cycle_runs = Table(
@@ -50,7 +50,7 @@ Index("idx_worker_cycle_day_job", cycle_runs.c.operational_day, cycle_runs.c.job
 
 cycle_members = Table(
     "worker_cycle_members", operational_metadata,
-    Column("run_id", Uuid(), ForeignKey("worker_cycle_runs.run_id"), primary_key=True),
+    Column("run_id", Uuid(), ForeignKey("public.worker_cycle_runs.run_id"), primary_key=True),
     Column("token", String, primary_key=True),
     Column("first_seen_at", DateTime(timezone=True), nullable=False),
     Column("registered_at", DateTime(timezone=True), nullable=False, server_default=func.now()),

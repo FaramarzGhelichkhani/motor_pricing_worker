@@ -4,7 +4,8 @@ No processor verification or opportunity eligibility is implemented here.
 Only caller-approved migration creates the operational tables.
 """
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+import json
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -14,8 +15,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from core.operational_models import cycle_runs as runs, cycle_members as members
 
-SCHEDULE_VERSION = "tehran-crawl-v1:09:00,15:00,20:30,00:00"
-SLOTS = ("09:00", "15:00", "20:30", "00:00")
+from core.crawl_schedule import JOB_NAME, SCHEDULE_VERSION, SLOTS, TEHRAN, operational_day, validate_slot
 
 
 class TrackingAbort(RuntimeError):
@@ -26,8 +26,24 @@ class DuplicateSlot(TrackingAbort):
     pass
 
 
-class TrackingUnavailable(RuntimeError):
-    """Registration definitely did not commit; caller may run legacy path."""
+class TrackingUnavailable(TrackingAbort):
+    """Registration failed. Never authorizes an untracked crawl."""
+
+
+class OwnershipLost(TrackingAbort):
+    pass
+
+
+class RegistrationUnconfirmed(TrackingAbort):
+    pass
+
+
+class CompletionUnconfirmed(TrackingAbort):
+    pass
+
+
+class RawStorageFailed(TrackingAbort):
+    pass
 
 
 @dataclass
@@ -37,16 +53,60 @@ class RunContext:
     scheduled_slot: datetime | None
     trigger_type: str
     valid: bool = True
+    schedule_version: str = SCHEDULE_VERSION
 
 
-def operational_day(slot):
-    if slot.tzinfo is None or slot.utcoffset() is None:
-        raise ValueError("Scheduled slot must be timezone aware")
-    local = slot.astimezone(ZoneInfo("Asia/Tehran"))
-    if local.strftime("%H:%M") == "00:00":
-        return local.date() - timedelta(days=1)
-    return local.date()
+def _sqlstate(exc):
+    original = getattr(exc, "orig", exc)
+    return getattr(original, "pgcode", None) or getattr(original, "sqlstate", None)
 
+
+def _registration_code(exc):
+    code = _sqlstate(exc)
+    if code in ("55P03", "57014", "40001", "40P01"):
+        return {"55P03": "REGISTRATION_LOCK_CONTENTION", "57014": "REGISTRATION_TIMEOUT",
+                "40001": "REGISTRATION_SERIALIZATION", "40P01": "REGISTRATION_DEADLOCK"}[code]
+    if code == "42P01":
+        return "REGISTRATION_TABLE_UNAVAILABLE"
+    if code and code.startswith("08"):
+        return "REGISTRATION_CONNECTION_FAILED"
+    return "RUN_REGISTRATION_FAILED"
+
+
+def _rollback_or_abort(db, code):
+    try:
+        db.rollback()
+    except Exception:
+        try:
+            db.invalidate()
+        except Exception:
+            pass
+        raise TrackingAbort(code) from None
+
+
+def _stored_slot(db, slot):
+    # SQLite drops offsets. Only synthetic SQLite timestamps are interpreted
+    # as UTC, because create_run stores UTC. PostgreSQL must return aware values.
+    if slot is not None and (slot.tzinfo is None or slot.utcoffset() is None):
+        if db.get_bind().dialect.name != "sqlite":
+            raise ValueError("Stored scheduled slot is naive")
+        slot = slot.replace(tzinfo=timezone.utc)
+    return slot
+
+
+def _validate_run_row(db, row):
+    slot = _stored_slot(db, row["scheduled_slot"])
+    if row["job_name"] != JOB_NAME or row["schedule_version"] != SCHEDULE_VERSION:
+        raise OwnershipLost("RUN_SCHEDULE_CONTRACT_MISMATCH")
+    if row["trigger_type"] == "SCHEDULED":
+        if slot is None:
+            raise OwnershipLost("RUN_SLOT_MISSING")
+        validate_slot(slot)
+        if operational_day(slot) != row["operational_day"]:
+            raise OwnershipLost("RUN_OPERATIONAL_DAY_MISMATCH")
+    elif row["trigger_type"] != "MANUAL" or slot is not None:
+        raise OwnershipLost("RUN_TRIGGER_MISMATCH")
+    return slot
 
 def _dialect_insert(db, table):
     return {"postgresql": pg_insert, "sqlite": sqlite_insert}[db.get_bind().dialect.name](table)
@@ -63,40 +123,66 @@ def _owner(context):
             runs.c.run_status == "RUNNING")
 
 
-def _cas(db, context, expected_crawl, **values):
+def _cas(db, context, expected_crawl, *, extra=(), **values):
     result = db.execute(update(runs).where(*_owner(context),
-        runs.c.crawl_status == expected_crawl).values(updated_at=func.now(), **values))
+        runs.c.crawl_status == expected_crawl, *extra).values(updated_at=func.now(), **values))
     if result.rowcount != 1:
-        raise TrackingAbort("RUN_OWNERSHIP_LOST")
+        raise OwnershipLost("RUN_OWNERSHIP_LOST")
 
 
 def _locked_owner(db, context, *, require_valid=True):
     row = db.execute(select(runs.c.tracking_integrity).where(
         *_owner(context), runs.c.crawl_status == "RUNNING").with_for_update()).first()
-    if row is None or (require_valid and row[0] != "VALID"):
-        raise TrackingAbort("RUN_OWNERSHIP_OR_INTEGRITY_LOST")
+    if row is None:
+        raise OwnershipLost("RUN_OWNERSHIP_LOST")
+    if require_valid and row[0] != "VALID":
+        raise OwnershipLost("RUN_INTEGRITY_LOST")
     return row[0]
 
 
+def _resolve_registration(db, context, expected_day):
+    """Only positive evidence for our exact, unstarted attempt permits spawn.
+
+    An absent row may still be an in-flight COMMIT. Never insert again here.
+    """
+    try:
+        db.invalidate()
+        _bounded(db)
+        row = db.execute(select(runs).where(runs.c.run_id == context.run_id)
+                         .with_for_update()).mappings().one_or_none()
+        if (row is None or row["attempt_id"] != context.attempt_id
+                or row["run_status"] != "RUNNING" or row["crawl_status"] != "NOT_STARTED"
+                or row["tracking_integrity"] != "VALID"
+                or row["processing_status"] != "NOT_VERIFIED" or row["evaluation_status"] != "BLOCKED"
+                or row["trigger_type"] != context.trigger_type
+                or row["operational_day"] != expected_day
+                or _validate_run_row(db, row) != context.scheduled_slot):
+            raise RegistrationUnconfirmed("RUN_REGISTRATION_COMMIT_UNKNOWN")
+        db.rollback()
+        return context
+    except Exception:
+        _rollback_or_abort(db, "REGISTRATION_RESOLUTION_ROLLBACK_UNKNOWN")
+        # Identifiers are intentionally included, never DSNs or exception payloads.
+        raise RegistrationUnconfirmed(
+            f"RUN_REGISTRATION_COMMIT_UNKNOWN run={context.run_id} attempt={context.attempt_id}"
+        ) from None
+
+
 def create_run(db, scheduled_slot=None):
-    """Register before spawn; no takeover, no timestamp-based membership."""
+    """Register before spawn; no fallback, takeover or second insert on uncertainty."""
     trigger = "MANUAL" if scheduled_slot is None else "SCHEDULED"
     if scheduled_slot is not None:
-        if scheduled_slot.tzinfo is None or scheduled_slot.utcoffset() is None:
-            raise ValueError("Naive scheduled slot")
-        local = scheduled_slot.astimezone(ZoneInfo("Asia/Tehran"))
-        if local.strftime("%H:%M") not in SLOTS or local.second or local.microsecond:
-            raise ValueError("Unexpected scheduled slot")
+        validate_slot(scheduled_slot)
         day = operational_day(scheduled_slot)
         scheduled_slot = scheduled_slot.astimezone(timezone.utc)
     else:
-        day = datetime.now(ZoneInfo("Asia/Tehran")).date()
+        day = datetime.now(ZoneInfo(TEHRAN)).date()
     context = RunContext(uuid4(), uuid4(), scheduled_slot, trigger)
     try:
         _bounded(db)
         stmt = _dialect_insert(db, runs).values(
             run_id=context.run_id, attempt_id=context.attempt_id,
-            job_name="crawl_and_process", trigger_type=trigger,
+            job_name=JOB_NAME, trigger_type=trigger,
             scheduled_slot=scheduled_slot, operational_day=day,
             schedule_version=SCHEDULE_VERSION, tracking_integrity="VALID",
             run_status="RUNNING", crawl_status="NOT_STARTED",
@@ -108,20 +194,16 @@ def create_run(db, scheduled_slot=None):
     except DuplicateSlot:
         raise
     except Exception as exc:
-        # No COMMIT was issued.
-        try:
-            db.rollback()
-        except Exception:
-            db.invalidate()
-        raise TrackingUnavailable("RUN_REGISTRATION_FAILED") from None
+        # Even a definitely rolled-back INSERT does not prove a competing
+        # transaction does not own this slot. Fail closed, no legacy spawn.
+        code = _registration_code(exc)
+        _rollback_or_abort(db, "REGISTRATION_ROLLBACK_UNKNOWN")
+        raise TrackingUnavailable(code) from None
     try:
         db.commit()
-    except Exception as exc:
-        # Do not spawn a second/untracked child on ambiguous registration.
-        db.invalidate()
-        raise TrackingAbort("RUN_REGISTRATION_COMMIT_UNKNOWN") from None
+    except Exception:
+        return _resolve_registration(db, context, day)
     return context
-
 
 def prepare_run(scheduled_slot=None):
     """Short-lived parent registration; no scientific imports/connections."""
@@ -141,15 +223,58 @@ def start_crawl(db, run_id, attempt_id):
             runs.c.attempt_id == attempt_id,
             runs.c.tracking_integrity == "VALID")).mappings().one_or_none()
         if row is None:
-            raise TrackingAbort("RUN_NOT_OWNED")
-        context = RunContext(run_id, attempt_id, row["scheduled_slot"], row["trigger_type"])
-        _cas(db, context, "NOT_STARTED", crawl_status="RUNNING")
+            raise OwnershipLost("RUN_NOT_OWNED")
+        slot = _validate_run_row(db, row)
+        context = RunContext(run_id, attempt_id, slot, row["trigger_type"],
+                             schedule_version=row["schedule_version"])
+        _cas(db, context, "NOT_STARTED", extra=(
+            runs.c.tracking_integrity == "VALID",
+            runs.c.job_name == JOB_NAME,
+            runs.c.schedule_version == context.schedule_version,
+            runs.c.trigger_type == context.trigger_type,
+            runs.c.scheduled_slot == slot,
+            runs.c.operational_day == row["operational_day"],
+            runs.c.processing_status == "NOT_VERIFIED", runs.c.evaluation_status == "BLOCKED",
+        ), crawl_status="RUNNING")
         db.commit()
         return context
+    except OwnershipLost:
+        _rollback_or_abort(db, "CRAWL_START_ROLLBACK_UNKNOWN")
+        raise
     except Exception:
-        db.rollback()
+        _rollback_or_abort(db, "CRAWL_START_ROLLBACK_UNKNOWN")
         raise TrackingAbort("CRAWL_START_NOT_CONFIRMED") from None
 
+
+def verify_processing_owner(db, context):
+    """Short read before processing, not a distributed processor lock.
+
+    A completed PARTIAL crawl may process its existing general queue, but
+    only the same attempt may do so. Recovery still requires old child stopped.
+    """
+    try:
+        _bounded(db)
+        row = db.execute(select(runs).where(
+            runs.c.run_id == context.run_id, runs.c.attempt_id == context.attempt_id
+        )).mappings().one_or_none()
+        if row is None:
+            raise OwnershipLost("PROCESSOR_OWNERSHIP_LOST")
+        if (_validate_run_row(db, row) != context.scheduled_slot
+                or row["trigger_type"] != context.trigger_type
+                or row["schedule_version"] != context.schedule_version
+                or row["crawl_finished_at"] is None
+                or row["evaluation_status"] != "BLOCKED" or row["processing_status"] != "NOT_VERIFIED"
+                or (row["run_status"], row["crawl_status"]) not in
+                    (("RUNNING", "COMPLETE"), ("PARTIAL", "PARTIAL"))
+                or row["tracking_integrity"] != ("VALID" if context.valid else "INVALID")):
+            raise OwnershipLost("PROCESSOR_OWNERSHIP_OR_COMPLETION_LOST")
+        db.rollback()
+    except OwnershipLost:
+        _rollback_or_abort(db, "PROCESSOR_OWNER_ROLLBACK_UNKNOWN")
+        raise
+    except Exception:
+        _rollback_or_abort(db, "PROCESSOR_OWNER_ROLLBACK_UNKNOWN")
+        raise CompletionUnconfirmed("PROCESSOR_OWNERSHIP_UNCONFIRMED") from None
 
 def mark_spawn_failed(context, code="SPAWN_FAILED"):
     from core.database import SessionLocal, engine
@@ -173,18 +298,33 @@ def _invalidate_run(db, context):
     context.valid = False
 
 
-def _fallback(db, context, stmt):
+def _store_invalid_batch(db, context, stmt):
     try:
-        _invalidate_run(db, context)
         _bounded(db)
         if _locked_owner(db, context, require_valid=False) != "INVALID":
-            raise TrackingAbort("INVALIDATION_NOT_CONFIRMED")
+            raise OwnershipLost("INVALIDATION_NOT_CONFIRMED")
         count = db.execute(stmt).rowcount
         db.commit()
         return count
-    except Exception as exc:
-        db.rollback()
-        raise TrackingAbort("TRACKING_FALLBACK_UNSAFE") from None
+    except OwnershipLost:
+        _rollback_or_abort(db, "FALLBACK_ROLLBACK_UNKNOWN")
+        raise
+    except Exception:
+        _rollback_or_abort(db, "FALLBACK_ROLLBACK_UNKNOWN")
+        raise RawStorageFailed("LEGACY_FALLBACK_STORAGE_UNCONFIRMED") from None
+
+
+def _fallback(db, context, stmt):
+    try:
+        _invalidate_run(db, context)
+    except OwnershipLost:
+        _rollback_or_abort(db, "INVALIDATION_ROLLBACK_UNKNOWN")
+        raise
+    except Exception:
+        # No fallback on ambiguous invalidation, even if it might have committed.
+        _rollback_or_abort(db, "INVALIDATION_ROLLBACK_UNKNOWN")
+        raise TrackingAbort("TRACKING_INVALIDATION_UNCONFIRMED") from None
+    return _store_invalid_batch(db, context, stmt)
 
 
 def _resolve_commit(db, context, raw_table, returned, stmt):
@@ -213,35 +353,37 @@ def _resolve_commit(db, context, raw_table, returned, stmt):
             db.rollback()
             return len(returned)
         if not raw_rows and not member_rows:
-            # Keep ownership lock through invalidation, no network retry.
+            # Release the observation lock; _fallback reacquires and rechecks ownership.
             db.rollback()
             return _fallback(db, context, stmt)
         raise TrackingAbort("RAW_MEMBERSHIP_COMMIT_UNKNOWN")
-    except Exception as exc:
-        db.rollback()
+    except TrackingAbort:
+        _rollback_or_abort(db, "COMMIT_RESOLUTION_ROLLBACK_UNKNOWN")
+        raise
+    except Exception:
+        _rollback_or_abort(db, "COMMIT_RESOLUTION_ROLLBACK_UNKNOWN")
         raise TrackingAbort("RAW_MEMBERSHIP_COMMIT_UNKNOWN") from None
 
 
 def save_tracked_batch(db, context, raw_table, stmt):
     """One transaction: lock owner, INSERT Raw RETURNING, insert Membership."""
     if not context.valid:
-        try:
-            _bounded(db)
-            if _locked_owner(db, context, require_valid=False) != "INVALID":
-                raise TrackingAbort("INVALIDATION_NOT_CONFIRMED")
-            count = db.execute(stmt).rowcount
-            db.commit()
-            return count
-        except Exception as exc:
-            db.rollback()
-            raise TrackingAbort("LEGACY_FALLBACK_STORAGE_FAILED") from None
+        return _store_invalid_batch(db, context, stmt)
     try:
         _bounded(db)
         _locked_owner(db, context)
+    except OwnershipLost:
+        _rollback_or_abort(db, "TRACKING_LOCK_ROLLBACK_UNKNOWN")
+        raise
+    except Exception:
+        _rollback_or_abort(db, "TRACKING_LOCK_ROLLBACK_UNKNOWN")
+        raise TrackingAbort("TRACKING_LOCK_UNCONFIRMED") from None
+    try:
         returned = db.execute(stmt.returning(raw_table.c.token, raw_table.c.crawled_at)).mappings().all()
-    except Exception as exc:
-        db.rollback()
-        raise TrackingAbort("TRACKED_RAW_INSERT_FAILED") from None
+    except Exception:
+        _rollback_or_abort(db, "RAW_STORAGE_ROLLBACK_UNKNOWN")
+        # Canonical storage failure: do not refetch the already received page.
+        raise RawStorageFailed("TRACKED_RAW_INSERT_FAILED") from None
     if not returned:
         db.rollback()
         return 0
@@ -253,18 +395,62 @@ def save_tracked_batch(db, context, raw_table, stmt):
              "first_seen_at": row["crawled_at"], "processing_status": "NOT_VERIFIED"}
             for row in returned
         ])
-    except Exception as exc:
-        try:
-            db.rollback()
-        except Exception as rollback_exc:
-            db.invalidate()
-            raise TrackingAbort("MEMBERSHIP_ROLLBACK_UNKNOWN") from None
+    except Exception:
+        _rollback_or_abort(db, "MEMBERSHIP_ROLLBACK_UNKNOWN")
         return _fallback(db, context, stmt)
     try:
         db.commit()
     except Exception:
         return _resolve_commit(db, context, raw_table, returned, stmt)
     return len(returned)
+
+
+def _mapping(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _has_value(value):
+    return ((isinstance(value, str) and bool(value.strip()))
+            or (isinstance(value, (int, float)) and not isinstance(value, bool)))
+
+
+def _detail_has_evidence(raw):
+    """Diagnostic only, based on the paths read by the existing extractor."""
+    if not isinstance(raw, dict):
+        return False
+    # Malformed known containers cannot establish trustworthy detail evidence.
+    for key, kind in (("seo", dict), ("webengage", dict), ("sections", list)):
+        if raw.get(key) is not None and not isinstance(raw[key], kind):
+            return False
+    schema = _mapping(_mapping(raw.get("seo")).get("post_seo_schema"))
+    if any(_has_value(schema.get(key)) for key in ("model", "description")):
+        return True
+    if _has_value(_mapping(schema.get("offers")).get("price")):
+        return True
+    we = _mapping(raw.get("webengage"))
+    if any(_has_value(we.get(key)) for key in ("price", "brand_model")):
+        return True
+    sections = raw.get("sections")
+    for section in sections if isinstance(sections, list) else ():
+        section = _mapping(section)
+        widgets = section.get("widgets")
+        for widget in widgets if isinstance(widgets, list) else ():
+            widget = _mapping(widget)
+            data = _mapping(widget.get("data"))
+            kind = widget.get("widget_type")
+            if section.get("section_name") == "LIST_DATA":
+                if kind == "UNEXPANDABLE_ROW" and _has_value(data.get("title")) and _has_value(data.get("value")):
+                    return True
+                items = data.get("items")
+                if kind == "GROUP_INFO_ROW" and isinstance(items, list) and any(
+                    _has_value(_mapping(item).get("title")) and _has_value(_mapping(item).get("value"))
+                    for item in items
+                ):
+                    return True
+            if (section.get("section_name") == "DESCRIPTION" and kind == "DESCRIPTION_ROW"
+                    and data.get("is_primary") and _has_value(data.get("text"))):
+                return True
+    return False
 
 
 @dataclass
@@ -276,24 +462,36 @@ class CrawlObservation:
     accounted: set = field(default_factory=set)
     unresolved_details: set = field(default_factory=set)
     schema_details: set = field(default_factory=set)
+    pagination_seen: set = field(default_factory=set)
     insert_conflicts: int = 0
-    retries: int = 0
+    page_failures: int = 0
+    retries_scheduled: int = 0
+    retry_attempts: int = 0
     schema_failures: int = 0
-    completion_reason: str = "PAGE_LIMIT"
+    completion_reason: str = "NOT_COMPLETED"
     pagination_unverified: bool = False
 
     def record_detail(self, token, raw):
-        if not raw:
+        if raw is None:
             self.unresolved_details.add(token)
-        elif not isinstance(raw, dict) or not any(
-            (key in raw and isinstance(raw[key], expected))
-            for key, expected in (("seo", dict), ("webengage", dict), ("sections", list))
-        ):
+        elif not _detail_has_evidence(raw):
             self.schema_details.add(token)
             self.unresolved_details.add(token)
         else:
             self.unresolved_details.discard(token)
             self.schema_details.discard(token)
+
+    def record_pagination(self, pagination, saved_payload):
+        cursor = _mapping(pagination).get("data")
+        # No captured terminal-page contract is currently verified. Empty or
+        # malformed cursors remain unverified; never generate extra HTTP calls.
+        if not isinstance(cursor, dict) or not cursor:
+            self.pagination_unverified = True
+            return
+        fingerprint = json.dumps(cursor, sort_keys=True, separators=(",", ":"))
+        if cursor == saved_payload or fingerprint in self.pagination_seen:
+            self.pagination_unverified = True
+        self.pagination_seen.add(fingerprint)
 
     def result(self):
         return {
@@ -303,20 +501,21 @@ class CrawlObservation:
             "unique_discovered": len(self.discovered),
             "existing_tokens": len(self.existing),
             "insert_conflicts": self.insert_conflicts,
-            # The current API has no verified permanent-unavailability contract.
             "detail_unavailable": None,
             "detail_transient_unresolved": len(self.unresolved_details),
             "unaccounted_tokens": len(self.discovered - self.existing - self.accounted),
             "pagination_unverified": self.pagination_unverified,
             "schema_failures": self.schema_failures + len(self.schema_details),
-            "retries": self.retries,
+            "page_failures": self.page_failures,
+            "retries_scheduled": self.retries_scheduled,
+            "retry_attempts": self.retry_attempts,
+            "retries": self.retry_attempts,
             "completion_reason": self.completion_reason,
-            "complete": (self.completion_reason in ("PAGE_LIMIT", "EXPLICIT_PAGINATION_END")
+            "complete": (self.completion_reason == "PAGE_LIMIT"
                          and not self.unresolved_details
                          and not self.pagination_unverified
                          and self.discovered <= (self.existing | self.accounted)),
         }
-
 
 def mark_crawl_complete(db, context, result):
     """Durable marker BEFORE processing. Overall SUCCESS is reserved for 1B."""
@@ -335,29 +534,36 @@ def mark_crawl_complete(db, context, result):
             values.update(run_status="PARTIAL", finished_at=func.now())
         _cas(db, context, "RUNNING", **values)
         db.commit()
+    except OwnershipLost:
+        _rollback_or_abort(db, "COMPLETION_ROLLBACK_UNKNOWN")
+        raise
     except Exception:
-        db.rollback()
-        raise TrackingAbort("CRAWL_COMPLETION_NOT_CONFIRMED") from None
+        _rollback_or_abort(db, "COMPLETION_ROLLBACK_UNKNOWN")
+        raise CompletionUnconfirmed("CRAWL_COMPLETION_NOT_CONFIRMED") from None
 
 
-def mark_crawl_failed(db, context, result=None):
+def mark_crawl_failed(db, context, result=None, *, error_code="CRAWL_NOT_COMPLETED"):
     try:
         db.rollback()
         _bounded(db)
         _locked_owner(db, context, require_valid=False)
+        prior = db.execute(select(runs.c.failure_stage, runs.c.error_code).where(*_owner(context))).one()
         count = db.execute(select(func.count()).select_from(members).where(
             members.c.run_id == context.run_id)).scalar_one()
         metrics = dict(result or {}, inserted_tokens=count, complete=False,
+                       final_error_code=error_code,
                        completion_reason="CRAWL_NOT_COMPLETED")
         status = "PARTIAL" if count or (result and result.get("pages_completed")) else "FAILED"
         _cas(db, context, "RUNNING", run_status=status, crawl_status=status,
              finished_at=func.now(), crawl_finished_at=func.now(),
-             failure_stage="CRAWL", error_code="CRAWL_NOT_COMPLETED", metrics=metrics,
+             failure_stage=prior.failure_stage or "CRAWL", error_code=prior.error_code or error_code, metrics=metrics,
              completion_reason="CRAWL_NOT_COMPLETED")
         db.commit()
+    except OwnershipLost:
+        _rollback_or_abort(db, "FAILURE_MARKER_ROLLBACK_UNKNOWN")
+        raise
     except Exception:
-        db.rollback()
-        # Never turn an unconfirmed state into success.
+        _rollback_or_abort(db, "FAILURE_MARKER_ROLLBACK_UNKNOWN")
         raise TrackingAbort("CRAWL_FAILURE_MARKER_NOT_CONFIRMED") from None
 
 

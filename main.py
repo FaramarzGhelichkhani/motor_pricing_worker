@@ -6,6 +6,7 @@ import sys
 import time
 
 import schedule
+from core.crawl_schedule import SLOTS, TEHRAN
 
 
 def job_crawl_and_process(tracking_ids=None):
@@ -26,28 +27,27 @@ def job_crawl_and_process(tracking_ids=None):
         # 1. اجرای کرالر
         print("start to crawl")
         if tracking_ids is not None:
-            from tasks.cycle_tracking import start_crawl, mark_crawl_complete, mark_crawl_failed
+            from tasks.cycle_tracking import (start_crawl, mark_crawl_complete, mark_crawl_failed,
+                                              verify_processing_owner, TrackingAbort, OwnershipLost)
             context = start_crawl(db, *tracking_ids)
-            crawler = DivarEnterpriseCrawler(db=db, target_pages=TARGET_PAGE, run_context=context)
+            crawler = None
             try:
+                crawler = DivarEnterpriseCrawler(db=db, target_pages=TARGET_PAGE, run_context=context)
                 result = crawler.run(force_new_cycle=True)
-            except Exception:
-                try:
-                    mark_crawl_failed(db, context, crawler.observation.result())
-                except Exception:
-                    print("TRACKING: crawl failure marker unavailable", flush=True)
+            except Exception as exc:
+                if not isinstance(exc, OwnershipLost):
+                    try:
+                        # Tracking errors are sanitized codes; never persist external exception text.
+                        code = str(exc) if isinstance(exc, TrackingAbort) else "CRAWL_NOT_COMPLETED"
+                        observation = getattr(crawler, "observation", None)
+                        mark_crawl_failed(db, context, observation.result() if observation else {}, error_code=code)
+                    except Exception:
+                        print("TRACKING: crawl failure marker unavailable", flush=True)
                 raise
-            try:
-                mark_crawl_complete(db, context, result)
-            except Exception:
-                # The crawl has already ended. Do not retry its network calls.
-                # Preserve the ordinary queue processor; no verified marker means
-                # no tracked success in Phase 1B.
-                print("TRACKING: crawl completion marker unavailable; processor only", flush=True)
-                try:
-                    mark_crawl_failed(db, context, crawler.observation.result())
-                except Exception:
-                    print("TRACKING: crawl failure marker unavailable", flush=True)
+            # A failed/ambiguous completion marker cannot authorize processing.
+            # Do not retry the crawl or overwrite a possibly committed marker.
+            mark_crawl_complete(db, context, result)
+            verify_processing_owner(db, context)
         else:
             crawler = DivarEnterpriseCrawler(db=db, target_pages=TARGET_PAGE)
             crawler.run(force_new_cycle=True)
@@ -65,6 +65,8 @@ def job_crawl_and_process(tracking_ids=None):
                 
             print(f"⏳ Remaining raw listings to process: {pending_count}")
             
+            if context is not None:
+                verify_processing_owner(db, context)
             processed_in_batch = run_processing_cycle(db, batch_size=BATCH_SIZE)
             
             if processed_in_batch == 0:
@@ -100,13 +102,15 @@ def run_child_job(name, tracking_ids=None, without_tracking=False):
     if not enabled("WORKER_SCHEDULER_ENABLED"):
         raise SystemExit("Worker scheduler disabled; job execution refused.")
     if name == "crawl_and_process":
-        if tracking_ids is None and not without_tracking and run_tracking_enabled():
-            from tasks.cycle_tracking import prepare_run, TrackingUnavailable
+        if without_tracking and run_tracking_enabled():
+            raise SystemExit("TRACKING: untracked override refused while tracking enabled")
+        if tracking_ids is None and run_tracking_enabled():
+            from tasks.cycle_tracking import prepare_run, TrackingAbort
             try:
                 context = prepare_run()
                 tracking_ids = (context.run_id, context.attempt_id)
-            except TrackingUnavailable:
-                print("TRACKING: manual registration unavailable; legacy only", flush=True)
+            except TrackingAbort as exc:
+                raise SystemExit(f"TRACKING: manual registration refused: {exc}") from None
             except Exception:
                 raise SystemExit("TRACKING: manual registration could not be verified") from None
         if tracking_ids is None:
@@ -151,20 +155,18 @@ def run_scheduled_job(name, scheduled_slot=None):
     else:
         command = [sys.executable, "-u", os.path.abspath(__file__), "--run-job", name]
     context = None
-    if name == "crawl_and_process" and scheduled_slot is False:
-        command.append("--without-tracking")
-    elif name == "crawl_and_process" and run_tracking_enabled():
-        from tasks.cycle_tracking import prepare_run, DuplicateSlot, TrackingUnavailable, TrackingAbort
+    if name == "crawl_and_process" and run_tracking_enabled():
+        from tasks.cycle_tracking import prepare_run, DuplicateSlot, TrackingAbort
+        if scheduled_slot is None or scheduled_slot is False:
+            print("TRACKING: scheduled slot missing; not spawning", flush=True)
+            return
         try:
             context = prepare_run(scheduled_slot)
         except DuplicateSlot:
             print("TRACKING: duplicate scheduled slot; skipped", flush=True)
             return
-        except TrackingUnavailable:
-            print("TRACKING: registration unavailable; legacy only", flush=True)
-            command.append("--without-tracking")
-        except TrackingAbort:
-            print("TRACKING: registration outcome unknown; not spawning", flush=True)
+        except TrackingAbort as exc:
+            print(f"TRACKING: registration refused; not spawning: {exc}", flush=True)
             return
         except Exception:
             print("TRACKING: registration could not be verified; not spawning", flush=True)
@@ -203,27 +205,22 @@ def register_crawl_job(at):
         # schedule 1.2.2 stores next_run as naive *system-local* time.
         # It is still the due slot when Job.run invokes the callback.
         try:
-            due = job.next_run.astimezone(ZoneInfo("Asia/Tehran"))
+            due = job.next_run.astimezone(ZoneInfo(TEHRAN))
         except (ValueError, KeyError, AttributeError):
-            print("TRACKING: due slot unavailable; legacy only", flush=True)
-            return run_legacy_crawl_job()
+            print("TRACKING: due slot unavailable; not spawning", flush=True)
+            return
         if due.strftime("%H:%M") != at:
             # No invented timestamp if the runtime timezone disagrees.
-            print("TRACKING: scheduler timezone mismatch; legacy only", flush=True)
-            return run_legacy_crawl_job()
+            print("TRACKING: scheduler timezone mismatch; not spawning", flush=True)
+            return
         return run_scheduled_job("crawl_and_process", scheduled_slot=due)
 
     job.do(callback)
     return job
 
 
-def run_legacy_crawl_job():
-    # Keep the parent flag untouched; explicitly suppress tracking for this child.
-    return run_scheduled_job("crawl_and_process", scheduled_slot=False)
-
-
 def register_jobs():
-    for at in ("09:00", "15:00", "20:30", "00:00"):
+    for at in SLOTS:
         if run_tracking_enabled():
             register_crawl_job(at)
         else:

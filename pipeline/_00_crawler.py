@@ -11,7 +11,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from core.models import RawListing, CrawlerState
 from core.network import get_crawler_session 
 from typing import Optional, Dict, Any
-from tasks.cycle_tracking import TrackingAbort, CrawlObservation, save_tracked_batch
+from tasks.cycle_tracking import TrackingAbort, RawStorageFailed, CrawlObservation, save_tracked_batch
 
 class DivarEnterpriseCrawler:
     def __init__(self, db: Session, target_pages=30, *, run_context=None):
@@ -116,13 +116,20 @@ class DivarEnterpriseCrawler:
         """Commit a small batch without overwriting existing tokens."""
         if not records:
             return 0
-        dialect = self.db.get_bind().dialect.name
-        insert = {"postgresql": pg_insert, "sqlite": sqlite_insert}[dialect]
-        stmt = insert(RawListing).values([
-            {"token": token, "raw_json": json.dumps(raw, ensure_ascii=False),
-             "is_processed": 0}
-            for token, raw in records
-        ]).on_conflict_do_nothing(index_elements=["token"])
+        try:
+            dialect = self.db.get_bind().dialect.name
+            insert = {"postgresql": pg_insert, "sqlite": sqlite_insert}[dialect]
+            stmt = insert(RawListing).values([
+                {"token": token, "raw_json": json.dumps(raw, ensure_ascii=False),
+                 "is_processed": 0}
+                for token, raw in records
+            ]).on_conflict_do_nothing(index_elements=["token"])
+        except Exception:
+            if self.run_context is not None:
+                # The detail payload is already in memory. A storage/setup
+                # failure must not send this tracked page back to the network.
+                raise RawStorageFailed("TRACKED_RAW_STATEMENT_UNAVAILABLE") from None
+            raise
         if self.run_context is not None:
             try:
                 count = save_tracked_batch(self.db, self.run_context, RawListing.__table__, stmt)
@@ -167,6 +174,8 @@ class DivarEnterpriseCrawler:
                 try:
                     if self.observation is not None:
                         self.observation.requested_pages.add(pages_crawled + 1)
+                        if consecutive_errors:
+                            self.observation.retry_attempts += 1
                     resp = self.session.post(self.search_url, json=payload,
                                              headers=self._get_headers(), timeout=15)
                     resp.raise_for_status()
@@ -210,19 +219,14 @@ class DivarEnterpriseCrawler:
                         time.sleep(random.uniform(1.2, 2.8))
                     new_ads_count += self.save_raw_batch(records)
                     print(f"Saved {new_ads_count} new raw listings.")
+                    if self.observation is not None:
+                        self.observation.record_pagination(data.get("pagination"), saved_payload)
                     pagination_data = data.get("pagination", {}).get("data")
                     if not pagination_data:
                         if self.observation is not None:
-                            pagination = data.get("pagination")
-                            explicit_end = (isinstance(pagination, dict) and "data" in pagination
-                                            and pagination["data"] in (None, {}))
-                            self.observation.completion_reason = (
-                                "EXPLICIT_PAGINATION_END" if explicit_end else "PAGINATION_END_UNVERIFIED")
-                            if explicit_end:
-                                self.observation.completed_pages.add(pages_crawled + 1)
+                            self.observation.completion_reason = "PAGINATION_END_UNVERIFIED"
+                            self.observation.completed_pages.add(pages_crawled + 1)
                         break
-                    if self.observation is not None and not isinstance(pagination_data, dict):
-                        self.observation.pagination_unverified = True
                     if pagination_data == saved_payload:
                         raise RuntimeError("Pagination did not advance")
                     self._update_state(pages_crawled + 1, pagination_data)
@@ -239,17 +243,25 @@ class DivarEnterpriseCrawler:
                     self.db.rollback()
                     consecutive_errors += 1
                     if self.observation is not None:
-                        self.observation.retries += 1
+                        self.observation.page_failures += 1
                     print(f"Crawl page failure {consecutive_errors}/{max_attempts}: {exc}")
                     if consecutive_errors >= max_attempts:
                         raise RuntimeError("Crawl stopped after six page failures") from exc
+                    if self.observation is not None:
+                        self.observation.retries_scheduled += 1
                     delay = retry_delays[consecutive_errors - 1]
                     print(f"Retrying page {pages_crawled + 1} in {delay}s", flush=True)
                     time.sleep(delay)
             self._reset_state()
-            print(f"Crawl mission (Cycle: {cycle_id}) completed successfully.")
             if self.observation is not None:
-                return self.observation.result()
+                if pages_crawled >= self.target_pages:
+                    self.observation.completion_reason = "PAGE_LIMIT"
+                result = self.observation.result()
+                result["complete"] = result["complete"] and self.run_context.valid
+                print(f"TRACKING: crawl ended reason={result['completion_reason']} "
+                      f"complete={result['complete']}", flush=True)
+                return result
+            print(f"Crawl mission (Cycle: {cycle_id}) completed successfully.")
         finally:
             self.session.close()
 

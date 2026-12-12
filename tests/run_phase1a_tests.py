@@ -1,16 +1,17 @@
-"""Run Phase 1A and/or existing Divar regression tests with synthetic config.
+"""Isolated test runner; no Docker, real network or production credentials.
 
-Works in Bash, PowerShell and CMD:
     python tests/run_phase1a_tests.py --baseline
     python tests/run_phase1a_tests.py
-Optional disposable loopback PG database (no Docker dependency):
-    PHASE1A_TEST_DATABASE_URL=<explicit test URL>
-Python networking is denied. The opt-in psycopg driver uses only the guarded
-local PostgreSQL URL in PostgreSQLTrackingTests.
+
+Optional PostgreSQL integration is for a reviewer-owned disposable database only:
+    PHASE1A_TEST_DATABASE_URL=postgresql+psycopg2://...@127.0.0.1:PORT/phase1a_test
+    python tests/run_phase1a_tests.py --postgres
+Use a dedicated non-superuser role and empty public schema. No implicit opt-in.
 """
 import argparse
 import os
 from pathlib import Path
+import re
 import socket
 import sys
 import unittest
@@ -18,15 +19,14 @@ import unittest
 import dotenv
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--baseline", action="store_true", help="Existing tests only")
-    args = parser.parse_args()
-    root = Path(__file__).resolve().parents[1]
-    os.chdir(root)
-    sys.path.insert(0, str(root))
-    sys.dont_write_bytecode = True
-    os.environ.update({
+def isolated_environment(inherited, postgres=False):
+    # Retain operating-system essentials only, not project secrets, proxies,
+    # PG service options or any inherited opt-in/test marker.
+    keep = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR",
+            "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TZ", "TZDIR",
+            "LANG", "LC_ALL", "LC_CTYPE", "PYTHONIOENCODING"}
+    env = {key: value for key, value in inherited.items() if key.upper() in keep}
+    env.update({
         "ENVIRONMENT": "development",
         "DATABASE_URL": "sqlite:///:memory:",
         "DJANGO_DB_URL": "postgresql+psycopg2://test:test@127.0.0.1:1/test",
@@ -37,10 +37,47 @@ def main():
         "PROXY_URL": "",
         "WORKER_RUN_TRACKING_ENABLED": "false",
         "PHASE1A_ISOLATED_TEST": "1",
+        "PHASE1A_POSTGRES_OPT_IN": "1" if postgres else "0",
         "PYTHON_DOTENV_DISABLED": "1",
     })
+    return env
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--baseline", action="store_true", help="Existing tests only")
+    parser.add_argument("--postgres", action="store_true", help="Explicit disposable PostgreSQL integration opt-in")
+    args = parser.parse_args()
+    if args.baseline and args.postgres:
+        parser.error("--postgres is only for the full suite")
+    pg_url = os.environ.get("PHASE1A_TEST_DATABASE_URL") if args.postgres else None
+    if args.postgres and not pg_url:
+        parser.error("--postgres requires PHASE1A_TEST_DATABASE_URL")
+    root = Path(__file__).resolve().parents[1]
+    os.chdir(root)
+    sys.path.insert(0, str(root))
+    sys.dont_write_bytecode = True
+    clean = isolated_environment(os.environ, args.postgres)
+    os.environ.clear()
+    os.environ.update(clean)
     dotenv.load_dotenv = lambda *a, **k: False
     attempts = []
+    allowed_native = []
+    pg_expected = None
+    if args.postgres:
+        from sqlalchemy.engine import make_url
+        try:
+            url = make_url(pg_url)
+            if (url.drivername not in ("postgresql", "postgresql+psycopg2")
+                    or url.host not in ("127.0.0.1", "::1") or not url.port
+                    or url.database != "phase1a_test" or not url.username
+                    or url.password is None or url.query):
+                raise ValueError("Invalid test endpoint")
+            pg_expected = {"dbname": url.database, "user": url.username, "password": url.password,
+                           "host": url.host, "port": url.port}
+        except Exception:
+            parser.error("Use explicit loopback phase1a_test URL with port, dedicated user/password and no options")
+        os.environ["PHASE1A_TEST_DATABASE_URL"] = pg_url
 
     def deny_network(*a, **k):
         attempts.append(1)
@@ -50,6 +87,24 @@ def main():
     socket.socket.connect_ex = deny_network
     socket.create_connection = deny_network
     socket.getaddrinfo = deny_network
+
+    # libpq uses native sockets; Python's socket guard alone is insufficient.
+    # This project uses psycopg2, and only the explicit test endpoint is allowed.
+    import psycopg2
+    native_connect = psycopg2.connect
+
+    def guarded_pg_connect(*a, **kw):
+        options = kw.get("options", "")
+        safe_options = not options or re.fullmatch(r"-csearch_path=phase1a_[0-9a-f]{32}", options)
+        if (pg_expected is None or a or not safe_options
+                or set(kw) - (set(pg_expected) | {"options"})
+                or any(kw.get(k) != v for k, v in pg_expected.items())):
+            attempts.append(1)
+            raise OSError("Unapproved native PostgreSQL connection blocked")
+        allowed_native.append(1)
+        return native_connect(**kw)
+
+    psycopg2.connect = guarded_pg_connect
     loader = unittest.TestLoader()
     suite = loader.discover(str(root / "tests"), pattern="test_divar_*.py",
                             top_level_dir=str(root / "tests"))
@@ -58,10 +113,14 @@ def main():
                                       pattern="test_worker_run_tracking.py",
                                       top_level_dir=str(root / "tests")))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
+    pg_skips = sum("PostgreSQL" in str(test) for test, _ in result.skipped)
     print("Network attempts:", len(attempts))
+    print("Approved native PostgreSQL connections:", len(allowed_native))
+    print("PostgreSQL requested:", args.postgres, "PostgreSQL skipped:", pg_skips)
     print("Tests:", result.testsRun, "Failures:", len(result.failures),
           "Errors:", len(result.errors), "Skipped:", len(result.skipped))
-    return 0 if result.testsRun and result.wasSuccessful() and not attempts else 1
+    pg_ok = not args.postgres or (bool(allowed_native) and not pg_skips)
+    return 0 if result.testsRun and result.wasSuccessful() and not attempts and pg_ok else 1
 
 
 if __name__ == "__main__":
