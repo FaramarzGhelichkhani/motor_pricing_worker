@@ -13,9 +13,9 @@ import os
 import time
 
 import pandas as pd
-from sqlalchemy import inspect, literal, literal_column, select, update, func
+from sqlalchemy import inspect, literal, literal_column, select, update, func, text
 
-VERSION = 'enrichment-shadow-v1'
+VERSION = 'enrichment-shadow-v2'
 MAX_MEMBERS = 20000  # reject the entire oversized cohort, never sample it
 # Exact SELECT order of update_processed_listings.update_main. Optional date
 # remains absent when absent in schema; weight and installment have SQL defaults.
@@ -138,29 +138,18 @@ def _risk(original, labeled, publication_date, year):
         reasons.append('IDENTITY_UNMATCHED')
     if _number(original['is_copy']) not in (0, 1) or _number(labeled['is_copy']) not in (0, 1):
         reasons.append('COPY_INPUT_INVALID')
-    if (_number(labeled['copy_label_review_flag']) != 0
-            or _number(labeled['copy_label_db_mismatch']) != 0):
+    # Consume the scientific modules' existing diagnostics. DEFAULT and its
+    # confidence of zero are normal Variant V2 outputs. Price/text evidence
+    # and catalog mismatch remain diagnostics, not new independent vetoes.
+    if _number(labeled['copy_label_review_flag']) != 0:
         reasons.append('COPY_REVIEW_REQUIRED')
-    # Price may be the candidate's own price. Do not treat price-only label
-    # inference as independent confirmation. Lack of a trusted cluster alone
-    # is NOT a veto when explicit independent evidence agrees with the label.
-    if (_number(labeled['copy_label_evidence_text']) not in (0, 1)
-            or _number(labeled['copy_label_evidence_text']) != _number(labeled['is_copy'])):
-        reasons.append('COPY_INDEPENDENT_EVIDENCE_UNVERIFIED')
     if _number(labeled['variant_conflict']) != 0:
         reasons.append('VARIANT_CONFLICT')
-    confidence = _number(labeled['variant_confidence'])
-    if _scalar(labeled['model_variant']) in (None, '', 'DEFAULT') or confidence is None or confidence <= 0:
+    if _scalar(labeled['model_variant']) in (None, ''):
         reasons.append('VARIANT_UNVERIFIED')
-    if (str(original['real_model']).lower().replace(' ', '') in ('bn250', 'ninja250')
-            and (labeled['variant_cylinder_evidence'] != 'explicit' or not any(
-                part in ('SINGLE_CYLINDER', 'TWIN_CYLINDER', 'FOUR_CYLINDER')
-                for part in str(labeled['model_variant']).split('+')))):
-        reasons.append('STRUCTURAL_VARIANT_UNVERIFIED')
     if _number(labeled['condition_conflict']) != 0:
         reasons.append('CONDITION_CONFLICT')
-    if (_number(labeled['condition_unknown']) != 0 or _number(labeled['condition_tier']) not in (1, 2, 3)
-            or not (_number(labeled['condition_confidence']) or 0) > 0):
+    if (_number(labeled['condition_unknown']) != 0 or _number(labeled['condition_tier']) not in (1, 2, 3)):
         reasons.append('CONDITION_UNVERIFIED')
     km, bucket, new = (_number(original[c]) for c in ('mileage', 'mileage_bucket', 'flag_new'))
     if (not _whole(km) or km < 0 or not _whole(bucket) or new not in (0, 1)
@@ -224,17 +213,40 @@ def _load_pin(now):
     return bundle, receipt['publication_id']
 
 
-def _load_cohort(db, row):
-    from core.models import ProcessedListing
+def _load_cohort(db, row, *, lock=False):
+    from core.models import RawListing, ProcessedListing
     from core.operational_models import cycle_members as members
-    from tasks.processing_tracking import _members_snapshot, TERMINAL
-    registered = dict(db.execute(select(members.c.token, members.c.processing_status).where(
-        members.c.run_id == row['run_id']).limit(MAX_MEMBERS + 1)).all())
+    from tasks.processing_tracking import _canonical_columns, _outcome, TERMINAL
     expected = row['metrics'].get('inserted_tokens')
-    if (type(expected) is not int or expected != len(registered) or len(registered) > MAX_MEMBERS
-            or any(s not in TERMINAL for s in registered.values())
-            or _members_snapshot(db, row['run_id']) != registered):
+    if type(expected) is not int or not 0 <= expected <= MAX_MEMBERS:
         raise EnrichmentUnavailable('MEMBER_COHORT_UNVERIFIED')
+    # The Run row is locked throughout. At the final recheck, lock the exact
+    # membership and canonical rows (including skipped members). No Raw JSON
+    # is read: only provenance and fields affecting eligibility or science.
+    pg_lock = lock and db.get_bind().dialect.name == 'postgresql'
+    registration = select(members.c.token, members.c.first_seen_at, members.c.processing_status).where(
+        members.c.run_id == row['run_id']).order_by(members.c.token).limit(MAX_MEMBERS + 1)
+    if pg_lock:
+        registration = registration.with_for_update(read=True, of=members)
+    registered = db.execute(registration).all()
+    if (expected != len(registered) or len(registered) > MAX_MEMBERS
+            or any(r.processing_status not in TERMINAL for r in registered)):
+        raise EnrichmentUnavailable('MEMBER_COHORT_UNVERIFIED')
+    raw, processed = RawListing.__table__, ProcessedListing.__table__
+    provenance_query = select(members.c.token, members.c.first_seen_at, members.c.processing_status,
+        *_canonical_columns(), processed.c.is_real_price).select_from(
+        members.join(raw, raw.c.token == members.c.token)
+               .join(processed, processed.c.token == members.c.token)
+    ).where(members.c.run_id == row['run_id']).order_by(members.c.token).limit(MAX_MEMBERS + 1)
+    if pg_lock:
+        provenance_query = provenance_query.with_for_update(read=True, of=(raw, processed))
+    provenance = db.execute(provenance_query).mappings().all()
+    if (len(provenance) != expected or any(
+            (r['token'], r['first_seen_at'], r['processing_status']) != tuple(reg)
+            or _outcome(r, member=True) != r['processing_status']
+            for r, reg in zip(provenance, registered))):
+        raise EnrichmentUnavailable('MEMBER_COHORT_UNVERIFIED')
+    registered = {r.token: r.processing_status for r in registered}
     p = ProcessedListing.__table__.alias('p')
     # Optional columns are determined from the actual Worker schema, as in
     # Update Main. label_weight is not necessarily declared in the ORM.
@@ -262,7 +274,7 @@ def _load_cohort(db, row):
     skipped = {t: {'status': 'SKIPPED', 'reason_codes': [
         'NOT_PROCESSED_OK' if status != 'PROCESSED_OK' else 'OUTSIDE_CANONICAL_FILTER']}
         for t, status in registered.items() if t not in included}
-    return frame, skipped
+    return frame, skipped, tuple(tuple(r.values()) for r in provenance)
 
 
 def _report(status, reason=None):
@@ -276,7 +288,9 @@ def run_shadow_enrichment(db, context):
 
     All writes target the existing operational Run row, in a separate
     transaction. A row lock prevents competing finalizations of the evidence.
-    The established single-writer gate still applies to canonical records.
+    Re-read and lock canonical inputs before commit, retaining the locks
+    until the outer transaction ends. The single-writer gate still applies,
+    and future consumers must revalidate freshness after this commit.
     No automatic replay, including after an ambiguous evidence commit.
     """
     from core.operational_models import cycle_runs as runs
@@ -284,6 +298,13 @@ def run_shadow_enrichment(db, context):
     started = time.perf_counter()
     try:
         db.rollback()
+        dialect = db.get_bind().dialect.name
+        if dialect == 'sqlite':
+            # SQLite has no row locks. Local-only development serializes writers
+            # from the first read; PostgreSQL uses short final row locks instead.
+            db.execute(text('BEGIN IMMEDIATE'))
+        elif dialect != 'postgresql':
+            raise EnrichmentUnavailable('UNSUPPORTED_ENRICHMENT_DIALECT')
         _bounded(db)
         row = db.execute(select(runs).where(runs.c.run_id == context.run_id,
             runs.c.attempt_id == context.attempt_id).with_for_update()).mappings().one_or_none()
@@ -314,7 +335,7 @@ def run_shadow_enrichment(db, context):
             # commit a report if the outer connection/transaction is damaged.
             from tasks.processing_tracking import _optional_snapshot
             def compute():
-                frame, skipped = _load_cohort(db, row)
+                frame, skipped, provenance = _load_cohort(db, row)
                 labeled, evidence = enrich_listings(frame, bundle)
                 evidence.update(skipped)
                 if len(evidence) != metrics['inserted_tokens']:
@@ -328,6 +349,20 @@ def run_shadow_enrichment(db, context):
                                     'row_order': 'TOKEN_ASC'},
                     counts=dict(Counter(v['status'] for v in evidence.values())))
                 result['reference']['publication_id'] = publication_id
+                # Compute first, then acquire shared row locks and compare the
+                # exact projected frame, provenance and excluded-member set.
+                # RELEASE SAVEPOINT retains PostgreSQL locks until outer commit.
+                recheck_start = time.perf_counter()
+                try:
+                    current, current_skipped, current_provenance = _load_cohort(db, row, lock=True)
+                    pd.testing.assert_frame_equal(frame, current, check_exact=True)
+                    if skipped != current_skipped or provenance != current_provenance:
+                        raise EnrichmentUnavailable('CANONICAL_COHORT_CHANGED')
+                except (EnrichmentUnavailable, AssertionError):
+                    return _report('BLOCKED', 'CANONICAL_COHORT_CHANGED')
+                result['canonical_revalidated_at'] = datetime.now(timezone.utc).isoformat()
+                result['canonical_recheck_seconds'] = round(time.perf_counter() - recheck_start, 6)
+                result['canonical_recheck_policy'] = 'ROW_SHARE_LOCKS' if dialect == 'postgresql' else 'SQLITE_IMMEDIATE'
                 return result
             report = _optional_snapshot(db, compute)
             if report is None:

@@ -1,5 +1,6 @@
 """Phase 4 scientific parity and durable shadow evidence, synthetic fixtures only."""
 from dataclasses import replace
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 import json
 import math
@@ -14,7 +15,9 @@ if os.getenv('PHASE1A_ISOLATED_TEST') != '1':
     raise unittest.SkipTest('Use python tests/run_phase1a_tests.py')
 
 import pandas as pd
-from sqlalchemy import event, select, update, text
+from sqlalchemy import event, select, update, text, insert
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.sql.dml import Update
 from sqlalchemy.orm import Session
 from core.models import RawListing, ProcessedListing
 from core.operational_models import cycle_runs as runs, cycle_members as members
@@ -139,16 +142,55 @@ class ScientificEnrichmentTests(unittest.TestCase):
             ad('bn', title='بنلی BN 250 اصل تک سیلندر', real_brand='Benelli', real_model='BN 250'),
             ad('variant-conflict', title='بنلی BN 250 اصل تک سیلندر دو سیلندر', real_brand='Benelli', real_model='BN 250'))
         _, e = en.enrich_listings(data, bundle())
-        expected = {'price-only': 'COPY_INDEPENDENT_EVIDENCE_UNVERIFIED', 'default': 'VARIANT_UNVERIFIED',
-            'conflict': 'COPY_REVIEW_REQUIRED', 'bad-km': 'MILEAGE_BUCKET_UNVERIFIED',
+        expected = {'conflict': 'COPY_REVIEW_REQUIRED', 'bad-km': 'MILEAGE_BUCKET_UNVERIFIED',
             'wrong-bucket': 'MILEAGE_BUCKET_UNVERIFIED', 'missing-km': 'MILEAGE_BUCKET_UNVERIFIED',
             'condition-conflict': 'CONDITION_CONFLICT', 'variant-conflict': 'VARIANT_CONFLICT'}
         for token, reason in expected.items():
             self.assertIn(reason, e[token]['reason_codes'])
+        self.assertNotIn('COPY_INDEPENDENT_EVIDENCE_UNVERIFIED', e['price-only']['reason_codes'])
+        self.assertEqual(e['default']['labels']['model_variant'], 'DEFAULT')
+        self.assertNotIn('VARIANT_UNVERIFIED', e['default']['reason_codes'])
         self.assertNotIn('MILEAGE_BUCKET_UNVERIFIED', e['zero-new']['reason_codes'])
         self.assertEqual(e['bn']['diagnostics']['copy_price_evidence_status'], 'missing_family_reference')
         self.assertNotIn('COPY_INDEPENDENT_EVIDENCE_UNVERIFIED', e['bn']['reason_codes'])
         self.assertEqual(e['bn']['labels']['model_variant'], 'SINGLE_CYLINDER')
+
+    def test_native_diagnostics_not_new_scientific_vetoes(self):
+        # Native V2 DEFAULT/confidence=0 and V10 price-only evidence are not
+        # blanket reasons to exclude a scientifically valid label.
+        original = ad()
+        labels = dict(motorcycle_model_id=7, is_original=True, is_copy=0,
+            copy_label_review_flag=0, copy_label_db_mismatch=1,
+            copy_label_evidence_text=None, copy_label_evidence_price=0,
+            model_variant='DEFAULT', variant_confidence=0, variant_conflict=0,
+            variant_cylinder_evidence='none', condition_tier=1,
+            condition_conflict=0, condition_unknown=0, condition_confidence=0)
+        self.assertEqual(en._risk(original, labels, '1405-06-01', 1405), [])
+        for field, value, reason in (
+                ('copy_label_review_flag', 1, 'COPY_REVIEW_REQUIRED'),
+                ('variant_conflict', 1, 'VARIANT_CONFLICT'),
+                ('model_variant', None, 'VARIANT_UNVERIFIED'),
+                ('condition_conflict', 1, 'CONDITION_CONFLICT'),
+                ('condition_unknown', 1, 'CONDITION_UNVERIFIED'),
+                ('condition_tier', None, 'CONDITION_UNVERIFIED'),
+                ('motorcycle_model_id', None, 'IDENTITY_UNMATCHED')):
+            with self.subTest(field=field):
+                self.assertIn(reason, en._risk(original, dict(labels, **{field: value}), '1405-06-01', 1405))
+
+    def test_all_forbidden_scientific_and_django_entrypoints(self):
+        from ml_engine import _01_data_prep as prep
+        forbidden = ((copy, 'fit_price_reference'), (variant, '_fit_variant_registry'),
+                     (um, 'fit_price_reference'), (um, '_get_price_reference'),
+                     (um, 'DjangoSession'), (prep, 'fit_price_reference'),
+                     (prep, '_add_mileage_features'), (prep.DataPreprocessor, 'clean_and_prepare'))
+        with ExitStack() as stack:
+            spies = [stack.enter_context(patch.object(module, name, side_effect=AssertionError(name)))
+                     for module, name in forbidden]
+            labeled, evidence = en.enrich_listings(frame(ad(), ad('default', title='هوندا کلیک اصل')), bundle())
+            self.assertEqual(len(labeled), 2)
+            self.assertEqual(set(evidence), {'good', 'default'})
+            for spy in spies:
+                spy.assert_not_called()
 
     def test_missing_optional_date_and_duplicate_or_ambiguous_identity(self):
         data = frame(ad(created_at='1405-06-01')).drop(columns='publish_date')
@@ -232,6 +274,9 @@ class EnrichmentDBCases:
         self.assertEqual(report['members']['unpriced']['status'], 'SKIPPED')
         self.assertEqual(report['reference']['reference_version'], receipt['version'])
         self.assertEqual(report['reference']['publication_id'], receipt['publication_id'])
+        self.assertIn(report['canonical_recheck_policy'], ('ROW_SHARE_LOCKS', 'SQLITE_IMMEDIATE'))
+        self.assertGreaterEqual(report['canonical_recheck_seconds'], 0)
+        self.assertTrue(report['canonical_revalidated_at'])
         self.assertEqual(row['metrics']['enrichment'], report)
         self.assertEqual(row['evaluation_status'], 'BLOCKED')
         self.assertFalse(report['evaluation_authorized'])
@@ -296,6 +341,74 @@ class EnrichmentDBCases:
         self.assertEqual(row['metrics']['enrichment'], report)
         self.assertNotIn('phase4_missing_fixture_relation', json.dumps(report))
 
+    def test_final_recheck_rejects_changed_projected_frame_and_provenance(self):
+        self.setup_pin()
+        original_load = en._load_cohort
+        for i, changed in enumerate(('price', 'provenance', 'skipped')):
+            token = f'member-{i}'
+            ctx = self.new_run((token,))
+            self.populated(token)
+            self.finish(ctx)
+            def load(db, row, *, lock=False):
+                data, skipped, provenance = original_load(db, row, lock=lock)
+                if lock:
+                    if changed == 'price':
+                        data = data.assign(price=data.price + 1)
+                    elif changed == 'provenance':
+                        provenance = ()
+                    else:
+                        skipped = {token: {'status': 'SKIPPED'}}
+                return data, skipped, provenance
+            with patch.object(en, '_load_cohort', side_effect=load):
+                report = en.run_shadow_enrichment(self.db, ctx)
+            row, _ = self.read(ctx)
+            self.assertEqual(row['run_status'], 'SUCCESS')
+            self.assertEqual(report['reason_codes'], ['CANONICAL_COHORT_CHANGED'])
+            self.assertIsNone(report['members'])
+            self.assertEqual(row['metrics']['enrichment'], report)
+
+    def test_oversized_cohort_is_not_sampled(self):
+        self.setup_pin()
+        ctx = self.new_run(('first', 'second'))
+        for token in ('first', 'second'):
+            self.populated(token)
+        self.finish(ctx)
+        with patch.object(en, 'MAX_MEMBERS', 1), patch.object(en, 'enrich_listings') as apply:
+            report = en.run_shadow_enrichment(self.db, ctx)
+        apply.assert_not_called()
+        self.assertEqual(report['status'], 'BLOCKED')
+        self.assertIsNone(report['members'])
+        self.assertEqual(self.read(ctx)[0]['run_status'], 'SUCCESS')
+
+    def test_actual_size_ceiling_with_oversized_membership(self):
+        self.setup_pin()
+        ctx = self.new_run(())
+        self.finish(ctx)
+        row, _ = self.read(ctx)
+        count = en.MAX_MEMBERS + 1
+        # Real membership rows, not a mock count. Canonical rows are
+        # deliberately absent: the size gate must stop before any apply.
+        stamp = row['started_at']
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        for start in range(0, count, 500):
+            self.db.execute(insert(members), [dict(run_id=ctx.run_id, token=f'large-{j}',
+                first_seen_at=stamp, processing_status='PROCESSED_OK')
+                for j in range(start, min(start + 500, count))])
+        self.db.execute(update(runs).where(runs.c.run_id == ctx.run_id).values(
+            metrics=dict(row['metrics'], inserted_tokens=count)))
+        self.db.commit()
+        # Even a corrupted expected count cannot hide the oversized membership.
+        with self.assertRaises(en.EnrichmentUnavailable):
+            en._load_cohort(self.db, dict(row, metrics=dict(row['metrics'], inserted_tokens=0)))
+        self.db.rollback()
+        with patch.object(en, 'enrich_listings') as apply:
+            report = en.run_shadow_enrichment(self.db, ctx)
+        apply.assert_not_called()
+        self.assertEqual(report['status'], 'BLOCKED')
+        self.assertIsNone(report['members'])
+        self.assertEqual(self.read(ctx)[0]['metrics']['enrichment'], report)
+
     def test_commit_ambiguity_is_not_replayed(self):
         self.setup_pin()
         ctx = self.new_run(('member',))
@@ -323,3 +436,97 @@ class SQLiteEnrichmentTests(EnrichmentDBCases, unittest.TestCase):
 class PostgreSQLEnrichmentTests(EnrichmentDBCases, unittest.TestCase):
     def setUp(self):
         base.PostgreSQLProcessingTests.setUp(self)
+
+    def test_postgres_concurrent_canonical_changes_before_recheck(self):
+        self.setup_pin()
+        original_apply = en.enrich_listings
+        for i, kind in enumerate(('status', 'price')):
+            token = f'changed-{i}'
+            ctx = self.new_run((token,))
+            self.populated(token)
+            self.finish(ctx)
+            def mutate(frame, bundle):
+                value = original_apply(frame, bundle)
+                with Session(self.engine) as writer:
+                    writer.execute(text("SET LOCAL lock_timeout = '1s'"))
+                    if kind == 'status':
+                        writer.execute(update(RawListing).where(RawListing.token == token).values(is_processed=0))
+                        writer.execute(update(ProcessedListing).where(ProcessedListing.token == token).values(
+                            status='INVALID_AD', is_valid_ad=0))
+                    else:
+                        writer.execute(update(ProcessedListing).where(ProcessedListing.token == token).values(price=201_000_000))
+                    writer.commit()
+                return value
+            with patch.object(en, 'enrich_listings', side_effect=mutate):
+                report = en.run_shadow_enrichment(self.db, ctx)
+            row, _ = self.read(ctx)
+            self.assertEqual(row['run_status'], 'SUCCESS')
+            self.assertEqual(report['reason_codes'], ['CANONICAL_COHORT_CHANGED'])
+            self.assertIsNone(report['members'])
+            self.assertEqual(row['metrics']['enrichment'], report)
+
+    def test_postgres_row_locks_survive_savepoint_release_until_commit(self):
+        self.setup_pin()
+        ctx = self.new_run(('member',))
+        self.populated('member')
+        self.finish(ctx)
+        execute = self.db.execute
+        checked = []
+        def intercept(stmt, *args, **kwargs):
+            if isinstance(stmt, Update) and stmt.table.name == runs.name:
+                # This is the outer evidence UPDATE, after RELEASE SAVEPOINT.
+                for change in (update(RawListing).where(RawListing.token == 'member').values(is_processed=0),
+                        update(ProcessedListing).where(ProcessedListing.token == 'member').values(price=201_000_000),
+                        update(members).where(members.c.run_id == ctx.run_id).values(processing_status='PENDING')):
+                    with Session(self.engine) as writer:
+                        writer.execute(text("SET LOCAL lock_timeout = '100ms'"))
+                        with self.assertRaises(DBAPIError) as error:
+                            writer.execute(change)
+                        self.assertEqual(error.exception.orig.pgcode, '55P03')
+                        writer.rollback()
+                        checked.append(True)
+            return execute(stmt, *args, **kwargs)
+        with patch.object(self.db, 'execute', side_effect=intercept):
+            report = en.run_shadow_enrichment(self.db, ctx)
+        self.assertEqual(checked, [True, True, True])
+        self.assertEqual(report['status'], 'COMPLETE')
+        self.assertEqual(report['canonical_recheck_policy'], 'ROW_SHARE_LOCKS')
+        with Session(self.engine) as writer:
+            writer.execute(update(ProcessedListing).where(ProcessedListing.token == 'member').values(price=201_000_000))
+            writer.commit()
+        # Report is historical; a future consumer must revalidate after commit.
+        self.assertEqual(self.read(ctx)[0]['metrics']['enrichment'], report)
+
+    def test_postgres_real_update_main_projection_with_optional_columns(self):
+        ctx = self.new_run(('first', 'second'))
+        self.populated('first')
+        self.populated('second', mileage=None, technical_score=None, publish_date=None)
+        self.finish(ctx)
+        row, _ = self.read(ctx)
+        class StopAfterTargetQuery(Exception):
+            pass
+        def actual_target():
+            original_read = pd.read_sql
+            seen = []
+            def capture(sql, bind, *args, **kwargs):
+                seen.append(original_read(sql, bind, *args, **kwargs))
+                raise StopAfterTargetQuery()
+            with patch.object(um, 'SessionLocal', return_value=Session(self.engine)), patch.object(
+                    um, 'open_capture', return_value=None), patch.object(um.pd, 'read_sql', side_effect=capture), patch.object(
+                    um, 'DjangoSession', side_effect=AssertionError('unexpected Django access')):
+                with self.assertRaises(StopAfterTargetQuery):
+                    um.update_main()
+            self.assertEqual(len(seen), 1)
+            return seen[0].sort_values('token').reset_index(drop=True)
+        for ddl in (None, 'ALTER TABLE processed_listings ADD COLUMN IF NOT EXISTS label_weight DOUBLE PRECISION',
+                    'ALTER TABLE processed_listings DROP COLUMN publish_date, DROP COLUMN flag_installment'):
+            if ddl:
+                self.db.execute(text(ddl))
+                if 'ADD COLUMN' in ddl:
+                    self.db.execute(text("UPDATE processed_listings SET label_weight = 1.5 WHERE token = 'first'"))
+                self.db.commit()
+            expected = actual_target()
+            projected, skipped, _ = en._load_cohort(self.db, row)
+            self.assertEqual(skipped, {})
+            pd.testing.assert_frame_equal(projected, expected, check_exact=True)
+            self.db.rollback()
