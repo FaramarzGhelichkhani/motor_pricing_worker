@@ -129,6 +129,22 @@ def job_crawl_and_process(tracking_ids=None):
             processing_active = False  # never blindly replay an uncertain finalization
             outcome = finalize_run(db, context, processing, stop_reason)
             print(f"TRACKING: processing finalized run_status={outcome['run_status']}", flush=True)
+            if (outcome['run_status'] == 'SUCCESS' and
+                    os.getenv('WORKER_ENRICHMENT_ENABLED', 'false').strip().lower() in ('1', 'true', 'yes')):
+                # Shadow-only; the canonical outcome has already committed.
+                try:
+                    from opportunities.enrichment import run_shadow_enrichment
+                    report = run_shadow_enrichment(db, context)
+                    print(f"ENRICHMENT SHADOW: status={report['status']}", flush=True)
+                except Exception:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        try:
+                            db.invalidate()
+                        except Exception:
+                            pass
+                    print("ENRICHMENT SHADOW: unavailable; canonical outcome unchanged", flush=True)
     except Exception as e:
         if monitor is not None:
             observe(monitor, "end_stage", "processing")
