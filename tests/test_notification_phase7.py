@@ -7,7 +7,7 @@ from threading import Barrier
 from types import SimpleNamespace
 import os
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from sqlalchemy import create_engine, select, update, insert
@@ -17,7 +17,8 @@ from core.crawl_schedule import SCHEDULE_VERSION, JOB_NAME
 from opportunities.bale import BaleClient, DeliveryResult, MAX_TEXT, text_units
 from opportunities.notification_render import ranked_cards, opportunity_parts, million
 from opportunities.notification_reports import daily_text, expected_slots
-from opportunities.notification_outbox import Outbox, outbox, metadata, OutboxUnavailable, LEASE
+from opportunities.notification_outbox import (Outbox, outbox, metadata, OutboxUnavailable, LEASE,
+                                               MAX_DAY_EVENTS, MAX_EVENT_PARTS, CLOSURE_HEADROOM)
 from opportunities.notification_shadow import opportunity_preview
 
 NOW = datetime(2026,12,13,16,tzinfo=timezone.utc)
@@ -320,6 +321,329 @@ class LedgerCases:
         self.assertEqual(self.close([earlier,midnight]),'CLOSED')
         report='\n'.join(r['payload'] for r in self.rows() if r['event_type']=='DAILY_REPORT')
         self.assertIn('15:00: UNFINISHED',report)
+
+    def critical(self, identity, db=None):
+        return self.service(db).reserve_critical(DAY,identity,'critical '+identity,
+            ttl=timedelta(hours=12),authorized=YES)
+
+    def fill_capacity(self, remaining=0):
+        for i in range(MAX_DAY_EVENTS-CLOSURE_HEADROOM-remaining):
+            self.critical(f'fill:{i}')
+
+    def test_capacity_rejection_dispatch_and_atomic_max_report_closure(self):
+        self.fill_capacity()
+        admitted=MAX_DAY_EVENTS-CLOSURE_HEADROOM
+        self.assertEqual(len(self.rows()),admitted)
+        with self.assertRaisesRegex(OutboxUnavailable,'^DAY_LEDGER_CAPACITY
+        a,ar=self.seed('a',slot='09:00')
+        b,br=self.seed('b',slot='15:00')
+        barrier=Barrier(2)
+        def reserve(pair):
+            ctx,row=pair
+            with Session(self.engine) as db:
+                barrier.wait(timeout=5)
+                return self.service(db).reserve(DAY,ctx,verify_live=lambda *_:row,max_per_day=15)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            result=list(pool.map(reserve,[(a,ar),(b,br)]))
+        self.assertEqual(sum(r['opportunity_count'] for rs in result for r in rs),15)
+        self.assertEqual(sum(r['opportunity_count'] for r in self.rows()),15)
+
+
+class SQLiteLedgerTests(LedgerCases,unittest.TestCase):
+    def setUp(self):
+        self.now=NOW
+        directory=TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.engine=create_engine('sqlite:///'+str(Path(directory.name)/'outbox.db'),
+            execution_options={'schema_translate_map':{'public':None}})
+        self.addCleanup(self.engine.dispose)
+        metadata.create_all(self.engine)
+        self.db=Session(self.engine)
+        self.addCleanup(self.db.close)
+
+
+@unittest.skipUnless(os.getenv('PHASE1A_POSTGRES_OPT_IN')=='1','PostgreSQL not explicitly requested (--postgres)')
+class PostgreSQLLedgerTests(LedgerCases,unittest.TestCase):
+    def setUp(self):
+        from test_worker_run_tracking import PostgreSQLTrackingTests, _apply_sql
+        PostgreSQLTrackingTests.setUp(self)
+        self.now=NOW
+        sql=(Path(__file__).resolve().parents[1]/'migrations'/'003_notification_outbox.sql').read_text(encoding='utf-8')
+        _apply_sql(self.engine,sql.replace('public.',f'"{self.schema}".'))
+
+
+if __name__=='__main__':
+    unittest.main()
+):
+            self.critical('overflow')
+        self.assertEqual(len(self.rows()),admitted)
+        # Dedup still works even at capacity.
+        self.assertEqual(self.critical('fill:0'),[])
+        transport=Mock(return_value=DeliveryResult('SENT',message_id='1'))
+        self.assertEqual(self.dispatch(transport),'SENT')
+        transport.assert_called_once()
+        self.now=expected_slots(DAY)['00:00']+timedelta(hours=2)
+        # Exercise the documented maximum allocation, including failure in
+        # the final report part. A failed closure must leave no partial writes.
+        payloads=[f'report part {i}' for i in range(MAX_EVENT_PARTS)]
+        with patch('opportunities.notification_outbox.daily_text',
+                   return_value=payloads[:-1]+['']):
+            with self.assertRaisesRegex(OutboxUnavailable,'^PAYLOAD_INVALID
+        a,ar=self.seed('a',slot='09:00')
+        b,br=self.seed('b',slot='15:00')
+        barrier=Barrier(2)
+        def reserve(pair):
+            ctx,row=pair
+            with Session(self.engine) as db:
+                barrier.wait(timeout=5)
+                return self.service(db).reserve(DAY,ctx,verify_live=lambda *_:row,max_per_day=15)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            result=list(pool.map(reserve,[(a,ar),(b,br)]))
+        self.assertEqual(sum(r['opportunity_count'] for rs in result for r in rs),15)
+        self.assertEqual(sum(r['opportunity_count'] for r in self.rows()),15)
+
+
+class SQLiteLedgerTests(LedgerCases,unittest.TestCase):
+    def setUp(self):
+        self.now=NOW
+        directory=TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.engine=create_engine('sqlite:///'+str(Path(directory.name)/'outbox.db'),
+            execution_options={'schema_translate_map':{'public':None}})
+        self.addCleanup(self.engine.dispose)
+        metadata.create_all(self.engine)
+        self.db=Session(self.engine)
+        self.addCleanup(self.db.close)
+
+
+@unittest.skipUnless(os.getenv('PHASE1A_POSTGRES_OPT_IN')=='1','PostgreSQL not explicitly requested (--postgres)')
+class PostgreSQLLedgerTests(LedgerCases,unittest.TestCase):
+    def setUp(self):
+        from test_worker_run_tracking import PostgreSQLTrackingTests, _apply_sql
+        PostgreSQLTrackingTests.setUp(self)
+        self.now=NOW
+        sql=(Path(__file__).resolve().parents[1]/'migrations'/'003_notification_outbox.sql').read_text(encoding='utf-8')
+        _apply_sql(self.engine,sql.replace('public.',f'"{self.schema}".'))
+
+
+if __name__=='__main__':
+    unittest.main()
+):
+                self.close()
+        self.assertEqual(len(self.rows()),admitted)
+        self.assertFalse(any(r['event_type']=='DAY_CLOSED' for r in self.rows()))
+        with patch('opportunities.notification_outbox.daily_text',return_value=payloads):
+            self.assertEqual(self.close(),'CLOSED')
+        rows=self.rows()
+        self.assertEqual(len(rows),MAX_DAY_EVENTS)
+        self.assertEqual(sum(r['event_type']=='DAY_CLOSED' for r in rows),1)
+        reports=sorted((r for r in rows if r['event_type']=='DAILY_REPORT'),
+                       key=lambda r:r['part_number'])
+        self.assertEqual([r['payload'] for r in reports],payloads)
+        self.assertEqual([r['part_number'] for r in reports],list(range(1,MAX_EVENT_PARTS+1)))
+        self.assertTrue(all(r['total_parts']==MAX_EVENT_PARTS for r in reports))
+        self.assertEqual(self.close(),'ALREADY_CLOSED')
+        with self.assertRaisesRegex(OutboxUnavailable,'^DAY_LEDGER_CAPACITY
+        a,ar=self.seed('a',slot='09:00')
+        b,br=self.seed('b',slot='15:00')
+        barrier=Barrier(2)
+        def reserve(pair):
+            ctx,row=pair
+            with Session(self.engine) as db:
+                barrier.wait(timeout=5)
+                return self.service(db).reserve(DAY,ctx,verify_live=lambda *_:row,max_per_day=15)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            result=list(pool.map(reserve,[(a,ar),(b,br)]))
+        self.assertEqual(sum(r['opportunity_count'] for rs in result for r in rs),15)
+        self.assertEqual(sum(r['opportunity_count'] for r in self.rows()),15)
+
+
+class SQLiteLedgerTests(LedgerCases,unittest.TestCase):
+    def setUp(self):
+        self.now=NOW
+        directory=TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.engine=create_engine('sqlite:///'+str(Path(directory.name)/'outbox.db'),
+            execution_options={'schema_translate_map':{'public':None}})
+        self.addCleanup(self.engine.dispose)
+        metadata.create_all(self.engine)
+        self.db=Session(self.engine)
+        self.addCleanup(self.db.close)
+
+
+@unittest.skipUnless(os.getenv('PHASE1A_POSTGRES_OPT_IN')=='1','PostgreSQL not explicitly requested (--postgres)')
+class PostgreSQLLedgerTests(LedgerCases,unittest.TestCase):
+    def setUp(self):
+        from test_worker_run_tracking import PostgreSQLTrackingTests, _apply_sql
+        PostgreSQLTrackingTests.setUp(self)
+        self.now=NOW
+        sql=(Path(__file__).resolve().parents[1]/'migrations'/'003_notification_outbox.sql').read_text(encoding='utf-8')
+        _apply_sql(self.engine,sql.replace('public.',f'"{self.schema}".'))
+
+
+if __name__=='__main__':
+    unittest.main()
+):
+            self.critical('after-closure-overflow')
+        self.assertEqual(len(self.rows()),MAX_DAY_EVENTS)
+
+    def test_multipart_capacity_rejected_as_a_unit(self):
+        self.fill_capacity(remaining=1)
+        ctx,row=self.seed('a')
+        cards=ranked_cards(row['metrics']['opportunity'],row['metrics']['llm_reranking'])
+        self.assertGreater(len(opportunity_parts(cards,DAY,'20:30',15,'fixture-model')),1)
+        before=len(self.rows())
+        with self.assertRaisesRegex(OutboxUnavailable,'^DAY_LEDGER_CAPACITY
+        a,ar=self.seed('a',slot='09:00')
+        b,br=self.seed('b',slot='15:00')
+        barrier=Barrier(2)
+        def reserve(pair):
+            ctx,row=pair
+            with Session(self.engine) as db:
+                barrier.wait(timeout=5)
+                return self.service(db).reserve(DAY,ctx,verify_live=lambda *_:row,max_per_day=15)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            result=list(pool.map(reserve,[(a,ar),(b,br)]))
+        self.assertEqual(sum(r['opportunity_count'] for rs in result for r in rs),15)
+        self.assertEqual(sum(r['opportunity_count'] for r in self.rows()),15)
+
+
+class SQLiteLedgerTests(LedgerCases,unittest.TestCase):
+    def setUp(self):
+        self.now=NOW
+        directory=TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.engine=create_engine('sqlite:///'+str(Path(directory.name)/'outbox.db'),
+            execution_options={'schema_translate_map':{'public':None}})
+        self.addCleanup(self.engine.dispose)
+        metadata.create_all(self.engine)
+        self.db=Session(self.engine)
+        self.addCleanup(self.db.close)
+
+
+@unittest.skipUnless(os.getenv('PHASE1A_POSTGRES_OPT_IN')=='1','PostgreSQL not explicitly requested (--postgres)')
+class PostgreSQLLedgerTests(LedgerCases,unittest.TestCase):
+    def setUp(self):
+        from test_worker_run_tracking import PostgreSQLTrackingTests, _apply_sql
+        PostgreSQLTrackingTests.setUp(self)
+        self.now=NOW
+        sql=(Path(__file__).resolve().parents[1]/'migrations'/'003_notification_outbox.sql').read_text(encoding='utf-8')
+        _apply_sql(self.engine,sql.replace('public.',f'"{self.schema}".'))
+
+
+if __name__=='__main__':
+    unittest.main()
+):
+            self.reserve(ctx,row)
+        self.assertEqual(len(self.rows()),before)
+        self.assertFalse(any(r['event_type']=='OPPORTUNITY' for r in self.rows()))
+        self.critical('last')
+        self.now=expected_slots(DAY)['00:00']+timedelta(hours=2)
+        self.assertEqual(self.close(),'CLOSED')
+        self.assertLessEqual(len(self.rows()),MAX_DAY_EVENTS)
+
+    def test_last_capacity_race(self):
+        self.fill_capacity(remaining=1)
+        barrier=Barrier(2)
+        def reserve_last(identity):
+            with Session(self.engine) as db:
+                barrier.wait(timeout=5)
+                try:
+                    return len(self.critical(identity,db))
+                except OutboxUnavailable as exc:
+                    return str(exc)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            result=list(pool.map(reserve_last,['last:a','last:b']))
+        self.assertCountEqual(result,[1,'DAY_LEDGER_CAPACITY'])
+        self.assertEqual(len(self.rows()),MAX_DAY_EVENTS-CLOSURE_HEADROOM)
+
+    def opportunity_rows(self):
+        return sorted((r for r in self.rows() if r['event_type']=='OPPORTUNITY'),
+                      key=lambda r:r['part_number'])
+
+    def test_multipart_retry_wait_order_and_independent_critical(self):
+        ctx,row=self.seed('a')
+        parts=self.reserve(ctx,row)
+        self.assertGreater(len(parts),1)
+        transport=Mock(side_effect=[
+            DeliveryResult('FAILED',retryable=True,retry_after=4,error_code='RATE_LIMIT'),
+            DeliveryResult('SENT',message_id='critical'),
+            *[DeliveryResult('SENT',message_id=str(i+1)) for i in range(len(parts))]])
+        self.assertEqual(self.dispatch(transport),'RETRY_WAIT')
+        self.assertIsNone(self.dispatch(transport))
+        transport.assert_called_once()
+        self.critical('independent')
+        self.assertEqual(self.dispatch(transport),'SENT')
+        self.assertIsNone(self.dispatch(transport))
+        self.now+=timedelta(seconds=5)
+        for _ in parts:
+            self.assertEqual(self.dispatch(transport),'SENT')
+        self.assertIsNone(self.dispatch(transport))
+        self.assertEqual([c.args[1] for c in transport.call_args_list],
+                         [parts[0]['payload'],'critical independent']+[p['payload'] for p in parts])
+        rows=self.opportunity_rows()
+        self.assertTrue(all(r['status']=='SENT' for r in rows))
+        self.assertEqual([r['attempt_count'] for r in rows],[2]+[1]*(len(parts)-1))
+        self.assertEqual(sum(r['opportunity_count'] for r in rows),15)
+
+    def assert_terminal_multipart(self, result):
+        ctx,row=self.seed('a',slot='09:00')
+        parts=self.reserve(ctx,row)
+        self.assertGreater(len(parts),1)
+        transport=Mock(return_value=result)
+        self.assertEqual(self.dispatch(transport),result.status)
+        rows=self.opportunity_rows()
+        self.assertEqual(rows[0]['status'],result.status)
+        self.assertTrue(all(r['status']=='CANCELLED' and
+            r['last_error_code']=='PREVIOUS_PART_UNDELIVERED' and r['attempt_count']==0
+            for r in rows[1:]))
+        self.assertIsNone(self.dispatch(transport))
+        transport.assert_called_once()
+        self.assertEqual(sum(r['opportunity_count'] for r in rows),15)
+        b,br=self.seed('b',slot='15:00')
+        c,cr=self.seed('c',slot='20:30')
+        self.assertEqual(sum(r['opportunity_count'] for r in self.reserve(b,br)),15)
+        self.assertEqual(sum(r['opportunity_count'] for r in self.reserve(c,cr)),0)
+        self.assertEqual(sum(r['opportunity_count'] for r in self.opportunity_rows()),30)
+
+    def test_multipart_unknown_cancels_successors_without_refund(self):
+        self.assert_terminal_multipart(DeliveryResult('UNKNOWN',error_code='TRANSPORT_UNKNOWN'))
+
+    def test_multipart_final_failure_cancels_successors_without_refund(self):
+        self.assert_terminal_multipart(DeliveryResult('FAILED',error_code='PROVIDER_400'))
+
+    def test_multipart_expired_predecessor_cancels_active_successors(self):
+        ctx,row=self.seed('a')
+        parts=self.reserve(ctx,row)
+        self.assertGreater(len(parts),1)
+        self.db.execute(update(outbox).where(outbox.c.id==parts[0]['id']).values(expires_at=self.now-timedelta(seconds=1)))
+        self.db.commit()
+        transport=Mock()
+        self.assertIsNone(self.dispatch(transport))
+        transport.assert_not_called()
+        rows=self.opportunity_rows()
+        self.assertEqual(rows[0]['status'],'EXPIRED')
+        self.assertTrue(all(r['status']=='CANCELLED' and
+            r['last_error_code']=='PREVIOUS_PART_UNDELIVERED' for r in rows[1:]))
+
+    def test_multipart_disabled_predecessor_cancels_successors(self):
+        ctx,row=self.seed('a')
+        parts=self.reserve(ctx,row)
+        self.assertGreater(len(parts),1)
+        calls=[]
+        def enabled(event):
+            if event=='OPPORTUNITY':
+                calls.append(event)
+                return len(calls)==1
+            return True
+        transport=Mock()
+        self.assertEqual(self.service().dispatch_one(DAY,transport,enabled=enabled,
+                         verify_opportunity=YES),'CANCELLED')
+        transport.assert_not_called()
+        rows=self.opportunity_rows()
+        self.assertEqual(rows[0]['last_error_code'],'DISABLED_BEFORE_NETWORK')
+        self.assertTrue(all(r['status']=='CANCELLED' and
+            r['last_error_code']=='PREVIOUS_PART_UNDELIVERED' for r in rows[1:]))
 
     def test_day_quota_race(self):
         a,ar=self.seed('a',slot='09:00')

@@ -22,8 +22,9 @@ new dependencies, real Bale calls or real Gemini calls.
 - Render from immutable Phase 5/6 evidence, not new model output. Name as
   validated direct Divar link; missing/invalid links labeled unknown.
   All prices in million Toman, exact gap and mid/low discount, MAPE explicitly
-  error (not confidence), rank/score, area, identity, year, km, tier, reason,
-  risk and short native severe warning. No emoji. Calendar day shown as
+  error (not confidence), rank/score, area, identity, year, km, reliability tier
+  (not scientific condition tier), reason, risk and short native severe warning.
+  The owner's native card does not display condition tier. No emoji. Calendar day shown as
   Gregorian ISO for now, slot Tehran. Card-boundary parts under conservative
   raw UTF-16 4096 limit; no truncation of whole selected candidates.
   Short reason and first warning only; full LLM evidence remains in metrics.
@@ -43,6 +44,19 @@ new dependencies, real Bale calls or real Gemini calls.
   conservative development defaults, not accepted production settings.
   UNKNOWN never retried. Expired or disabled pre-network attempt terminal.
   Single serial Dispatcher required. No claim of external exactly-once.
+  Daily capacity is 128 rows, including every part and terminal marker.
+  Before DAY_CLOSED, admission leaves 31 rows for closure (one marker plus
+  up to 30 report parts); reservation exceeding capacity raises
+  DAY_LEDGER_CAPACITY without inserting any part. Closure checks the combined
+  allocation atomically. After closure, independently authorized critical
+  reservations may use remaining capacity, never exceeding 128. Existing
+  over-capacity ledgers are not repaired or deleted automatically.
+  Multipart events are grouped by their stable event_key without the final
+  part-number suffix. Only the first unsent part can be claimed, and only
+  if all earlier parts are SENT. RETRY_WAIT blocks successors, not unrelated
+  events. FAILED, UNKNOWN, EXPIRED or CANCELLED predecessors cancel any
+  still-active successors with PREVIOUS_PART_UNDELIVERED; SENT, SENDING
+  and already-terminal rows are not rewritten. No quota refund or replay.
 - Closure requires explicit deadline, separate report TTL, authorization and
   bounded Run reader. Creates DAY_CLOSED and immutable report parts (CANCELLED
   if disabled) together; no future reservation; all-missed day supported by

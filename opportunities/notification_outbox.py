@@ -41,7 +41,11 @@ outbox = Table('notification_outbox', metadata,
     Column('updated_at', DateTime(timezone=True), nullable=False))
 DAY_LOCK = 730047
 MAX_DAY_EVENTS = 128
+MAX_EVENT_PARTS = 30
+# One DAY_CLOSED marker plus the maximum number of report parts.
+CLOSURE_HEADROOM = 1 + MAX_EVENT_PARTS
 ACTIVE = ('PENDING', 'RETRY_WAIT')
+TERMINAL_UNSENT = ('FAILED', 'UNKNOWN', 'EXPIRED', 'CANCELLED')
 LEASE = timedelta(seconds=90)
 MAX_ATTEMPTS = 3
 
@@ -105,6 +109,13 @@ class Outbox:
             raise OutboxUnavailable('DAY_LEDGER_UNVERIFIED')
         return rows
 
+    def _check_capacity(self, rows, new_parts, *, closing=False):
+        # Called under the same day lock and transaction as insertion.
+        closed = any(r['event_type'] == 'DAY_CLOSED' for r in rows)
+        limit = MAX_DAY_EVENTS if closing or closed else MAX_DAY_EVENTS - CLOSURE_HEADROOM
+        if len(rows) + new_parts > limit:
+            raise OutboxUnavailable('DAY_LEDGER_CAPACITY')
+
     def _write(self, row, now, **values):
         changed = self.db.execute(update(outbox).where(
             outbox.c.id == row['id'], outbox.c.status == row['status'],
@@ -114,8 +125,12 @@ class Outbox:
         row.update(values, updated_at=now)
 
     def _add(self, day, typ, identity, parts, now, *, run_id=None, terminal=False, selection=None):
-        if not parts or len(parts) > 30:
+        if not parts or len(parts) > MAX_EVENT_PARTS:
             raise OutboxUnavailable('PART_LIMIT')
+        # All callers hold the day lock. Account for every part before INSERT,
+        # including zero-selection markers and any earlier uncommitted inserts.
+        self._check_capacity(self._rows(day), len(parts),
+                             closing=typ in ('DAY_CLOSED', 'DAILY_REPORT'))
         rows = []
         for i, (tokens, payload, expiry) in enumerate(parts, 1):
             if not isinstance(payload, str) or not 1 <= text_units(payload) <= MAX_TEXT:
@@ -199,6 +214,41 @@ class Outbox:
             elif r['status'] in ACTIVE and _expired(r, now):
                 self._write(r, now, status='EXPIRED', last_error_code='TTL_EXPIRED', next_attempt_at=None)
 
+    def _ordered_parts(self, rows, now):
+        """First unsent part per event; cancel active successors of terminal failure.
+
+        The stable event_key prefix identifies the complete logical event.
+        Never mutate a SENT or in-flight part, and never refund quota.
+        """
+        groups = {}
+        for r in rows:
+            identity, separator, suffix = r['event_key'].rpartition(':')
+            if not separator or suffix != str(r['part_number']):
+                raise OutboxUnavailable('DAY_LEDGER_UNVERIFIED')
+            groups.setdefault(identity, []).append(r)
+
+        eligible = []
+        for parts in groups.values():
+            parts.sort(key=lambda r: r['part_number'])
+            if ([r['part_number'] for r in parts] != list(range(1, len(parts)+1))
+                    or any(r['total_parts'] != len(parts) for r in parts)):
+                raise OutboxUnavailable('DAY_LEDGER_UNVERIFIED')
+            predecessors_sent = True
+            failed_predecessor = False
+            for r in parts:
+                status = r['status']
+                if status in ACTIVE:
+                    if failed_predecessor:
+                        self._write(r, now, status='CANCELLED', next_attempt_at=None,
+                                    last_error_code='PREVIOUS_PART_UNDELIVERED')
+                    elif predecessors_sent:
+                        eligible.append(r)
+                if status in TERMINAL_UNSENT:
+                    failed_predecessor = True
+                if status != 'SENT':
+                    predecessors_sent = False
+        return eligible
+
     def dispatch_one(self, day, transport, *, enabled, verify_opportunity=None):
         """Serial caller, explicit gate. One attempt only; no sleep or hidden retry."""
         if not callable(enabled) or not enabled(None) or not callable(transport):
@@ -210,8 +260,8 @@ class Outbox:
             self._expire(rows, now)
             closed = any(r['event_type']=='DAY_CLOSED' for r in rows)
             # Do not claim while another attempt is still active.
-            ready = [r for r in rows if r['status'] in ACTIVE
-                     and r['event_type'] != 'DAY_CLOSED' and enabled(r['event_type'])
+            ready = [r for r in self._ordered_parts(rows, now)
+                     if r['event_type'] != 'DAY_CLOSED' and enabled(r['event_type'])
                      and not (closed and r['event_type']=='OPPORTUNITY')
                      and r['next_attempt_at'] and _utc(r['next_attempt_at']) <= now]
             if any(r['status']=='SENDING' for r in rows) or not ready:
@@ -220,7 +270,9 @@ class Outbox:
             priority = {'EXTRACTION_CRITICAL':0,'OPPORTUNITY':1,'DAILY_REPORT':2}
             row = min(ready,key=lambda r:(priority[r['event_type']], _utc(r['created_at']), r['part_number']))
             if not row['payload'] or _hash(row['payload']) != row['payload_hash'] or row['attempt_count'] >= MAX_ATTEMPTS:
-                self._write(row, now, status='FAILED', last_error_code='PAYLOAD_OR_ATTEMPTS_INVALID')
+                self._write(row, now, status='FAILED', last_error_code='PAYLOAD_OR_ATTEMPTS_INVALID',
+                            next_attempt_at=None)
+                self._ordered_parts(rows, now)
                 self.db.commit()
                 return None
             if row['event_type']=='OPPORTUNITY':
@@ -230,6 +282,7 @@ class Outbox:
             now = self.now()
             if _expired(row, now):
                 self._write(row, now, status='EXPIRED', last_error_code='TTL_EXPIRED', next_attempt_at=None)
+                self._ordered_parts(rows, now)
                 self.db.commit()
                 return 'EXPIRED'
             attempt = uuid4()
@@ -263,6 +316,7 @@ class Outbox:
             if not current['lease_until'] or now >= _utc(current['lease_until']):
                 self._write(dict(current), now, status='UNKNOWN', lease_until=None,
                             next_attempt_at=None, last_error_code='LEASE_EXPIRED')
+                self._ordered_parts(self._rows(day), now)
                 self.db.commit()
                 return 'UNKNOWN'
             status = reply.status if isinstance(reply,DeliveryResult) else 'UNKNOWN'
@@ -277,6 +331,8 @@ class Outbox:
             elif status not in ('FAILED','UNKNOWN','EXPIRED','CANCELLED'):
                 values.update(status='UNKNOWN',last_error_code='RESULT_INVALID')
             self._write(dict(current),now,**values)
+            if values['status'] in TERMINAL_UNSENT:
+                self._ordered_parts(self._rows(day), now)
             self.db.commit()
             return values['status']
         except Exception:
@@ -321,6 +377,10 @@ class Outbox:
                     elif r['status'] in ACTIVE:
                         self._write(r,now,status='CANCELLED',next_attempt_at=None,last_error_code='DAY_CLOSED')
             report = daily_text(day,runs,rows,shadow=False)
+            if not report or len(report) > MAX_EVENT_PARTS:
+                raise OutboxUnavailable('PART_LIMIT')
+            # Check the combined closure allocation before either INSERT.
+            self._check_capacity(rows, 1 + len(report), closing=True)
             # Retain the report snapshot hash even if reporting disabled.
             self._add(day,'DAY_CLOSED','closure',[((),_hash('\n'.join(report)),None)],now,terminal=True)
             self._add(day,'DAILY_REPORT','daily',[((),p,now+report_ttl) for p in report],now,terminal=not report_enabled)
