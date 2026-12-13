@@ -57,6 +57,15 @@ def _utc(value):
     return aware(value)
 
 
+def _expired(row, now):
+    """Opportunity age exactly 180m is allowed; other event TTLs are unchanged."""
+    expiry = row['expires_at']
+    if expiry is None:
+        return True
+    expiry = _utc(expiry)
+    return now > expiry if row['event_type'] == 'OPPORTUNITY' else now >= expiry
+
+
 def _hash(payload):
     return sha256(payload.encode('utf-8')).hexdigest()
 
@@ -162,11 +171,11 @@ class Outbox:
             used = sum(r['opportunity_count'] for r in reserved)
             if len(tokens) != used or len(set(tokens)) != used or used > 30:
                 raise OutboxUnavailable('QUOTA_LEDGER_UNVERIFIED')
-            available = [c for c in candidates if c.token not in tokens and c.first_seen_at <= now < c.first_seen_at+TTL]
+            available = [c for c in candidates if c.token not in tokens and c.first_seen_at <= now <= c.first_seen_at+TTL]
             run_cap = min(max_per_run, llm['max_per_run'])
             selected = available[:min(run_cap, max(0, max_per_day-used))]
             selection = dict(ranked=len(candidates), duplicate=sum(c.token in tokens for c in candidates),
-                             expired_or_future=sum(c.token not in tokens and not c.first_seen_at <= now < c.first_seen_at+TTL for c in candidates),
+                             expired_or_future=sum(c.token not in tokens and not c.first_seen_at <= now <= c.first_seen_at+TTL for c in candidates),
                              run_limit_excluded=max(0,len(available)-run_cap),
                              quota_excluded=min(len(available),run_cap)-len(selected))
             slot = aware(run['scheduled_slot']).astimezone(TEHRAN).strftime('%H:%M')
@@ -187,7 +196,7 @@ class Outbox:
         for r in rows:
             if r['status'] == 'SENDING' and (not r['lease_until'] or _utc(r['lease_until']) <= now):
                 self._write(r, now, status='UNKNOWN', last_error_code='LEASE_EXPIRED', lease_until=None)
-            elif r['status'] in ACTIVE and (not r['expires_at'] or _utc(r['expires_at']) <= now):
+            elif r['status'] in ACTIVE and _expired(r, now):
                 self._write(r, now, status='EXPIRED', last_error_code='TTL_EXPIRED', next_attempt_at=None)
 
     def dispatch_one(self, day, transport, *, enabled, verify_opportunity=None):
@@ -219,7 +228,7 @@ class Outbox:
                     self.db.rollback()
                     return 'AUTHORIZATION_REQUIRED'
             now = self.now()
-            if now >= _utc(row['expires_at']):
+            if _expired(row, now):
                 self._write(row, now, status='EXPIRED', last_error_code='TTL_EXPIRED', next_attempt_at=None)
                 self.db.commit()
                 return 'EXPIRED'
@@ -231,11 +240,14 @@ class Outbox:
             self.db.rollback()
             raise
         # No transaction across HTTP; uncertain result must never be replayed.
+        send_enabled = enabled(row['event_type'])
         now = self.now()
-        if not enabled(row['event_type']):
+        if not send_enabled:
             reply = DeliveryResult('CANCELLED', error_code='DISABLED_BEFORE_NETWORK')
-        elif now >= _utc(row['expires_at']):
+        elif _expired(row, now):
             reply = DeliveryResult('EXPIRED', error_code='TTL_BEFORE_NETWORK')
+        elif now >= _utc(row['lease_until']):
+            reply = DeliveryResult('UNKNOWN', error_code='LEASE_EXPIRED')
         else:
             try:
                 reply = transport(self.destination, row['payload'])
@@ -248,6 +260,11 @@ class Outbox:
                 self.db.rollback()
                 return 'STALE_ATTEMPT'
             now = self.now()
+            if not current['lease_until'] or now >= _utc(current['lease_until']):
+                self._write(dict(current), now, status='UNKNOWN', lease_until=None,
+                            next_attempt_at=None, last_error_code='LEASE_EXPIRED')
+                self.db.commit()
+                return 'UNKNOWN'
             status = reply.status if isinstance(reply,DeliveryResult) else 'UNKNOWN'
             values = dict(status=status, lease_until=None, next_attempt_at=None,
                           last_error_code=reply.error_code if isinstance(reply, DeliveryResult) else 'RESULT_INVALID')
@@ -255,7 +272,7 @@ class Outbox:
                 values.update(provider_message_id=reply.message_id, sent_at=now)
             elif status=='FAILED' and reply.retryable and type(reply.retry_after) is int and 1 <= reply.retry_after <= 300:
                 retry = now+timedelta(seconds=max(2**row['attempt_count'],reply.retry_after))
-                if row['attempt_count']<MAX_ATTEMPTS and retry<_utc(row['expires_at']):
+                if row['attempt_count']<MAX_ATTEMPTS and not _expired(row, retry):
                     values.update(status='RETRY_WAIT',next_attempt_at=retry)
             elif status not in ('FAILED','UNKNOWN','EXPIRED','CANCELLED'):
                 values.update(status='UNKNOWN',last_error_code='RESULT_INVALID')
@@ -289,6 +306,10 @@ class Outbox:
             if now<closing or (not terminal and now<deadline):
                 self.db.rollback()
                 return 'WAIT_CLOSING_SLOT'
+            if now<deadline and any(r['run_status'] not in ('SUCCESS','PARTIAL','FAILED')
+                                    or not r.get('finished_at') for r in slots.values()):
+                self.db.rollback()
+                return 'WAIT_UNFINISHED_RUNS'
             self._expire(rows,now)
             if now<deadline and any(r['status']=='SENDING' for r in rows):
                 self.db.commit()

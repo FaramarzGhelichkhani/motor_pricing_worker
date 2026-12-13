@@ -108,16 +108,19 @@ def ranked_cards(opportunity, llm):
         warning = '؛ '.join(warnings) if warnings else safe(r['warnings'][0], 65) if r['warnings'] else ''
         km = c.get('mileage')
         km = f'{km:,}' if type(km) is int and km >= 0 else 'نامشخص'
+        first_seen = aware(c['first_seen_at'])
+        observed = first_seen.astimezone(TEHRAN).strftime('%Y-%m-%d %H:%M:%S')
         card = '\n'.join([
             f"{r['rank']:02d}. {label} | امتیاز: {r['score']}/100",
             f"{'طرح' if k[3] else 'اصلی'} | {k[5]} | {km} کیلومتر | {safe(e.get('district'), 35)}",
+            f"اولین مشاهده محلی (تهران): {observed}",
             f"قیمت آگهی: {million(price)} | تخمین میانه: {million(mid)}",
             f" *اختلاف قیمت: {million(mid-price)} میلیون تومان* ",
             f"تخفیف میانه: {100*(mid-price)/mid:.1f}٪ | تخفیف کف: {100*(low-price)/low:.1f}٪",
             f"خطا: {mape} | اعتبار: {safe(e.get('reliability_tier'), 8)} | ریسک: {risk}",
             f"دلیل: {reason}" + (f"؛ هشدار: {warning}" if warning else ''),
         ])
-        result.append(Candidate(c['token'], aware(c['first_seen_at']), card))
+        result.append(Candidate(c['token'], first_seen, card))
     return result
 
 

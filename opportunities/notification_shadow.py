@@ -29,7 +29,7 @@ def opportunity_preview(row, result, *, now=None):
         return dict(status='SKIPPED', delivery_authorized=False)
     now = aware(now or datetime.now(timezone.utc))
     cards = ranked_cards(row['metrics']['opportunity'],result)
-    selected = [c for c in cards if c.first_seen_at <= now < c.first_seen_at+TTL][:result['max_per_run']]
+    selected = [c for c in cards if c.first_seen_at <= now <= c.first_seen_at+TTL][:result['max_per_run']]
     slot = _db_stamp(row['scheduled_slot']).astimezone(TEHRAN).strftime('%H:%M')
     parts = opportunity_parts(selected,row['operational_day'],slot,None,result['model'])
     return dict(status='READY', mode='SHADOW', delivery_authorized=False,

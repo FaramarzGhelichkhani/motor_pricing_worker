@@ -17,7 +17,8 @@ from core.crawl_schedule import SCHEDULE_VERSION, JOB_NAME
 from opportunities.bale import BaleClient, DeliveryResult, MAX_TEXT, text_units
 from opportunities.notification_render import ranked_cards, opportunity_parts, million
 from opportunities.notification_reports import daily_text, expected_slots
-from opportunities.notification_outbox import Outbox, outbox, metadata, OutboxUnavailable
+from opportunities.notification_outbox import Outbox, outbox, metadata, OutboxUnavailable, LEASE
+from opportunities.notification_shadow import opportunity_preview
 
 NOW = datetime(2026,12,13,16,tzinfo=timezone.utc)
 DAY = NOW.date()
@@ -75,7 +76,25 @@ class PureNotificationTests(unittest.TestCase):
         self.assertIn('تخفیف کف: 11.1٪',parts[0].text)
         self.assertIn('ریسک: زیاد',parts[0].text)
         self.assertIn('ایراد شدید',parts[0].text)
+        self.assertIn('اولین مشاهده محلی (تهران): 2026-12-13 19:29:00',parts[0].text)
         self.assertEqual(million(100_123_456),'100.123456')
+
+    def test_shadow_ttl_inclusive(self):
+        _,row=fixture('t',5,shadow=True)
+        m=row['metrics']
+        ages=(timedelta(minutes=179),timedelta(minutes=180),
+              timedelta(minutes=180,seconds=1),timedelta(minutes=181),
+              -timedelta(seconds=1))
+        for candidate,age in zip(m['opportunity']['shortlist'],ages):
+            candidate['first_seen_at']=(NOW-age).isoformat()
+        preview=opportunity_preview(row,m['llm_reranking'],now=NOW)
+        self.assertEqual(preview['selected_count'],2)
+        payload='\n'.join(preview['payloads'])
+        self.assertIn('/v/t00)',payload)
+        self.assertIn('/v/t01)',payload)
+        self.assertNotIn('/v/t02)',payload)
+        self.assertNotIn('/v/t03)',payload)
+        self.assertNotIn('/v/t04)',payload)
 
     def test_invalid_link_no_markdown_injection(self):
         _,row=fixture('t',1)
@@ -185,6 +204,21 @@ class LedgerCases:
         mock.assert_not_called()
         self.assertEqual(self.rows()[0]['status'],'UNKNOWN')
 
+    def test_late_reply_after_lease_is_unknown_without_replay(self):
+        ctx,row=self.seed('a',n=1)
+        self.reserve(ctx,row)
+        def late_reply(*_):
+            self.now+=LEASE
+            return DeliveryResult('SENT',message_id='1')
+        transport=Mock(side_effect=late_reply)
+        self.assertEqual(self.dispatch(transport),'UNKNOWN')
+        saved=self.rows()[0]
+        self.assertEqual(saved['status'],'UNKNOWN')
+        self.assertEqual(saved['last_error_code'],'LEASE_EXPIRED')
+        self.assertIsNone(saved['provider_message_id'])
+        self.assertIsNone(self.dispatch(transport))
+        transport.assert_called_once()
+
     def test_retry_expiry_and_success(self):
         ctx,row=self.seed('a',n=1)
         self.reserve(ctx,row)
@@ -209,6 +243,48 @@ class LedgerCases:
         transport.assert_not_called()
         self.assertEqual(self.rows()[0]['status'],'EXPIRED')
 
+    def test_exact_ttl_reservation_and_dispatch(self):
+        ctx,row=self.seed('a',n=5)
+        ages=(timedelta(minutes=179),timedelta(minutes=180),
+              timedelta(minutes=180,seconds=1),timedelta(minutes=181),
+              -timedelta(seconds=1))
+        for candidate,age in zip(row['metrics']['opportunity']['shortlist'],ages):
+            candidate['first_seen_at']=(NOW-age).isoformat()
+        reserved=self.reserve(ctx,row)
+        self.assertEqual(reserved[0]['candidate_tokens'],['a00','a01'])
+        self.assertEqual(reserved[0]['selection_metadata']['expired_or_future'],3)
+        transport=Mock(return_value=DeliveryResult('SENT',message_id='1'))
+        self.assertEqual(self.dispatch(transport),'SENT')
+        transport.assert_called_once()
+
+    def test_oldest_member_expiry_blocks_whole_part(self):
+        ctx,row=self.seed('a',n=2)
+        row['metrics']['opportunity']['shortlist'][0]['first_seen_at']=(NOW-timedelta(minutes=180)).isoformat()
+        reserved=self.reserve(ctx,row)
+        self.assertEqual(reserved[0]['candidate_tokens'],['a00','a01'])
+        self.now+=timedelta(seconds=1)
+        transport=Mock()
+        self.assertIsNone(self.dispatch(transport))
+        transport.assert_not_called()
+        self.assertEqual(self.rows()[0]['status'],'EXPIRED')
+
+    def test_ttl_rechecked_after_claim_before_network(self):
+        ctx,row=self.seed('a',n=1)
+        row['metrics']['opportunity']['shortlist'][0]['first_seen_at']=(NOW-timedelta(minutes=180)).isoformat()
+        self.reserve(ctx,row)
+        calls=[]
+        def enabled(event):
+            if event=='OPPORTUNITY':
+                calls.append(event)
+                if len(calls)==2:
+                    self.now+=timedelta(seconds=1)
+            return True
+        transport=Mock()
+        # The gate can advance time: use a fresh clock after checking it.
+        self.assertEqual(self.service().dispatch_one(DAY,transport,enabled=enabled,
+                         verify_opportunity=YES),'EXPIRED')
+        transport.assert_not_called()
+
     def test_closure_empty_day_deadline_once_and_disabled_delivery(self):
         self.assertEqual(self.close(),'WAIT_CLOSING_SLOT')
         self.now=expected_slots(DAY)['00:00']+timedelta(hours=3)
@@ -231,6 +307,19 @@ class LedgerCases:
         r=next(r for r in self.rows() if r['event_type']=='OPPORTUNITY')
         self.assertIn(r['status'],('EXPIRED','CANCELLED'))
         self.assertEqual(r['opportunity_count'],1)
+
+    def test_closure_waits_for_unfinished_earlier_run_until_deadline(self):
+        _,earlier=self.seed('a',n=0,slot='15:00')
+        _,midnight=self.seed('z',n=0,slot='00:00')
+        earlier.update(run_status='RUNNING',finished_at=None)
+        closing=expected_slots(DAY)['00:00']
+        self.now=closing+timedelta(minutes=1)
+        self.assertEqual(self.close([earlier,midnight]),'WAIT_UNFINISHED_RUNS')
+        self.assertEqual(self.rows(),[])
+        self.now=closing+timedelta(hours=2)
+        self.assertEqual(self.close([earlier,midnight]),'CLOSED')
+        report='\n'.join(r['payload'] for r in self.rows() if r['event_type']=='DAILY_REPORT')
+        self.assertIn('15:00: UNFINISHED',report)
 
     def test_day_quota_race(self):
         a,ar=self.seed('a',slot='09:00')
