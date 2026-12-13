@@ -60,6 +60,8 @@ def main():
                         default='mixed')
     parser.add_argument('--order', choices=('normal', 'reverse'), default='normal',
                         help='Reverse candidate array only, keeping IDs and context unchanged')
+    parser.add_argument('--prompt-version', choices=('v4', 'v5'), default='v4',
+                        help='V5 experimental, only in this isolated test process')
     parser.add_argument('--live', action='store_true', help='Actually call Gemini')
     parser.add_argument('--confirm-free-tier', action='store_true',
                         help='Confirm the configured Gemini project is approved and non-billed')
@@ -117,6 +119,8 @@ def main():
     from opportunities import detector as detector, enrichment as en, gemini_adapter as ga
     from opportunities import market as market, runner as opportunity, reranker as llm
     from opportunities.notification_render import ranked_cards, opportunity_parts
+    from opportunities import reranking_prompt_v5 as v5
+    from opportunities.reranking_prompt import PROMPT as V4_PROMPT
     from opportunities.bale import MAX_TEXT, text_units
     from tasks import extraction_health as health, processing_tracking as pt
     from test_llm_tracking import SQLiteLLMTests
@@ -153,9 +157,11 @@ def main():
     def inspect_reply(reply):
         print('\n=== RAW RESPONSE ===')
         print('Provider status:', reply.status)
+        print('Input tokens:', reply.input_tokens, '| Output tokens (incl. thinking):', reply.output_tokens)
         if not isinstance(reply.body, str):
             return
         print(reply.body.replace(key, '[REDACTED]') if key else reply.body)
+        print('Response UTF-8 bytes:', len(reply.body.encode('utf-8')))
         try:
             rows = json.loads(reply.body)['ranked_candidates']
             show_json('FIELD LENGTHS', [
@@ -179,8 +185,14 @@ def main():
     def request_evidence(request):
         normalized = dict(request, candidates=sorted(request['candidates'],
                                                     key=lambda c: c['candidate_id']))
+        data = {k: v for k, v in request.items() if k != 'instruction'}
+        normalized_data = dict(data, candidates=normalized['candidates'])
         return dict(request_sha256=detector.digest(request),
                     order_independent_sha256=detector.digest(normalized),
+                    data_sha256=detector.digest(data),
+                    order_independent_data_sha256=detector.digest(normalized_data),
+                    v4_reference_request_sha256=detector.digest(dict(request, instruction=V4_PROMPT)),
+                    v4_reference_order_independent_sha256=detector.digest(dict(normalized, instruction=V4_PROMPT)),
                     input_order=[c['candidate_id'] for c in request['candidates']])
 
     make_transport = ga.make_transport
@@ -306,6 +318,19 @@ def main():
                 result = self.invoke(ctx, fake)
 
             show_json('VALIDATION AND USAGE', result)
+            # Semantic diagnostic only: never reject or replay valid output for IDs.
+            if result.get('decision'):
+                import re
+                hits = []
+                for item in result['decision']['ranked_candidates']:
+                    for field in ('opportunity_reason', 'ranking_reason', 'warnings'):
+                        values = item[field] if field == 'warnings' else [item[field]]
+                        for value in values:
+                            found = sorted(set(re.findall(r'(?<![A-Za-z0-9])(?:c|g|y|s)\d{2}(?![A-Za-z0-9])', value,
+                                                          flags=re.IGNORECASE)))
+                            if found:
+                                hits.append(dict(candidate_id=item['candidate_id'], field=field, references=found))
+                show_json('INTERNAL ID DIAGNOSTICS', hits)
             self.assertEqual(result['status'], 'VALID', result.get('reason'))
             self.assertFalse(result['evaluation_authorized'])
             self.assertFalse(result['delivery_authorized'])
@@ -344,13 +369,18 @@ def main():
             print('\nHuman review: verify evidence, Mid/Low, repair and documents, injection,')
             print('no double counting, relative ranking and warnings. VALID is not a quality verdict.')
 
-    print('Synthetic SQLite; production PostgreSQL and Bale blocked.')
-    print('Mode:', 'REAL GEMINI' if args.live else 'SIMULATED (no network)')
-    print('Case:', args.case, '| Order:', args.order, '| Prompt:', llm.PROMPT_VERSION, '| Schema:', llm.SCHEMA_VERSION)
-    if args.live:
-        print('Proxy:', proxy_url, '| Real provider quota; at most two attempts under existing policy.')
-    result = unittest.TextTestRunner(verbosity=2).run(
-        unittest.TestSuite([PromptSmoke('test_smoke')]))
+    selected_prompt = v5.PROMPT if args.prompt_version == 'v5' else V4_PROMPT
+    selected_version = v5.PROMPT_VERSION if args.prompt_version == 'v5' else llm.PROMPT_VERSION
+    # Patch both before request construction and durable reservation; recheck
+    # uses the same prompt and recorded version. No production config changes.
+    with patch.object(llm, 'PROMPT', selected_prompt), patch.object(llm, 'PROMPT_VERSION', selected_version):
+        print('Synthetic SQLite; production PostgreSQL and Bale blocked.')
+        print('Mode:', 'REAL GEMINI' if args.live else 'SIMULATED (no network)')
+        print('Case:', args.case, '| Order:', args.order, '| Prompt:', llm.PROMPT_VERSION, '| Schema:', llm.SCHEMA_VERSION)
+        if args.live:
+            print('Proxy:', proxy_url, '| Real provider quota; at most two attempts under existing policy.')
+        result = unittest.TextTestRunner(verbosity=2).run(
+            unittest.TestSuite([PromptSmoke('test_smoke')]))
     return 0 if result.wasSuccessful() else 1
 
 

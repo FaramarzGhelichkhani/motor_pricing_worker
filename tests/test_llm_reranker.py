@@ -180,6 +180,31 @@ class RerankTests(unittest.TestCase):
         self.assertFalse(schema['additionalProperties'])
         self.assertFalse(schema['$defs']['RankedCandidate']['additionalProperties'])
 
+    def test_experimental_v5_keeps_v4_default_and_same_input_contract(self):
+        from unittest.mock import patch
+        from opportunities import reranking_prompt_v5 as v5
+        from opportunities.reranking_prompt import PROMPT as v4
+        self.assertEqual(llm.PROMPT, v4)
+        self.assertEqual(llm.PROMPT_VERSION, 'fa-opportunity-ranking-v4')
+        self.assertEqual(v5.PROMPT_VERSION, 'fa-opportunity-ranking-v5')
+        self.assertNotEqual(v4, v5.PROMPT)
+        for text in ('خریدوفروش', 'رنگ در مدل فعلی تخمین قیمت Feature فعال نیست',
+                     'opportunity_reason حداکثر 220', 'ranking_reason حداکثر 320',
+                     'warnings حداکثر 5', 'حداکثر 180 کاراکتر', '65536',
+                     'false یعنی چنین شواهدی تشخیص داده نشده', 'در دلایل و هشدارها از candidate_id'):
+            self.assertIn(text, v5.PROMPT)
+        before = self.request()
+        schema = llm.RankingResult.model_json_schema()
+        with patch.object(llm, 'PROMPT', v5.PROMPT), patch.object(llm, 'PROMPT_VERSION', v5.PROMPT_VERSION):
+            changed = self.request()
+            self.assertEqual(changed.pop('instruction'), v5.PROMPT)
+            self.assertEqual(changed, {k: v for k, v in before.items() if k != 'instruction'})
+            self.assertEqual(llm.RankingResult.model_json_schema(), schema)
+            self.assertEqual(llm.validate_response(response(dict(changed, instruction=v5.PROMPT)),
+                                                   dict(changed, instruction=v5.PROMPT))['ranked_candidates'][0]['rank'], 1)
+        self.assertEqual(llm.PROMPT, v4)
+        self.assertEqual(llm.PROMPT_VERSION, 'fa-opportunity-ranking-v4')
+
     def test_exact_unicode_text_boundaries_and_fail_closed(self):
         req = self.request(1)
         good = json.loads(response(req))

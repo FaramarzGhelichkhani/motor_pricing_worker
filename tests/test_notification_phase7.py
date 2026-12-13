@@ -109,6 +109,7 @@ class PureNotificationTests(unittest.TestCase):
         self.assertEqual([t for p in parts for t in p.tokens], [c.token for c in cards])
         self.assertTrue(all(text_units(p.text) <= MAX_TEXT for p in parts))
         for card, (reason, ranking, warnings) in zip(cards, reasons):
+            self.assertIn('امتیاز نسبی پیگیری:', card.card)
             self.assertIn('دلیل فرصت: ' + reason, card.card)
             self.assertIn('دلیل رتبه: ' + ranking, card.card)
             self.assertIn('هشدارهای سیستم:', card.card)

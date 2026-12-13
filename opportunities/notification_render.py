@@ -119,7 +119,7 @@ def ranked_cards(opportunity, llm):
         first_seen = aware(c['first_seen_at'])
         observed = first_seen.astimezone(TEHRAN).strftime('%Y-%m-%d %H:%M:%S')
         card = '\n'.join([
-            f"{r['rank']:02d}. {label} | امتیاز: {r['score']}/100",
+            f"{r['rank']:02d}. {label} | امتیاز نسبی پیگیری: {r['score']}/100",
             f"{'طرح' if k[3] else 'اصلی'} | {k[5]} | {km} کیلومتر | {safe(e.get('district'), 35)}",
             f"اولین مشاهده محلی (تهران): {observed}",
             f"قیمت آگهی: {million(price)} | تخمین میانه: {million(mid)}",
