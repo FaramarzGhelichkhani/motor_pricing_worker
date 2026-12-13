@@ -141,6 +141,12 @@ def job_crawl_and_process(tracking_ids=None):
                         from opportunities.runner import run_shadow_opportunity
                         opportunity = run_shadow_opportunity(db, context)
                         print(f"OPPORTUNITY SHADOW: status={opportunity['status']}", flush=True)
+                        if (opportunity['status'] == 'COMPLETE' and
+                                os.getenv('OPPORTUNITY_LLM_ENABLED', 'false').strip().lower() in ('1', 'true', 'yes')):
+                            from opportunities.llm_tracking import run_shadow_reranking
+                            # No approved provider/config is wired in this phase.
+                            result = run_shadow_reranking(db, context)
+                            print(f"LLM SHADOW: status={result['status']}", flush=True)
                 except Exception:
                     try:
                         db.rollback()
