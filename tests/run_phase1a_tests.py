@@ -40,6 +40,10 @@ def isolated_environment(inherited, postgres=False):
         "DIVAR_HEALTH_MONITORING_ENABLED": "false",
         "WORKER_REFERENCE_EXPORT_ENABLED": "false",
         "WORKER_ENRICHMENT_ENABLED": "false",
+        "OPPORTUNITY_ENABLED": "false",
+        "OPPORTUNITY_SHADOW_MODE": "true",
+        "OPPORTUNITY_SEND_ENABLED": "false",
+        "OPPORTUNITY_LOCAL_MARKET_ENABLED": "false",
         "PHASE1A_ISOLATED_TEST": "1",
         "PHASE1A_POSTGRES_OPT_IN": "1" if postgres else "0",
         "PYTHON_DOTENV_DISABLED": "1",
@@ -74,6 +78,9 @@ def main():
         "tests/test_reference_cache.py", "tests/test_reference_capture.py",
         "opportunities/__init__.py", "opportunities/enrichment.py",
         "tests/test_incremental_enrichment.py",
+        "opportunities/detector.py", "opportunities/market.py", "opportunities/runner.py",
+        "tests/test_opportunity_detector.py", "tests/test_opportunity_market.py",
+        "tests/test_opportunity_runner.py",
     ):
         source = (root / relative).read_bytes()
         compile(source, relative, "exec")
@@ -144,6 +151,9 @@ def main():
                                       top_level_dir=str(root / "tests")))
         suite.addTests(loader.discover(str(root / "tests"),
                                       pattern="test_incremental_enrichment.py",
+                                      top_level_dir=str(root / "tests")))
+        suite.addTests(loader.discover(str(root / "tests"),
+                                      pattern="test_opportunity_*.py",
                                       top_level_dir=str(root / "tests")))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     pg_skips = sum("PostgreSQL" in str(test) for test, _ in result.skipped)

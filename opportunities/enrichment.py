@@ -15,7 +15,7 @@ import time
 import pandas as pd
 from sqlalchemy import inspect, literal, literal_column, select, update, func, text
 
-VERSION = 'enrichment-shadow-v2'
+VERSION = 'enrichment-shadow-v3'
 MAX_MEMBERS = 20000  # reject the entire oversized cohort, never sample it
 # Exact SELECT order of update_processed_listings.update_main. Optional date
 # remains absent when absent in schema; weight and installment have SQL defaults.
@@ -29,7 +29,8 @@ DIAGNOSTICS = ('copy_label_decision_reason', 'copy_label_review_flag',
                'copy_price_evidence_status', 'copy_label_db_mismatch', 'copy_label_changed',
                'variant_source', 'variant_confidence', 'variant_conflict',
                'variant_cylinder_evidence', 'variant_evidence_source',
-               'condition_conflict', 'condition_unknown', 'condition_confidence', 'condition_reason')
+               'condition_conflict', 'condition_unknown', 'condition_confidence', 'condition_reason',
+               'engine_issue_severity', 'accident_severity')
 
 
 class EnrichmentUnavailable(RuntimeError):
