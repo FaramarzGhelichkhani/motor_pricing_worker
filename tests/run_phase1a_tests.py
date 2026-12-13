@@ -45,6 +45,9 @@ def isolated_environment(inherited, postgres=False):
         "OPPORTUNITY_SEND_ENABLED": "false",
         "OPPORTUNITY_LOCAL_MARKET_ENABLED": "false",
         "OPPORTUNITY_LLM_ENABLED": "false",
+        "OPPORTUNITY_LLM_PROVIDER_APPROVED": "false",
+        "OPPORTUNITY_MAX_CANDIDATES": "30",
+        "OPPORTUNITY_MAX_PER_RUN": "15",
         "OPPORTUNITY_MATH_FALLBACK_ENABLED": "false",
         "PHASE1A_ISOLATED_TEST": "1",
         "PHASE1A_POSTGRES_OPT_IN": "1" if postgres else "0",
@@ -83,8 +86,8 @@ def main():
         "opportunities/detector.py", "opportunities/market.py", "opportunities/runner.py",
         "tests/test_opportunity_detector.py", "tests/test_opportunity_market.py",
         "tests/test_opportunity_runner.py",
-        "opportunities/reranker.py", "opportunities/llm_tracking.py",
-        "tests/test_llm_reranker.py", "tests/test_llm_tracking.py",
+        "opportunities/reranker.py", "opportunities/llm_tracking.py", "opportunities/gemini_adapter.py",
+        "tests/test_llm_reranker.py", "tests/test_llm_tracking.py", "tests/test_llm_adapter.py",
     ):
         source = (root / relative).read_bytes()
         compile(source, relative, "exec")

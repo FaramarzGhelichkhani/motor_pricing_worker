@@ -1,6 +1,6 @@
-"""Guarded Phase 6 durable budget and one-attempt tests; fake transport only."""
+"""Guarded Phase 6 quota, market and durable attempts; fake transport only."""
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import unittest
@@ -13,7 +13,7 @@ if os.getenv('PHASE1A_ISOLATED_TEST') != '1':
 from sqlalchemy import select, update, insert, event, text
 from sqlalchemy.orm import Session
 from core.operational_models import cycle_runs as runs
-from core.models import ProcessedListing
+from core.models import ProcessedListing, RawListing
 from opportunities import llm_tracking as tr, reranker as llm, runner as op, market as m
 import test_opportunity_runner as phase5
 import test_worker_processing_tracking as base
@@ -54,16 +54,17 @@ class LLMTrackingCases:
         def trace(conn, cursor, statement, params, context, executemany):
             if statement.lstrip().upper().startswith(('INSERT ', 'UPDATE ', 'DELETE ')):
                 writes.append(statement)
-        def adapter(req, cfg):
+        def adapter(req, model, cfg):
             self.assertFalse(self.db.in_transaction())
             row, _ = self.read(ctx)
             marker = row['metrics'][tr.FIELD]
             self.assertEqual(marker['status'], 'REQUEST_RESERVED')
             self.assertEqual(marker['usage_status'], 'UNKNOWN')
-            self.assertEqual(marker['reserved_microusd'], 100)
+            self.assertEqual(marker['attempts'][0]['status'], 'RESERVED')
+            self.assertEqual(model, llm.PRIMARY)
             self.assertEqual(len(req['candidates']), 2)
-            self.assertNotIn('title', json.dumps(req))
-            return llm.Reply('OK', response(req), 100, 50, 20)
+            self.assertIn('title', req['candidates'][0])
+            return llm.Reply('OK', response(req), 100, 50)
         provider = Mock(side_effect=adapter)
         event.listen(self.engine, 'before_cursor_execute', trace)
         try:
@@ -71,9 +72,9 @@ class LLMTrackingCases:
         finally:
             event.remove(self.engine, 'before_cursor_execute', trace)
         self.assertEqual(result['status'], 'VALID', result)
-        self.assertEqual(result['candidate_ids'], {'c01': 'one', 'c02': 'two'})
+        self.assertEqual(set(result['candidate_ids'].values()), {'one', 'two'})
         self.assertEqual(result['usage_status'], 'KNOWN')
-        self.assertEqual(result['experiments']['full_rerank'], ['c01'])
+        self.assertEqual(result['experiments']['full_rerank'], ['c01', 'c02'])
         self.assertFalse(result['evaluation_authorized'])
         self.assertFalse(result['delivery_authorized'])
         self.assertFalse(result['fallback_authorized'])
@@ -83,15 +84,15 @@ class LLMTrackingCases:
         provider.assert_called_once()
         self.assertEqual(self.read(ctx)[0]['metrics'][tr.FIELD], result)
 
-    def test_zero_valid_not_fallback_and_mutating_adapter_cannot_inject_id(self):
+    def test_full_rank_and_mutating_adapter_cannot_inject_id(self):
         ctx = self.prepare()
-        def adapter(req, cfg):
-            body = response(req, 0)
+        def adapter(req, model, cfg):
+            body = response(req)
             req['candidates'].clear()
             return llm.Reply('OK', body)
         result = self.invoke(ctx, adapter)
         self.assertEqual(result['status'], 'VALID', result)
-        self.assertEqual(result['decision']['selected'], [])
+        self.assertEqual(len(result['decision']['ranked_candidates']), 1)
         self.assertEqual(result['fallback_ids'], [])
         self.assertEqual(result['usage_status'], 'UNKNOWN')
 
@@ -104,9 +105,9 @@ class LLMTrackingCases:
         self.assertEqual(tr.run_shadow_reranking(self.db, ctx)['reason'], 'PROVIDER_NOT_APPROVED')
         with patch.dict(os.environ, {'OPPORTUNITY_MATH_FALLBACK_ENABLED': 'true'}):
             self.assertEqual(self.invoke(ctx, provider)['reason'], 'SHADOW_CONFIGURATION_REQUIRED')
-        result = self.invoke(ctx, provider, replace(CONFIG, max_selected=0))
+        result = self.invoke(ctx, provider, replace(CONFIG, max_per_run=0))
         self.assertEqual(result['status'], 'SKIPPED_LIMIT', result)
-        self.assertEqual(result['reserved_microusd'], 0)
+        self.assertEqual(result['attempts'], [])
         provider.assert_not_called()
 
     def test_empty_shortlist_no_request(self):
@@ -116,24 +117,141 @@ class LLMTrackingCases:
         provider = Mock()
         result = self.invoke(ctx, provider)
         self.assertEqual(result['status'], 'SKIPPED_EMPTY', result)
-        self.assertEqual(result['reserved_microusd'], 0)
+        self.assertEqual(result['attempts'], [])
         provider.assert_not_called()
 
-    def test_unknown_reservation_counts_in_daily_budget(self):
+    def test_unknown_reservation_counts_and_direct_reserve(self):
         ctx = self.prepare()
-        self.ledger(ctx, dict(version=llm.VERSION, status='REQUEST_RESERVED', reserved_microusd=150,
-                              daily_budget_microusd=200, budget_overrun=False))
-        provider = Mock()
-        self.assertEqual(self.invoke(ctx, provider)['reason'], 'DAILY_SHADOW_BUDGET_EXHAUSTED')
-        provider.assert_not_called()
-        self.assertNotIn(tr.FIELD, self.read(ctx)[0]['metrics'])
+        self.ledger(ctx, dict(version=llm.VERSION, status='REQUEST_RESERVED', attempts=[
+            tr._reservation(llm.PRIMARY, datetime.now(timezone.utc), 100)]))
+        provider = Mock(side_effect=lambda req, model, cfg: llm.Reply('OK', response(req)))
+        result = self.invoke(ctx, provider, replace(CONFIG, rpd=1))
+        self.assertEqual(result['status'], 'VALID', result)
+        self.assertEqual(provider.call_args.args[1], llm.RESERVE)
+        self.assertEqual(len(result['attempts']), 1)
 
-    def test_corrupt_or_overrun_ledger_fail_closed(self):
+    def test_both_model_quotas_exhausted(self):
+        ctx = self.prepare()
+        now = datetime.now(timezone.utc)
+        self.ledger(ctx, dict(version=llm.VERSION, status='REQUEST_RESERVED', attempts=[
+            dict(tr._reservation(llm.PRIMARY, now, 100), status='REQUEST_DAILY_QUOTA', finished_at=now.isoformat()),
+            tr._reservation(llm.RESERVE, now, 100)]))
+        provider = Mock()
+        self.assertEqual(self.invoke(ctx, provider, replace(CONFIG, rpd=1))['reason'], 'MODEL_QUOTA_EXHAUSTED')
+        provider.assert_not_called()
+
+    def test_corrupt_ledger_fail_closed(self):
         ctx = self.prepare()
         self.ledger(ctx, None)
         provider = Mock()
-        self.assertEqual(self.invoke(ctx, provider)['reason'], 'BUDGET_LEDGER_UNVERIFIED')
+        self.assertEqual(self.invoke(ctx, provider)['reason'], 'QUOTA_LEDGER_UNVERIFIED')
         provider.assert_not_called()
+
+    def test_definite_request_quota_failover_and_one_market_read(self):
+        ctx = self.prepare(('one', 'two'))
+        requests = []
+        def adapter(req, model, cfg):
+            self.assertFalse(self.db.in_transaction())
+            marker = self.read(ctx)[0]['metrics'][tr.FIELD]
+            requests.append(req)
+            if model == llm.PRIMARY:
+                self.assertEqual(len(marker['attempts']), 1)
+                return llm.Reply('REQUEST_DAILY_QUOTA')
+            self.assertEqual(model, llm.RESERVE)
+            self.assertEqual(marker['attempts'][0]['status'], 'REQUEST_DAILY_QUOTA')
+            self.assertEqual(marker['attempts'][1]['status'], 'RESERVED')
+            return llm.Reply('OK', response(req))
+        provider = Mock(side_effect=adapter)
+        with patch.object(m, 'read_comparable_market', wraps=m.read_comparable_market) as market:
+            result = self.invoke(ctx, provider)
+        market.assert_called_once()
+        self.assertEqual(result['status'], 'VALID', result)
+        self.assertEqual(result['model'], llm.RESERVE)
+        self.assertEqual(requests[0], requests[1])
+        self.assertEqual([a['status'] for a in result['attempts']], ['REQUEST_DAILY_QUOTA', 'OK'])
+        self.assertEqual(self.invoke(ctx, provider), result)
+        self.assertEqual(provider.call_count, 2)
+
+    def test_generic_rate_limit_never_fails_over(self):
+        ctx = self.prepare()
+        provider = Mock(return_value=llm.Reply('RATE_LIMIT'))
+        result = self.invoke(ctx, provider)
+        self.assertEqual(result['status'], 'FAILED', result)
+        self.assertEqual(result['reason'], 'RATE_LIMIT')
+        provider.assert_called_once()
+
+    def test_reserve_ack_loss_no_second_dispatch(self):
+        ctx = self.prepare()
+        original = self.db.commit
+        n = 0
+        def commit():
+            nonlocal n
+            n += 1
+            original()
+            if n == 2:
+                raise OSError('synthetic second reservation ACK loss')
+        provider = Mock(return_value=llm.Reply('REQUEST_MINUTE_QUOTA'))
+        with patch.object(self.db, 'commit', side_effect=commit):
+            self.assertEqual(self.invoke(ctx, provider)['status'], 'BLOCKED')
+        provider.assert_called_once()
+        stored = self.read(ctx)[0]['metrics'][tr.FIELD]
+        self.assertEqual(stored['status'], 'REQUEST_RESERVED')
+        self.assertEqual(len(stored['attempts']), 2)
+        self.assertEqual(self.invoke(ctx, provider)['reason'], 'REQUEST_OUTCOME_UNKNOWN')
+        provider.assert_called_once()
+
+    def test_pacific_day_boundary(self):
+        ctx = self.prepare()
+        stamp = datetime(2026, 12, 13, 7, 59, tzinfo=timezone.utc)
+        row, _ = self.read(ctx)
+        data = dict(row)
+        data.update(run_id=uuid4(), attempt_id=uuid4(), trigger_type='MANUAL', scheduled_slot=None,
+                    started_at=stamp, finished_at=stamp, crawl_finished_at=stamp, process_finished_at=stamp,
+                    metrics={tr.FIELD:dict(version=llm.VERSION, status='REQUEST_RESERVED',
+                                           attempts=[tr._reservation(llm.PRIMARY, stamp, 100)])})
+        self.db.execute(insert(runs), data)
+        self.db.commit()
+        self.assertEqual(tr._quota(self.db, replace(CONFIG, rpd=1), stamp+timedelta(seconds=30), 100)[llm.PRIMARY], 'RPD')
+        self.assertIsNone(tr._quota(self.db, replace(CONFIG, rpd=1), stamp+timedelta(minutes=2), 100)[llm.PRIMARY])
+        self.db.rollback()
+
+    def test_market_exact_and_same_year_one_select(self):
+        ctx = self.prepare()
+        cutoff = op._stamp(self.read(ctx)[0]['started_at'])
+        for i, (days, year, bucket, price, valid, installment) in enumerate((
+                (1, 1402, 2, 190000000, 1, 0), (2, 1402, 2, 210000000, 1, 0),
+                (3, 1402, 3, 250000000, 1, 0), (1, 1401, 2, 999000000, 1, 0),
+                (31, 1402, 2, 999000000, 1, 0), (1, 1402, 2, 999000000, 0, 0),
+                (1, 1402, 2, 999000000, 1, 1), (-1, 1402, 2, 999000000, 1, 0))):
+            token, stamp = 'old-'+str(i), cutoff-timedelta(days=days)
+            self.db.add(RawListing(token=token, raw_json='{}', is_processed=1, crawled_at=stamp))
+            self.db.add(ProcessedListing(token=token, created_at=stamp, real_brand='Honda',
+                real_model='Click 150', city='تهران', is_copy=0, model_variant='DEFAULT', production_year=year,
+                mileage_bucket=bucket, condition_tier=1, price=price, status='PROCESSED_OK',
+                is_valid_ad=valid, is_real_price=1, flag_installment=installment))
+        self.db.commit()
+        shortlist = self.read(ctx)[0]['metrics']['opportunity']['shortlist']
+        statements = []
+        def trace(conn, cursor, statement, params, context, executemany):
+            if statement.lstrip().upper().startswith('SELECT'):
+                statements.append(statement)
+        m.begin_read(self.db)
+        event.listen(self.engine, 'before_cursor_execute', trace)
+        try:
+            stats = m.read_comparable_market(self.db, shortlist, ctx.run_id, cutoff)['member']
+        finally:
+            event.remove(self.engine, 'before_cursor_execute', trace)
+            self.db.rollback()
+        self.assertEqual(len(statements), 1)
+        self.assertEqual(stats, dict(same_year_samples_30d=3, same_year_median_toman=210000000,
+                                     exact_samples_30d=2, exact_median_toman=200000000))
+        m.begin_read(self.db)
+        try:
+            with patch.object(m, 'MAX_LOCAL_ROWS', 1):
+                unknown = m.read_comparable_market(self.db, shortlist, ctx.run_id, cutoff)['member']
+            self.assertTrue(all(v is None for v in unknown.values()))
+        finally:
+            self.db.rollback()
 
     def test_reservation_ack_loss_never_dispatches_even_if_committed(self):
         ctx = self.prepare()
@@ -164,7 +282,7 @@ class LLMTrackingCases:
         result = self.invoke(ctx, provider)
         self.assertEqual(result['status'], 'FAILED', result)
         self.assertEqual(result['reason'], 'TIMEOUT')
-        self.assertEqual(result['reserved_microusd'], CONFIG.reservation_microusd)
+        self.assertEqual(result['attempts'][0]['status'], 'TIMEOUT')
         self.assertEqual(result['usage_status'], 'UNKNOWN')
         self.assertNotIn('private exception', json.dumps(result))
         self.assertEqual(result['fallback_ids'], [])
@@ -181,11 +299,11 @@ class LLMTrackingCases:
 
     def test_release_changed_during_transport_valid_response_discarded(self):
         ctx = self.prepare()
-        def adapter(req, cfg):
+        def adapter(req, model, cfg):
             with Session(self.engine) as writer:
                 writer.execute(update(m.S).where(m.S.c.id == 2).values(price_mid=201000000))
                 writer.commit()
-            return llm.Reply('OK', response(req), 100, 50, 10)
+            return llm.Reply('OK', response(req), 100, 50)
         result = self.invoke(ctx, adapter)
         self.assertEqual(result['status'], 'FAILED', result)
         self.assertEqual(result['reason'], 'INPUT_CHANGED_AFTER_REQUEST')
@@ -203,7 +321,7 @@ class LLMTrackingCases:
             original()
             if n == 2:
                 raise OSError('synthetic response ACK loss')
-        provider = Mock(side_effect=lambda req, cfg: llm.Reply('OK', response(req)))
+        provider = Mock(side_effect=lambda req, model, cfg: llm.Reply('OK', response(req)))
         with patch.object(self.db, 'commit', side_effect=commit):
             self.assertEqual(self.invoke(ctx, provider)['status'], 'BLOCKED')
         self.assertEqual(self.read(ctx)[0]['metrics'][tr.FIELD]['status'], 'VALID')
@@ -226,18 +344,17 @@ class PostgreSQLLLMTests(LLMTrackingCases, unittest.TestCase):
     def test_postgres_day_advisory_lock_serializes_other_reservations(self):
         from sqlalchemy.exc import DBAPIError
         ctx = self.prepare()
-        day = self.read(ctx)[0]['operational_day']
-        tr._begin_write(self.db, day)
+        tr._begin_write(self.db)
         try:
             with Session(self.engine) as writer:
                 writer.execute(text("SET LOCAL lock_timeout = '100ms'"))
                 with self.assertRaises(DBAPIError) as error:
-                    writer.execute(text('SELECT pg_advisory_xact_lock(:namespace, :day)'),
-                                   {'namespace': tr.BUDGET_LOCK, 'day': day.toordinal()})
+                    writer.execute(text('SELECT pg_advisory_xact_lock(:namespace, 0)'),
+                                   {'namespace': tr.BUDGET_LOCK})
                 self.assertEqual(error.exception.orig.pgcode, '55P03')
                 writer.rollback()
         finally:
             self.db.rollback()
         with Session(self.engine) as writer:
-            tr._begin_write(writer, day)
+            tr._begin_write(writer)
             writer.rollback()

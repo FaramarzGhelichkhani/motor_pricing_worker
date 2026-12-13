@@ -143,9 +143,8 @@ def job_crawl_and_process(tracking_ids=None):
                         print(f"OPPORTUNITY SHADOW: status={opportunity['status']}", flush=True)
                         if (opportunity['status'] == 'COMPLETE' and
                                 os.getenv('OPPORTUNITY_LLM_ENABLED', 'false').strip().lower() in ('1', 'true', 'yes')):
-                            from opportunities.llm_tracking import run_shadow_reranking
-                            # No approved provider/config is wired in this phase.
-                            result = run_shadow_reranking(db, context)
+                            from opportunities.gemini_adapter import run_configured_shadow
+                            result = run_configured_shadow(db, context)
                             print(f"LLM SHADOW: status={result['status']}", flush=True)
                 except Exception:
                     try:

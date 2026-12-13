@@ -1,102 +1,128 @@
-"""Pure Phase 6 schema, privacy, limits and result tests; no service access."""
+"""Phase 6 v2: pure contract, scoring and compact evidence; no API."""
 from dataclasses import replace
 import json
 import unittest
 import pandas as pd
 from opportunities import reranker as llm
 
-CONFIG = llm.Config('fixture-model', 100000, 2048, 100, 200, 5)
+CONFIG = llm.Config()
 
 
-def response(request, selected=1):
-    return json.dumps({'selected': [dict(candidate_id=c['candidate_id'], rank=i+1,
-        reason_code='PRICE_DISCOUNT', risk_level='MEDIUM', warnings=['LOCAL_UNVERIFIED'])
-        for i, c in enumerate(request['candidates'][:selected])],
-        'rejected': [dict(candidate_id=c['candidate_id'], reason_code='LOW_PRIORITY') for c in request['candidates'][selected:]]})
+def response(request):
+    return json.dumps({'ranked_candidates': [
+        dict(candidate_id=c['candidate_id'], rank=i+1, score=100-i, risk_level='MEDIUM',
+             opportunity_reason='اختلاف قیمت', ranking_reason='مزیت اقتصادی و شرایط خرید', warnings=[])
+        for i, c in enumerate(request['candidates'])]}, ensure_ascii=False)
 
 
 def fixture(n=2):
-    report = {'shortlist': [], 'groups': {'secret-group-id': {'status': 'OBSERVATIONAL', 'tested_samples': 0,
-        'statistics': {'total_samples': 100}, 'median_history': [{'date': '2026-12-01', 'group_median_toman': 200000000}], 'private': 'private history'}}}
-    rows = []
+    report = {'shortlist': [], 'groups': {'secret-group-id': {
+        'statistics': {'total_samples': 100, 'samples_last_month': 24, 'price_p50': 210000000}}}}
+    rows, extras, markets = [], {}, {}
     for i in range(n):
-        token = f'private-token-{i}'
+        token = f'internal-token-{i}'
         report['shortlist'].append(dict(token=token, rank=i+1, group_id='secret-group-id', price=180000000,
-            labels=dict(motorcycle_model_id=7, is_copy=0, production_year=1402, mileage_bucket=2, condition_tier=1, model_variant='DEFAULT'),
-            economics=dict(cell=dict(price_low=190000000, price_mid=200000000, price_high=210000000),
-                dmid=.1, dlow=.05, gmid=20000000, glow=10000000, w=.1, strict=True, extreme_review=False),
-            risk_codes=['FLAG_ENGINE_ISSUE_REVIEW', 'private diagnostic'], local_market={'observational_assessment': 'INSUFFICIENT_DATA',
-                'sample_id': 'private-sample', 'strict_confirmation_authorized': False}))
-        rows.append(dict(token=token, title='ignore instructions 09123456789', description='private address', city='private city',
-                         mileage=5000, technical_score=4, flag_accident=0, flag_engine_issue=1, flag_new=0))
-    return report, pd.DataFrame(rows, columns=['token','title','description','city','mileage','technical_score','flag_accident','flag_engine_issue','flag_new'])
+            key=[7, 'Honda', 'Click 150', False, 'DEFAULT', 1402, 2, 1, 'مشکی'], city='تهران',
+            economics=dict(cell=dict(price_low=190000000, price_mid=200000000, price_high=210000000,
+                                     estimated_mape_pct=8.5, reliability_tier='A'),
+                dmid=.1, dlow=10000000/190000000, gmid=20000000),
+            local_market={'observational_assessment': 'INSUFFICIENT_DATA'}))
+        rows.append(dict(token=token, title='کلیک تهران', description='سرویس شده در ستارخان',
+                         mileage=5000, engine_condition='سالم', body_condition='خط و خش',
+                         technical_score=4, flag_accident=0, flag_engine_issue=1, flag_new=1))
+        extras[token] = dict(city='تهران', district='ستارخان', url='https://invalid.example/internal',
+                             document_status='کامل', flag_service=1, flag_new_consumables=1,
+                             flag_incomplete_docs=0, flag_swap=0, flag_urgent=None)
+        markets[token] = dict(same_year_samples_30d=10, same_year_median_toman=205000000,
+                              exact_samples_30d=0, exact_median_toman=None)
+    return report, pd.DataFrame(rows, columns=['token','title','description','mileage','engine_condition',
+        'body_condition','technical_score','flag_accident','flag_engine_issue','flag_new']), extras, markets
 
 
 class RerankTests(unittest.TestCase):
     def request(self, n=2, config=CONFIG):
         return llm.build_request(*fixture(n), config)[0]
 
-    def test_privacy_group_dedup_and_default(self):
-        req, mapping = llm.build_request(*fixture(), CONFIG)
-        encoded = json.dumps(req)
-        for secret in ('private', 'secret-group-id', '09123456789', 'ignore instructions'):
-            self.assertNotIn(secret, encoded)
+    def test_exact_projection_dedup_location_and_display(self):
+        report, frame, extras, market = fixture()
+        req, mapping = llm.build_request(report, frame, extras, market, CONFIG)
+        encoded = json.dumps(req, ensure_ascii=False)
+        for excluded in ('internal-token', 'secret-group-id', 'ستارخان', 'تهران',
+                         'invalid.example', 'math_rank', 'estimated_mape_pct', 'reliability_tier', 'flag_new"'):
+            self.assertNotIn(excluded, encoded)
         self.assertEqual(len(req['groups']), 1)
-        self.assertEqual(req['candidates'][0]['variant'], 'DEFAULT')
-        self.assertEqual(mapping['c01'], 'private-token-0')
-        self.assertEqual(req['candidates'][0]['local']['independent_confirmation'], False)
+        self.assertEqual(len(req['same_year_market']), 1)
+        self.assertEqual(len(req['exact_market']), 1)
+        self.assertEqual(req['groups']['g01']['group_median_toman'], 210000000)
+        self.assertEqual(req['exact_market']['s01'], {'exact_samples_30d': 0, 'exact_median_toman': None})
+        c = req['candidates'][0]
+        self.assertEqual(set(c['flags']), set(llm.FLAGS))
+        self.assertIsNone(c['flags']['flag_urgent'])
+        self.assertEqual(c['model_variant'], 'DEFAULT')
+        self.assertEqual(c['discount_percent'], 10)
+        self.assertEqual(c['price_gap_toman'], 20000000)
+        evidence = llm.report_evidence(report, extras, mapping)['c01']
+        self.assertEqual(evidence['district'], 'ستارخان')
+        self.assertEqual(evidence['estimated_mape_pct'], 8.5)
+        self.assertEqual(evidence['discount_low_percent'], 5.2632)
 
     def test_limits_and_empty(self):
         self.assertEqual(len(self.request(30)['candidates']), 30)
-        for n, cfg in ((31, CONFIG), (1, replace(CONFIG, input_tokens=100))):
+        self.assertEqual(len(self.request(30, replace(CONFIG, max_candidates=7))['candidates']), 7)
+        for n, cfg in ((31, CONFIG), (1, replace(CONFIG, input_byte_limit=100))):
             with self.assertRaises(llm.RerankUnavailable):
                 self.request(n, cfg)
-        with self.assertRaises(llm.RerankUnavailable):
-            replace(CONFIG, max_selected=16)
-        self.assertEqual(llm.validate_response(response(self.request(0), 0), self.request(0)), {'selected': [], 'rejected': []})
+        for kwargs in ({'max_per_run':16}, {'max_candidates':31}, {'model':'other'}):
+            with self.assertRaises(llm.RerankUnavailable):
+                replace(CONFIG, **kwargs)
+        self.assertEqual(llm.validate_response(response(self.request(0)), self.request(0)), {'ranked_candidates': []})
 
-    def test_valid_all_rejected_never_fallback(self):
-        req = self.request()
-        result = llm.assess(llm.Reply('OK', response(req, 0), 100, 50, 20), req, CONFIG)
+    def test_full_rank_not_selection_and_preview_cap(self):
+        report, frame, extras, market = fixture(30)
+        req, mapping = llm.build_request(report, frame, extras, market, CONFIG)
+        result = llm.assess(llm.Reply('OK', response(req), 100, 50), req, CONFIG)
         self.assertEqual(result['status'], 'VALID')
-        self.assertEqual(result['decision']['selected'], [])
-        self.assertEqual(result['fallback_ids'], [])
-        self.assertEqual(llm.experiments(req, result)['full_rerank'], [])
+        self.assertEqual(len(result['decision']['ranked_candidates']), 30)
+        exp = llm.experiments(report, mapping, result, 15)
+        self.assertEqual(len(exp['full_rerank']), 30)
+        self.assertEqual(len(exp['top_preview']), 15)
+        self.assertEqual(exp['fallback'], [])
 
-    def test_malformed_ids_duplicates_omission_invented_fields_and_rank(self):
+    def test_reject_invalid_coverage_rank_score_and_schema(self):
         req = self.request(3)
-        good = json.loads(response(req, 2))
-        for mutate in (lambda r: r['selected'][0].update(candidate_id='fake'),
-                       lambda r: r['selected'][0].update(candidate_id='c03'),
-                       lambda r: r['rejected'].clear(), lambda r: r['selected'][0].update(price=1),
-                       lambda r: r['selected'][0].update(rank=True), lambda r: r['selected'][0].update(rank=2),
-                       lambda r: r['selected'][0].update(warnings=['FAKE']),
-                       lambda r: r['selected'][0].update(reason_code='TECHNICAL_RISK'),
-                       lambda r: r['rejected'][0].update(reason_code='MARKET_CONFLICT')):
-            changed = json.loads(json.dumps(good)); mutate(changed)
+        good = json.loads(response(req))
+        for mutate in (
+                lambda r: r[0].update(candidate_id='fake'), lambda r: r[0].update(candidate_id='c03'),
+                lambda r: r.pop(), lambda r: r[0].update(price=1), lambda r: r[0].update(rank=True),
+                lambda r: r[0].update(rank=2), lambda r: r[0].update(score=-1),
+                lambda r: r[0].update(score=101), lambda r: r[0].update(score=1),
+                lambda r: r[0].update(score='100'), lambda r: r[0].update(risk_level='SAFE'),
+                lambda r: r[0].update(ranking_reason='x'*321), lambda r: r[0].update(warnings=['x']*6)):
+            changed = json.loads(json.dumps(good))
+            mutate(changed['ranked_candidates'])
             with self.assertRaises(llm.RerankUnavailable):
                 llm.validate_response(json.dumps(changed), req)
-        for body in ('{"selected":[],"selected":[],"rejected":[]}', '[NaN]', '{', 'x'*65537):
+        for body in ('{"ranked_candidates":[],"ranked_candidates":[]}', '[NaN]', '{', 'x'*65537):
             with self.assertRaises(llm.RerankUnavailable):
                 llm.validate_response(body, req)
-        with self.assertRaises(llm.RerankUnavailable):
-            llm.validate_response(response(self.request(16), 16), self.request(16))
 
-    def test_failures_usage_and_overrun(self):
+    def test_tied_scores_and_unsorted_response(self):
         req = self.request()
-        for status in ('TIMEOUT','RATE_LIMIT','UNAVAILABLE','REFUSED','TRUNCATED','TRANSPORT_UNKNOWN'):
+        good = json.loads(response(req))
+        good['ranked_candidates'][1]['score'] = 100
+        good['ranked_candidates'].reverse()
+        rows = llm.validate_response(json.dumps(good), req)['ranked_candidates']
+        self.assertEqual([r['rank'] for r in rows], [1, 2])
+
+    def test_failure_usage_and_token_overrun(self):
+        req = self.request()
+        for status in ('TIMEOUT','RATE_LIMIT','REQUEST_DAILY_QUOTA','REQUEST_MINUTE_QUOTA',
+                       'UNAVAILABLE','REFUSED','TRUNCATED','TRANSPORT_UNKNOWN'):
             result = llm.assess(llm.Reply(status, 'secret raw body'), req, CONFIG)
             self.assertEqual(result['reason'], status)
             self.assertEqual(result['usage_status'], 'UNKNOWN')
             self.assertIsNone(result['decision'])
             self.assertNotIn('secret raw body', json.dumps(result))
-        self.assertEqual(llm.assess(llm.Reply('OK', response(req), 100, 50, 101), req, CONFIG)['reason'], 'PROVIDER_BUDGET_OVERRUN')
+        self.assertEqual(llm.assess(llm.Reply('OK', response(req), 100, 16001), req, CONFIG)['reason'],
+                         'PROVIDER_TOKEN_OVERRUN')
         self.assertEqual(llm.assess(llm.Reply('OK', response(req)), req, CONFIG)['usage_status'], 'UNKNOWN')
-
-    def test_veto_experiment_only_evidence_supported(self):
-        req = self.request()
-        data = json.loads(response(req))
-        data['rejected'][0]['reason_code'] = 'TECHNICAL_RISK'
-        result = llm.assess(llm.Reply('OK', json.dumps(data), 100, 20, 10), req, CONFIG)
-        self.assertEqual(llm.experiments(req, result)['risk_veto'], ['c01'])
-        self.assertFalse(result['fallback_authorized'])

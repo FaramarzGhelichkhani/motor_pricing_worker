@@ -279,3 +279,63 @@ def read_local_market(db, candidates, run_id, cutoff, pin):
                              'sample_truncated': True if capped else None, 'strict_confirmation_authorized': False} for c in candidates}
     finally:
         db.rollback()
+
+
+def read_comparable_market(db, candidates, run_id, cutoff):
+    """One bounded SELECT for the submitted candidates' 30-day market.
+
+    Caller holds the Phase 6 read snapshot. Current canonical labels are
+    descriptive evidence, not proof of historical labels or independent
+    confirmation of the Estimator. Neither zero nor missing changes eligibility.
+    """
+    from core.models import RawListing, ProcessedListing
+    from core.operational_models import cycle_members as members
+    p, raw = ProcessedListing.__table__, RawListing.__table__
+    if not candidates:
+        return {}
+    if len(candidates) > 30:
+        raise OpportunityUnavailable('COMPARABLE_CANDIDATE_LIMIT')
+    year_keys = {c['token']: (c['key'][1], c['key'][2], int(c['key'][3]),
+                             c['key'][4], c['key'][5], c.get('city')) for c in candidates}
+    keys = sorted({k for k in year_keys.values() if isinstance(k[-1], str) and k[-1]})
+    result = {c['token']: {'same_year_samples_30d': None, 'same_year_median_toman': None,
+                         'exact_samples_30d': None, 'exact_median_toman': None} for c in candidates}
+    if not keys:
+        return result
+    fields = ('real_brand', 'real_model', 'is_copy', 'model_variant', 'production_year', 'city')
+    excluded = exists(select(members.c.token).where(
+        members.c.run_id == run_id, members.c.token == p.c.token))
+    stmt = select(*(p.c[f] for f in fields), p.c.mileage_bucket, p.c.condition_tier,
+                  p.c.price).select_from(p.join(raw, raw.c.token == p.c.token)).where(
+        tuple_(*(p.c[f] for f in fields)).in_(keys), ~excluded,
+        raw.c.crawled_at >= cutoff-timedelta(days=30), raw.c.crawled_at < cutoff,
+        p.c.created_at < cutoff, raw.c.is_processed == 1, p.c.status == 'PROCESSED_OK',
+        p.c.is_valid_ad == 1, p.c.is_real_price == 1, p.c.flag_installment == 0,
+        p.c.price > 0, p.c.mileage_bucket.between(0, 8), p.c.condition_tier.in_((1, 2, 3)))
+    # Bound transferred rows. A failed/overflowed read means UNKNOWN, not zero.
+    try:
+        with db.begin_nested():
+            rows = _bounded_rows(db, stmt, MAX_LOCAL_ROWS)
+    except Exception:
+        return result
+    years, exact = defaultdict(list), defaultdict(list)
+    for r in rows:
+        k = tuple(r[f] for f in fields)
+        years[k].append(r['price'])
+        exact[k+(r['mileage_bucket'], r['condition_tier'])].append(r['price'])
+    def summary(values):
+        return len(values), median(values) if values else None
+    ystats = {k: summary(years[k]) for k in keys}
+    estats = {}
+    for c in candidates:
+        k = year_keys[c['token']]
+        if k not in ystats:
+            continue
+        ek = k+tuple(c['key'][6:8])
+        if ek not in estats:
+            estats[ek] = summary(exact[ek])
+        yn, ym = ystats[k]
+        en, em = estats[ek]
+        result[c['token']] = dict(same_year_samples_30d=yn, same_year_median_toman=ym,
+                                  exact_samples_30d=en, exact_median_toman=em)
+    return result

@@ -13,7 +13,8 @@ from . import enrichment as en, detector as d, market as m
 MAX_REPORT_BYTES = 16 * 1024 * 1024  # prototype evidence ceiling, not a memory budget
 REF_FIELDS = ('reference_version', 'checksum', 'source_git_commit', 'cutoff', 'created_at',
               'effective_jalali_year', 'identity_hash')
-EXTRA = ('city', 'document_status', 'flag_swap', 'flag_incomplete_docs', 'flag_installment')
+EXTRA = ('city', 'document_status', 'flag_swap', 'flag_incomplete_docs', 'flag_installment',
+         'flag_service', 'flag_new_consumables', 'flag_urgent', 'district', 'url')
 
 
 def _report(status, reason=None):
