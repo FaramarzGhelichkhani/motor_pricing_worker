@@ -66,6 +66,50 @@ class RerankTests(unittest.TestCase):
         self.assertEqual(evidence['estimated_mape_pct'], 8.5)
         self.assertEqual(evidence['discount_low_percent'], 5.2632)
 
+    def test_redact_links_and_known_ids_before_truncation(self):
+        report, frame, extras, market = fixture()
+        token = 'internal-token-0'
+        frame.loc[0, 'title'] = 'Honda Click 150 ' + token + ' تهران'
+        frame.loc[0, 'description'] = (
+            'انجین سالم ۸۰۰۰ کیلومتر https://example.invalid/ad/internal-token-0 '
+            'www.example.org/a divar.ir/v/unknown //example.net/a '
+            'prefixinternal-token-1suffix ' + 'سرویس ' * 500 + ' ABS سالم')
+        frame.loc[0, 'engine_condition'] = 'سالم https://example.invalid/engine'
+        frame.loc[0, 'body_condition'] = 'سالم internal-token-1'
+        extras[token]['document_status'] = 'کامل ' + extras[token]['url']
+        req, mapping = llm.build_request(report, frame, extras, market, CONFIG)
+        encoded = json.dumps(req, ensure_ascii=False)
+        for forbidden in ('internal-token', 'example.invalid', 'example.org',
+                          'divar.ir', 'example.net', 'invalid.example', 'تهران'):
+            self.assertNotIn(forbidden, encoded)
+        cid = next(k for k, v in mapping.items() if v == token)
+        row = next(c for c in req['candidates'] if c['candidate_id'] == cid)
+        self.assertIn('Honda Click 150', row['title'])
+        self.assertIn('انجین سالم ۸۰۰۰ کیلومتر', row['description'])
+        self.assertIn('ABS سالم', row['description'])
+        self.assertLessEqual(len(row['description'].encode('utf-8')), 2200)
+        self.assertEqual(row['engine_condition'], 'سالم')
+        self.assertEqual(row['body_condition'], 'سالم')
+        self.assertEqual(row['document_status'], 'کامل')
+        self.assertEqual(llm.report_evidence(report, extras, mapping)[cid]['url'], extras[token]['url'])
+
+    def test_persian_narratives_allow_mixed_terms_reject_english(self):
+        req = self.request(1)
+        good = json.loads(response(req))
+        row = good['ranked_candidates'][0]
+        row.update(opportunity_reason='اختلاف قیمت Honda Click 150',
+                   ranking_reason='مزیت ۲۰٪ و ABS', warnings=['بررسی ABS لازم است'])
+        self.assertEqual(llm.validate_response(json.dumps(good), req), good)
+        for field, value in (('opportunity_reason', 'good price ۲۰٪'),
+                             ('ranking_reason', 'better value'),
+                             ('warnings', ['check ABS']),
+                             ('warnings', ['بررسی انجین', 'check ABS'])):
+            changed = json.loads(json.dumps(good))
+            changed['ranked_candidates'][0][field] = value
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(
+                    llm.RerankUnavailable, 'RESPONSE_LANGUAGE_INVALID'):
+                llm.validate_response(json.dumps(changed), req)
+
     def test_limits_and_empty(self):
         self.assertEqual(len(self.request(30)['candidates']), 30)
         self.assertEqual(len(self.request(30, replace(CONFIG, max_candidates=7))['candidates']), 7)

@@ -4,6 +4,15 @@ This owner-approved redesign supersedes Phase 6 v1's selected/rejected and
 micro-USD prototype, and the corresponding Phase 6 clauses of Master Plan
 v1.1.1. Phase 7 delivery and day closure are unchanged and not implemented here.
 
+## Approved scope exception — independent review follow-up (2026-12-13)
+
+The owner explicitly approved retaining the narrow Phase 6 adapter call in
+`main.py` from b538d0a36c787e7ff05731b745f78f19c0580ce1 (review P1-03).
+The requirement is that the **main branch** remains unchanged; the file
+`main.py` on this feature branch may contain that gated integration only.
+Scheduler, Processor, science, schema and production configuration are frozen.
+This approval covers code and commit, not live API activation or deployment.
+
 ## Configuration (defaults; no production environment changes)
 
 - OPPORTUNITY_LLM_ENABLED=false
@@ -40,16 +49,23 @@ seven flags, six economic fields and seven market fields, plus opaque
 candidate/group/year/exact IDs. No math rank, structured city/district, URL,
 canonical token, diagnostics or Estimator quality metrics in the request.
 Candidate order is deterministic token hash, not the original math order.
-Known literal city/district names are removed from bounded title/description
-(best effort; no guarantee of all location variants in free text). Text limits
-300/2200 UTF-8 bytes, preserve head/tail. No raw payload.
+Before truncation, ordinary URLs (including scheme-less domains), known
+submitted canonical tokens and stored URLs are removed from the five free-text
+fields (title, description, engine/body condition, document status). Known
+literal city/district names are also removed. This is best effort, not a
+guarantee against arbitrary obfuscation, unknown bare IDs or all location
+variants; scientific identity labels are unchanged. Authoritative URL and
+district remain in report evidence. Text limits 300/2200 UTF-8 bytes for
+title/description, preserve head/tail. No raw payload.
 Group market from the pinned history statistics: total_samples,
 samples_last_month, price_p50 as group_median_toman (all years/mileage/condition).
 No group time trend, quantile endpoints or MAPE in the prompt.
 Same-year/exact 30-day observation from current canonical processed labels,
-same city, valid real price, non-installment, valid scientific labels, prior
+same city, valid real price, non-installment, matching identity/year, prior
 raw first seen and processed creation strictly before Run start, exclude all
-current Run members. One extra bounded SELECT for the submitted candidates;
+current Run members. Same-year observations include missing or invalid mileage
+bucket/condition tier; only Exact Market requires the two valid matching
+labels. One extra bounded SELECT for the submitted candidates;
 max 10000 rows transferred; group once in Python, median by year and exact
 cell. Zero and unknown distinct; query failure/overflow => nulls. Market
 context is historical and not independent price validation, liquidity or
@@ -60,7 +76,11 @@ repeat the new market query; stored context is bound to the request hash.
 Pydantic schema (Gemini response_json_schema) and strict local JSON validation:
 every submitted ID exactly once, ranks 1..N, integer score 0..100 descending
 with ties allowed, risk LOW/MEDIUM/HIGH/UNKNOWN, short Persian opportunity
-and ranking reasons and at most five bounded warnings. No price/spec edits.
+and ranking reasons and at most five bounded warnings. Each nonempty
+reason/warning must contain a word-like run of at least two Persian/Arabic
+letters (mixed English model names, ABS and numerals are permitted); entirely
+English text fails with RESPONSE_LANGUAGE_INVALID. This lightweight script
+check is not semantic language identification. No price/spec edits.
 Reasons are model narratives, not mechanically verified facts or a delivery
 authorization. Retain all rankings, not an LLM veto or forced selection.
 Report preview takes first min(N,max_per_run). Score is batch-relative, not
@@ -81,7 +101,9 @@ day and rolling minute differ from Tehran operational day. Persist per-model
 attempt, timestamp, input byte bound and unknown usage BEFORE dispatch; second
 reservation includes the confirmed first quota error. No DB transaction spans
 the API. Commit ambiguity or crash after reservation => no replay; final
-result reused as historical record. Recheck exact Phase 5 inputs, pin,
+result reused as historical record. Existing v2 markers remain historical:
+no replay or retroactive validation with the follow-up fixes. Recheck exact
+Phase 5 inputs, pin,
 Reference, Watchlist, canonical snapshot and deadlines before reservation,
 failover and accepting valid output; no price locks held across transport.
 Previous Phase 5 results without a v2 marker can be evaluated normally; old

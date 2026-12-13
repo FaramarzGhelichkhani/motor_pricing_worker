@@ -311,7 +311,7 @@ def read_comparable_market(db, candidates, run_id, cutoff):
         raw.c.crawled_at >= cutoff-timedelta(days=30), raw.c.crawled_at < cutoff,
         p.c.created_at < cutoff, raw.c.is_processed == 1, p.c.status == 'PROCESSED_OK',
         p.c.is_valid_ad == 1, p.c.is_real_price == 1, p.c.flag_installment == 0,
-        p.c.price > 0, p.c.mileage_bucket.between(0, 8), p.c.condition_tier.in_((1, 2, 3)))
+        p.c.price > 0)
     # Bound transferred rows. A failed/overflowed read means UNKNOWN, not zero.
     try:
         with db.begin_nested():
@@ -322,7 +322,9 @@ def read_comparable_market(db, candidates, run_id, cutoff):
     for r in rows:
         k = tuple(r[f] for f in fields)
         years[k].append(r['price'])
-        exact[k+(r['mileage_bucket'], r['condition_tier'])].append(r['price'])
+        # Same-year prices do not require mileage or condition labels.
+        if r['mileage_bucket'] in range(9) and r['condition_tier'] in (1, 2, 3):
+            exact[k+(r['mileage_bucket'], r['condition_tier'])].append(r['price'])
     def summary(values):
         return len(values), median(values) if values else None
     ystats = {k: summary(years[k]) for k in keys}

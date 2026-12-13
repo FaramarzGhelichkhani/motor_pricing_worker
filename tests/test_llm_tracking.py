@@ -218,16 +218,21 @@ class LLMTrackingCases:
     def test_market_exact_and_same_year_one_select(self):
         ctx = self.prepare()
         cutoff = op._stamp(self.read(ctx)[0]['started_at'])
-        for i, (days, year, bucket, price, valid, installment) in enumerate((
-                (1, 1402, 2, 190000000, 1, 0), (2, 1402, 2, 210000000, 1, 0),
-                (3, 1402, 3, 250000000, 1, 0), (1, 1401, 2, 999000000, 1, 0),
-                (31, 1402, 2, 999000000, 1, 0), (1, 1402, 2, 999000000, 0, 0),
-                (1, 1402, 2, 999000000, 1, 1), (-1, 1402, 2, 999000000, 1, 0))):
+        for i, (days, year, bucket, condition, price, valid, installment) in enumerate((
+                (1, 1402, 2, 1, 190000000, 1, 0), (2, 1402, 2, 1, 210000000, 1, 0),
+                (3, 1402, 3, 1, 250000000, 1, 0), (1, 1401, 2, 1, 999000000, 1, 0),
+                (31, 1402, 2, 1, 999000000, 1, 0), (1, 1402, 2, 1, 999000000, 0, 0),
+                (1, 1402, 2, 1, 999000000, 1, 1), (-1, 1402, 2, 1, 999000000, 1, 0),
+                (1, 1402, None, None, 220000000, 1, 0),
+                (2, 1402, 2, None, 240000000, 1, 0),
+                (3, 1402, None, 1, 230000000, 1, 0),
+                (1, 1402, 9, 1, 260000000, 1, 0),
+                (1, 1402, 2, 4, 270000000, 1, 0))):
             token, stamp = 'old-'+str(i), cutoff-timedelta(days=days)
             self.db.add(RawListing(token=token, raw_json='{}', is_processed=1, crawled_at=stamp))
             self.db.add(ProcessedListing(token=token, created_at=stamp, real_brand='Honda',
                 real_model='Click 150', city='تهران', is_copy=0, model_variant='DEFAULT', production_year=year,
-                mileage_bucket=bucket, condition_tier=1, price=price, status='PROCESSED_OK',
+                mileage_bucket=bucket, condition_tier=condition, price=price, status='PROCESSED_OK',
                 is_valid_ad=valid, is_real_price=1, flag_installment=installment))
         self.db.commit()
         shortlist = self.read(ctx)[0]['metrics']['opportunity']['shortlist']
@@ -243,7 +248,7 @@ class LLMTrackingCases:
             event.remove(self.engine, 'before_cursor_execute', trace)
             self.db.rollback()
         self.assertEqual(len(statements), 1)
-        self.assertEqual(stats, dict(same_year_samples_30d=3, same_year_median_toman=210000000,
+        self.assertEqual(stats, dict(same_year_samples_30d=8, same_year_median_toman=235000000,
                                      exact_samples_30d=2, exact_median_toman=200000000))
         m.begin_read(self.db)
         try:
@@ -252,6 +257,25 @@ class LLMTrackingCases:
             self.assertTrue(all(v is None for v in unknown.values()))
         finally:
             self.db.rollback()
+
+    def test_same_year_null_labels_still_observed_exact_zero(self):
+        ctx = self.prepare()
+        cutoff = op._stamp(self.read(ctx)[0]['started_at'])
+        stamp = cutoff-timedelta(days=1)
+        self.db.add(RawListing(token='old-null-labels', raw_json='{}', is_processed=1, crawled_at=stamp))
+        self.db.add(ProcessedListing(token='old-null-labels', created_at=stamp, real_brand='Honda',
+            real_model='Click 150', city='تهران', is_copy=0, model_variant='DEFAULT', production_year=1402,
+            mileage_bucket=None, condition_tier=None, price=220000000, status='PROCESSED_OK',
+            is_valid_ad=1, is_real_price=1, flag_installment=0))
+        self.db.commit()
+        shortlist = self.read(ctx)[0]['metrics']['opportunity']['shortlist']
+        m.begin_read(self.db)
+        try:
+            stats = m.read_comparable_market(self.db, shortlist, ctx.run_id, cutoff)['member']
+        finally:
+            self.db.rollback()
+        self.assertEqual(stats, dict(same_year_samples_30d=1, same_year_median_toman=220000000,
+                                     exact_samples_30d=0, exact_median_toman=None))
 
     def test_reservation_ack_loss_never_dispatches_even_if_committed(self):
         ctx = self.prepare()

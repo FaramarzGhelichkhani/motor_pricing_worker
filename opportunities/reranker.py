@@ -17,6 +17,13 @@ RESERVE = 'gemini-3.8-flash'
 FLAGS = ('flag_accident', 'flag_engine_issue', 'flag_service', 'flag_new_consumables',
          'flag_incomplete_docs', 'flag_urgent', 'flag_swap')
 MAX_RESPONSE_BYTES = 65536
+# Strip ordinary links in free text, including scheme-less domains.
+_URL_RE = re.compile(
+    r"(?:[a-z][a-z0-9+.-]*://|(?<!\w)//|(?<!\w)www\.)[^\s<>\"'«»،؛]+"
+    r"|(?<![\w@.-])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}\b"
+    r"(?::[0-9]+)?(?:[/?#][^\s<>\"'«»،؛]*)?", re.IGNORECASE)
+# Lightweight script check, not a semantic language detector.
+_PERSIAN_WORD = re.compile(r'[آابپتثجچحخدذرزژسشصضطظعغفقکگلمنوهیكيۀءؤئأإ]{2,}')
 
 PROMPT = """شما تحلیلگر ارشد فرصت خرید موتورسیکلت در ایران هستید.
 تمام آگهی‌ها قبلاً از فیلترهای علمی و ریاضی گذشته‌اند. فقط تمام موارد را با هم مقایسه و رتبه‌بندی کن؛ هیچ موردی را حذف یا اضافه نکن. قیمت و برچسب‌های علمی را تغییر نده و دوباره تخمین نزن.
@@ -110,12 +117,16 @@ def _flag(value):
     return bool(value) if type(value) in (bool, int, float) and value in (0, 1) else None
 
 
-def _text(value, limit, excluded=()):
+def _text(value, limit, excluded=(), identifiers=()):
     if not isinstance(value, str):
         return None
+    # Redact before truncation, including known IDs embedded in other text.
+    value = _URL_RE.sub(' ', value)
+    for identifier in identifiers:
+        value = value.replace(identifier, ' ')
     for part in excluded:
         if isinstance(part, str) and part.strip():
-            value = re.sub(r'(?<!\w)'+re.escape(part.strip())+r'(?!\w)', '', value)
+            value = re.sub(r'(?<!\w)'+re.escape(part.strip())+r'(?!\w)', ' ', value)
     value = ' '.join(value.split())
     data = value.encode('utf-8')
     if len(data) > limit:
@@ -139,6 +150,10 @@ def build_request(report, frame, extras, market, config):
         'token', verify_integrity=True).to_dict('index')
     groups, years, exact, candidates, mapping = {}, {}, {}, [], {}
     group_ids, year_ids, exact_ids = {}, {}, {}
+    identifiers = {c['token'] for c in shortlist}
+    identifiers.update(extras[c['token']].get('url') for c in shortlist)
+    identifiers = sorted((v for v in identifiers if isinstance(v, str) and v),
+                         key=lambda v: (-len(v), v))
     # Do not expose the math order even indirectly through candidate numbering.
     for index, c in enumerate(sorted(shortlist, key=lambda a: d.digest(a['token'])), 1):
         token, key = c['token'], c['key']
@@ -161,14 +176,15 @@ def build_request(report, frame, extras, market, config):
         exact.setdefault(eid, {k: observed[k] for k in ('exact_samples_30d', 'exact_median_toman')})
         cell = econ['cell']
         score = _number(a.get('technical_score'))
+        excluded = (x.get('city'), x.get('district'))
         candidates.append(dict(candidate_id=cid, group_id=gid, same_year_id=yid, exact_id=eid,
             real_brand=key[1], real_model=key[2], is_copy=bool(key[3]), model_variant=key[4],
             production_year=key[5], mileage=_number(a.get('mileage')),
-            title=_text(a.get('title'), 300, (x.get('city'), x.get('district'))),
-            description=_text(a.get('description'), 2200, (x.get('city'), x.get('district'))),
-            engine_condition=_text(a.get('engine_condition'), 120),
-            body_condition=_text(a.get('body_condition'), 120),
-            document_status=_text(x.get('document_status'), 120),
+            title=_text(a.get('title'), 300, excluded, identifiers),
+            description=_text(a.get('description'), 2200, excluded, identifiers),
+            engine_condition=_text(a.get('engine_condition'), 120, excluded, identifiers),
+            body_condition=_text(a.get('body_condition'), 120, excluded, identifiers),
+            document_status=_text(x.get('document_status'), 120, excluded, identifiers),
             technical_score=score if score in (1, 2, 3, 4, 5) else None,
             flags={k: _flag(a[k] if k in a else x.get(k)) for k in FLAGS},
             price_toman=c['price'], price_low=cell['price_low'], price_mid=cell['price_mid'],
@@ -218,6 +234,9 @@ def validate_response(body, request):
                 or len(row['warnings']) > 5
                 or any(not w.strip() or len(w) > 180 for w in row['warnings'])):
             raise RerankUnavailable('RESPONSE_TEXT_LIMIT')
+        if not all(_PERSIAN_WORD.search(v) for v in (row['opportunity_reason'],
+                   row['ranking_reason'], *row['warnings'])):
+            raise RerankUnavailable('RESPONSE_LANGUAGE_INVALID')
     return result
 
 
