@@ -36,7 +36,7 @@ def safe(value, limit=100):
     s = re.sub(r'(?i)\b(?:https?://|www\.)\S+', ' ', s)
     s = re.sub(r'[\[\]()*_\x60<>]', ' ', s)
     s = ' '.join(s.split())
-    return (s[:limit-1] + '…' if len(s) > limit else s) or 'نامشخص'
+    return (s[:limit-1] + '…' if limit is not None and len(s) > limit else s) or 'نامشخص'
 
 
 def ad_link(value):
@@ -103,9 +103,17 @@ def ranked_cards(opportunity, llm):
         mape = e.get('estimated_mape_pct')
         mape = f'{mape:.1f}٪' if type(mape) in (float, int) and 0 <= mape < 1000 else 'نامشخص'
         risk = RISK[r['risk_level']]
-        warnings = [WARN[x] for x in c.get('risk_codes', []) if x in WARN]
-        reason = safe(r['opportunity_reason'], 70)
-        warning = '؛ '.join(warnings) if warnings else safe(r['warnings'][0], 65) if r['warnings'] else ''
+        # The validated LLM contract already bounds every narrative. Preserve
+        # all narratives without another length cap; only sanitize unsafe text.
+        system_warnings = [WARN[x] for x in c.get('risk_codes', []) if x in WARN]
+        analysis = [
+            f"دلیل فرصت: {safe(r['opportunity_reason'], None)}",
+            f"دلیل رتبه: {safe(r['ranking_reason'], None)}",
+        ]
+        if system_warnings:
+            analysis += ['هشدارهای سیستم:'] + [f'• {w}' for w in system_warnings]
+        if r['warnings']:
+            analysis += ['هشدارهای تحلیل:'] + [f'• {safe(w, None)}' for w in r['warnings']]
         km = c.get('mileage')
         km = f'{km:,}' if type(km) is int and km >= 0 else 'نامشخص'
         first_seen = aware(c['first_seen_at'])
@@ -118,7 +126,7 @@ def ranked_cards(opportunity, llm):
             f" *اختلاف قیمت: {million(mid-price)} میلیون تومان* ",
             f"تخفیف میانه: {100*(mid-price)/mid:.1f}٪ | تخفیف کف: {100*(low-price)/low:.1f}٪",
             f"خطا: {mape} | اعتبار: {safe(e.get('reliability_tier'), 8)} | ریسک: {risk}",
-            f"دلیل: {reason}" + (f"؛ هشدار: {warning}" if warning else ''),
+            *analysis,
         ])
         result.append(Candidate(c['token'], first_seen, card))
     return result

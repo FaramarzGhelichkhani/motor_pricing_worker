@@ -80,6 +80,61 @@ class PureNotificationTests(unittest.TestCase):
         self.assertIn('اولین مشاهده محلی (تهران): 2026-12-13 19:29:00',parts[0].text)
         self.assertEqual(million(100_123_456),'100.123456')
 
+    def test_full_valid_narratives_and_all_warnings_survive_multipart(self):
+        _, row = fixture('full', 15)
+        m = row['metrics']
+        reasons = []
+        # Astral characters exercise UTF-16, not just Python code points.
+        for i, rank in enumerate(m['llm_reranking']['decision']['ranked_candidates']):
+            tail = f' پایان {i:02d}'
+            def narrative(label, size):
+                prefix = label + ' '
+                return prefix + '🟢' * (size - len(prefix) - len(tail)) + tail
+            rank.update(opportunity_reason=narrative('مزیت', 220),
+                        ranking_reason=narrative('رتبه', 320),
+                        warnings=[narrative(f'هشدار {j+1}', 180) for j in range(5)])
+            reasons.append((rank['opportunity_reason'], rank['ranking_reason'], rank['warnings']))
+            evidence = m['llm_reranking']['report_evidence'][rank['candidate_id']]
+            prefix = 'https://divar.ir/v/'
+            evidence['url'] = prefix + 'a' * (400-len(prefix)-2) + f'{i:02d}'
+            evidence['district'] = 'آ'*35
+            c = m['opportunity']['shortlist'][i]
+            c['key'][1], c['key'][2], c['key'][4] = 'آ'*32, 'ب'*32, 'ج'*20
+            c['risk_codes'] = ['SEVERE_ENGINE_REPAIR_REVIEW', 'SEVERE_ACCIDENT_REVIEW',
+                               'MISSING_DOCUMENTS_REVIEW']
+        cards = ranked_cards(m['opportunity'], m['llm_reranking'])
+        parts = opportunity_parts(cards, DAY, '20:30', 15, 'fixture-model')
+        self.assertGreater(len(parts), 1)
+        self.assertLessEqual(len(parts), 15)
+        self.assertEqual([t for p in parts for t in p.tokens], [c.token for c in cards])
+        self.assertTrue(all(text_units(p.text) <= MAX_TEXT for p in parts))
+        for card, (reason, ranking, warnings) in zip(cards, reasons):
+            self.assertIn('دلیل فرصت: ' + reason, card.card)
+            self.assertIn('دلیل رتبه: ' + ranking, card.card)
+            self.assertIn('هشدارهای سیستم:', card.card)
+            self.assertIn('ایراد شدید / نیاز به تعمیر انجین', card.card)
+            self.assertIn('تصادف شدید', card.card)
+            self.assertIn('مدارک موجود نیست؛ انتقال بررسی شود', card.card)
+            self.assertIn('هشدارهای تحلیل:', card.card)
+            for warning in warnings:
+                self.assertIn('• ' + warning, card.card)
+            self.assertEqual(sum(card.card in p.text for p in parts), 1)
+        self.assertTrue(all(p.expires_at == NOW-timedelta(minutes=1)+timedelta(minutes=180)
+                            for p in parts))
+
+    def test_full_narratives_remain_sanitized(self):
+        _, row = fixture('safe', 1)
+        m = row['metrics']
+        rank = m['llm_reranking']['decision']['ranked_candidates'][0]
+        rank.update(opportunity_reason='مزیت بررسی [لینک](https://evil.example/one)',
+                    ranking_reason='دلیل رتبه [لینک](https://evil.example/two)',
+                    warnings=['هشدار www.evil.example/three', 'مدارک بررسی شود'])
+        card = ranked_cards(m['opportunity'], m['llm_reranking'])[0].card
+        self.assertNotIn('evil.example', card)
+        self.assertIn('دلیل رتبه: دلیل رتبه لینک', card)
+        self.assertIn('• مدارک بررسی شود', card)
+        self.assertIn('ایراد شدید / نیاز به تعمیر انجین', card)
+
     def test_shadow_ttl_inclusive(self):
         _,row=fixture('t',5,shadow=True)
         m=row['metrics']
