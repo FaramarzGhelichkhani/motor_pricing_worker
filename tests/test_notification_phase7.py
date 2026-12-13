@@ -334,47 +334,7 @@ class LedgerCases:
         self.fill_capacity()
         admitted=MAX_DAY_EVENTS-CLOSURE_HEADROOM
         self.assertEqual(len(self.rows()),admitted)
-        with self.assertRaisesRegex(OutboxUnavailable,'^DAY_LEDGER_CAPACITY
-        a,ar=self.seed('a',slot='09:00')
-        b,br=self.seed('b',slot='15:00')
-        barrier=Barrier(2)
-        def reserve(pair):
-            ctx,row=pair
-            with Session(self.engine) as db:
-                barrier.wait(timeout=5)
-                return self.service(db).reserve(DAY,ctx,verify_live=lambda *_:row,max_per_day=15)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            result=list(pool.map(reserve,[(a,ar),(b,br)]))
-        self.assertEqual(sum(r['opportunity_count'] for rs in result for r in rs),15)
-        self.assertEqual(sum(r['opportunity_count'] for r in self.rows()),15)
-
-
-class SQLiteLedgerTests(LedgerCases,unittest.TestCase):
-    def setUp(self):
-        self.now=NOW
-        directory=TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.engine=create_engine('sqlite:///'+str(Path(directory.name)/'outbox.db'),
-            execution_options={'schema_translate_map':{'public':None}})
-        self.addCleanup(self.engine.dispose)
-        metadata.create_all(self.engine)
-        self.db=Session(self.engine)
-        self.addCleanup(self.db.close)
-
-
-@unittest.skipUnless(os.getenv('PHASE1A_POSTGRES_OPT_IN')=='1','PostgreSQL not explicitly requested (--postgres)')
-class PostgreSQLLedgerTests(LedgerCases,unittest.TestCase):
-    def setUp(self):
-        from test_worker_run_tracking import PostgreSQLTrackingTests, _apply_sql
-        PostgreSQLTrackingTests.setUp(self)
-        self.now=NOW
-        sql=(Path(__file__).resolve().parents[1]/'migrations'/'003_notification_outbox.sql').read_text(encoding='utf-8')
-        _apply_sql(self.engine,sql.replace('public.',f'"{self.schema}".'))
-
-
-if __name__=='__main__':
-    unittest.main()
-):
+        with self.assertRaisesRegex(OutboxUnavailable,'^DAY_LEDGER_CAPACITY$'):
             self.critical('overflow')
         self.assertEqual(len(self.rows()),admitted)
         # Dedup still works even at capacity.
@@ -388,47 +348,7 @@ if __name__=='__main__':
         payloads=[f'report part {i}' for i in range(MAX_EVENT_PARTS)]
         with patch('opportunities.notification_outbox.daily_text',
                    return_value=payloads[:-1]+['']):
-            with self.assertRaisesRegex(OutboxUnavailable,'^PAYLOAD_INVALID
-        a,ar=self.seed('a',slot='09:00')
-        b,br=self.seed('b',slot='15:00')
-        barrier=Barrier(2)
-        def reserve(pair):
-            ctx,row=pair
-            with Session(self.engine) as db:
-                barrier.wait(timeout=5)
-                return self.service(db).reserve(DAY,ctx,verify_live=lambda *_:row,max_per_day=15)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            result=list(pool.map(reserve,[(a,ar),(b,br)]))
-        self.assertEqual(sum(r['opportunity_count'] for rs in result for r in rs),15)
-        self.assertEqual(sum(r['opportunity_count'] for r in self.rows()),15)
-
-
-class SQLiteLedgerTests(LedgerCases,unittest.TestCase):
-    def setUp(self):
-        self.now=NOW
-        directory=TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.engine=create_engine('sqlite:///'+str(Path(directory.name)/'outbox.db'),
-            execution_options={'schema_translate_map':{'public':None}})
-        self.addCleanup(self.engine.dispose)
-        metadata.create_all(self.engine)
-        self.db=Session(self.engine)
-        self.addCleanup(self.db.close)
-
-
-@unittest.skipUnless(os.getenv('PHASE1A_POSTGRES_OPT_IN')=='1','PostgreSQL not explicitly requested (--postgres)')
-class PostgreSQLLedgerTests(LedgerCases,unittest.TestCase):
-    def setUp(self):
-        from test_worker_run_tracking import PostgreSQLTrackingTests, _apply_sql
-        PostgreSQLTrackingTests.setUp(self)
-        self.now=NOW
-        sql=(Path(__file__).resolve().parents[1]/'migrations'/'003_notification_outbox.sql').read_text(encoding='utf-8')
-        _apply_sql(self.engine,sql.replace('public.',f'"{self.schema}".'))
-
-
-if __name__=='__main__':
-    unittest.main()
-):
+            with self.assertRaisesRegex(OutboxUnavailable,'^PAYLOAD_INVALID$'):
                 self.close()
         self.assertEqual(len(self.rows()),admitted)
         self.assertFalse(any(r['event_type']=='DAY_CLOSED' for r in self.rows()))
@@ -443,47 +363,7 @@ if __name__=='__main__':
         self.assertEqual([r['part_number'] for r in reports],list(range(1,MAX_EVENT_PARTS+1)))
         self.assertTrue(all(r['total_parts']==MAX_EVENT_PARTS for r in reports))
         self.assertEqual(self.close(),'ALREADY_CLOSED')
-        with self.assertRaisesRegex(OutboxUnavailable,'^DAY_LEDGER_CAPACITY
-        a,ar=self.seed('a',slot='09:00')
-        b,br=self.seed('b',slot='15:00')
-        barrier=Barrier(2)
-        def reserve(pair):
-            ctx,row=pair
-            with Session(self.engine) as db:
-                barrier.wait(timeout=5)
-                return self.service(db).reserve(DAY,ctx,verify_live=lambda *_:row,max_per_day=15)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            result=list(pool.map(reserve,[(a,ar),(b,br)]))
-        self.assertEqual(sum(r['opportunity_count'] for rs in result for r in rs),15)
-        self.assertEqual(sum(r['opportunity_count'] for r in self.rows()),15)
-
-
-class SQLiteLedgerTests(LedgerCases,unittest.TestCase):
-    def setUp(self):
-        self.now=NOW
-        directory=TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.engine=create_engine('sqlite:///'+str(Path(directory.name)/'outbox.db'),
-            execution_options={'schema_translate_map':{'public':None}})
-        self.addCleanup(self.engine.dispose)
-        metadata.create_all(self.engine)
-        self.db=Session(self.engine)
-        self.addCleanup(self.db.close)
-
-
-@unittest.skipUnless(os.getenv('PHASE1A_POSTGRES_OPT_IN')=='1','PostgreSQL not explicitly requested (--postgres)')
-class PostgreSQLLedgerTests(LedgerCases,unittest.TestCase):
-    def setUp(self):
-        from test_worker_run_tracking import PostgreSQLTrackingTests, _apply_sql
-        PostgreSQLTrackingTests.setUp(self)
-        self.now=NOW
-        sql=(Path(__file__).resolve().parents[1]/'migrations'/'003_notification_outbox.sql').read_text(encoding='utf-8')
-        _apply_sql(self.engine,sql.replace('public.',f'"{self.schema}".'))
-
-
-if __name__=='__main__':
-    unittest.main()
-):
+        with self.assertRaisesRegex(OutboxUnavailable,'^DAY_LEDGER_CAPACITY$'):
             self.critical('after-closure-overflow')
         self.assertEqual(len(self.rows()),MAX_DAY_EVENTS)
 
@@ -493,47 +373,7 @@ if __name__=='__main__':
         cards=ranked_cards(row['metrics']['opportunity'],row['metrics']['llm_reranking'])
         self.assertGreater(len(opportunity_parts(cards,DAY,'20:30',15,'fixture-model')),1)
         before=len(self.rows())
-        with self.assertRaisesRegex(OutboxUnavailable,'^DAY_LEDGER_CAPACITY
-        a,ar=self.seed('a',slot='09:00')
-        b,br=self.seed('b',slot='15:00')
-        barrier=Barrier(2)
-        def reserve(pair):
-            ctx,row=pair
-            with Session(self.engine) as db:
-                barrier.wait(timeout=5)
-                return self.service(db).reserve(DAY,ctx,verify_live=lambda *_:row,max_per_day=15)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            result=list(pool.map(reserve,[(a,ar),(b,br)]))
-        self.assertEqual(sum(r['opportunity_count'] for rs in result for r in rs),15)
-        self.assertEqual(sum(r['opportunity_count'] for r in self.rows()),15)
-
-
-class SQLiteLedgerTests(LedgerCases,unittest.TestCase):
-    def setUp(self):
-        self.now=NOW
-        directory=TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.engine=create_engine('sqlite:///'+str(Path(directory.name)/'outbox.db'),
-            execution_options={'schema_translate_map':{'public':None}})
-        self.addCleanup(self.engine.dispose)
-        metadata.create_all(self.engine)
-        self.db=Session(self.engine)
-        self.addCleanup(self.db.close)
-
-
-@unittest.skipUnless(os.getenv('PHASE1A_POSTGRES_OPT_IN')=='1','PostgreSQL not explicitly requested (--postgres)')
-class PostgreSQLLedgerTests(LedgerCases,unittest.TestCase):
-    def setUp(self):
-        from test_worker_run_tracking import PostgreSQLTrackingTests, _apply_sql
-        PostgreSQLTrackingTests.setUp(self)
-        self.now=NOW
-        sql=(Path(__file__).resolve().parents[1]/'migrations'/'003_notification_outbox.sql').read_text(encoding='utf-8')
-        _apply_sql(self.engine,sql.replace('public.',f'"{self.schema}".'))
-
-
-if __name__=='__main__':
-    unittest.main()
-):
+        with self.assertRaisesRegex(OutboxUnavailable,'^DAY_LEDGER_CAPACITY$'):
             self.reserve(ctx,row)
         self.assertEqual(len(self.rows()),before)
         self.assertFalse(any(r['event_type']=='OPPORTUNITY' for r in self.rows()))
