@@ -90,6 +90,8 @@ class HealthMonitor:
         self.stages = {}
         self.stage_start = {}
         self.optional_errors = Counter()
+        self.notification_preview_callback = None
+        self.notification_critical_previews = []
 
     def note_optional_error(self, name, exc):
         self.optional_errors[f"{name}:{optional_error_code(exc)}"] += 1
@@ -149,6 +151,21 @@ class HealthMonitor:
             self.crawl["critical_checkpoints"] += 1
             print(f"HEALTH SHADOW: persistent_list_shape page={page} "
                   f"observations={self.bad_streak[page]}", flush=True)
+            if self.notification_preview_callback is not None:
+                try:
+                    self._preview_critical(self.crawl_report()['assessment'])
+                except Exception:
+                    pass
+
+    def _preview_critical(self, assessment):
+        if self.notification_preview_callback is not None:
+            try:
+                payload = self.notification_preview_callback(assessment)
+                if payload and payload not in self.notification_critical_previews and len(self.notification_critical_previews) < 8:
+                    self.notification_critical_previews.append(payload)
+            except Exception:
+                # Notification formatting cannot alter health or canonical outcomes.
+                pass
 
     def detail_attempt(self, token):
         self.crawl["detail_calls"] += 1
@@ -254,7 +271,9 @@ class HealthMonitor:
         crawl = self.crawl_summary()
         assessment = evaluate_extraction_health(member, crawl, baseline, complete=complete and evidence_valid,
                                                 expected_members=len(cohort))
-        return {"version": VERSION, "mode": "SHADOW", "collection_complete": complete,
+        self._preview_critical(assessment)
+        return {**({'critical_notification_previews': list(self.notification_critical_previews)} if self.notification_critical_previews else {}),
+                "version": VERSION, "mode": "SHADOW", "collection_complete": complete,
                 "crawl": crawl, "members": member, "observed_backlog": backlog,
                 "unobserved_members": len(cohort) - member["unique_attempted"],
                 "member_evidence": evidence, "baseline_sample": sample, "assessment": assessment,
@@ -264,7 +283,8 @@ class HealthMonitor:
 
     def crawl_report(self):
         # Until processing completes, no valid extraction cohort exists.
-        return {"version": VERSION, "mode": "SHADOW", "collection_complete": not self.incomplete,
+        return {**({'critical_notification_previews': list(self.notification_critical_previews)} if self.notification_critical_previews else {}),
+                "version": VERSION, "mode": "SHADOW", "collection_complete": not self.incomplete,
                 "crawl": self.crawl_summary(), "members": None, "observed_backlog": None,
                 "stages": dict(self.stages), "assessment": evaluate_extraction_health(
                     self._aggregate(()), self.crawl_summary(), None, complete=False, expected_members=0)}

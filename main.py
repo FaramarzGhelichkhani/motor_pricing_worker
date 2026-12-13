@@ -37,6 +37,12 @@ def job_crawl_and_process(tracking_ids=None):
                 if processing_tracking_enabled():
                     from tasks.extraction_health import HealthMonitor, observe
                     monitor = HealthMonitor()
+                    if os.getenv('DIVAR_HEALTH_ALERT_ENABLED', 'false').strip().lower() in ('1', 'true', 'yes'):
+                        try:
+                            from opportunities.notification_shadow import critical_preview_callback
+                            monitor.notification_preview_callback = critical_preview_callback(context)
+                        except Exception:
+                            print('CRITICAL NOTIFICATION SHADOW: unavailable', flush=True)
                     observe(monitor, "start_stage", "crawl")
                 else:
                     print("HEALTH: monitoring requires processing tracking; disabled", flush=True)
@@ -130,6 +136,7 @@ def job_crawl_and_process(tracking_ids=None):
             outcome = finalize_run(db, context, processing, stop_reason)
             print(f"TRACKING: processing finalized run_status={outcome['run_status']}", flush=True)
             if (outcome['run_status'] == 'SUCCESS' and
+                    os.getenv('OPPORTUNITY_ENABLED', 'false').strip().lower() in ('1', 'true', 'yes') and
                     os.getenv('WORKER_ENRICHMENT_ENABLED', 'false').strip().lower() in ('1', 'true', 'yes')):
                 # Shadow-only; the canonical outcome has already committed.
                 try:
@@ -169,6 +176,13 @@ def job_crawl_and_process(tracking_ids=None):
         raise
     finally:
         db.close()
+        if context is not None and os.getenv('DAILY_REPORT_ENABLED', 'false').strip().lower() in ('1', 'true', 'yes'):
+            # Shadow report only, separate short operational session; no delivery.
+            try:
+                from opportunities.notification_shadow import record_closing_preview
+                record_closing_preview(context)
+            except Exception:
+                print('DAILY REPORT SHADOW: unavailable', flush=True)
 
 
 def enabled(name):

@@ -75,13 +75,24 @@ class DetectorTests(unittest.TestCase):
         self.assertIn('FLAG_SWAP_REVIEW', result['risk_codes'])
         for change, expected in (({'flag_installment': None}, 'INSTALLMENT_OR_UNKNOWN'),
                                  ({'price': 0}, 'INVALID_PRICE'), ({'mileage': None}, 'INVALID_MILEAGE'),
-                                 ({'document_status': 'بدون مدارک'}, 'EXPLICIT_SEVERE_RISK'),
+                                 ({'document_status': 'غیرقابل انتقال'}, 'EXPLICIT_NONTRANSFERABLE'),
                                  ({'title': 'فقط معاوضه'}, 'SWAP_ONLY_EXPLICIT')):
             self.assertEqual(d.candidate(dict(ad(), **change), e, r, PAIR, normalize, 1405)[1], expected)
-        for name in ('engine_issue_severity', 'accident_severity'):
+        for name, code in (('engine_issue_severity', 'SEVERE_ENGINE_REPAIR_REVIEW'),
+                           ('accident_severity', 'SEVERE_ACCIDENT_REVIEW')):
             bad = evidence()
             bad['diagnostics'][name] = 3
-            self.assertEqual(d.candidate(ad(), bad, r, PAIR, normalize, 1405)[1], 'EXPLICIT_SEVERE_RISK')
+            result, reason = d.candidate(ad(), bad, r, PAIR, normalize, 1405)
+            self.assertIsNone(reason)
+            self.assertIn(code, result['risk_codes'])
+            self.assertEqual(result['key'], KEY)
+            self.assertEqual(d.shortlist([result], {KEY: [cell()]}, {KEY})[0][0]['token'], 'a')
+        for change, code in (({'engine_condition': 'نیاز به تعمیر'}, 'SEVERE_ENGINE_REPAIR_REVIEW'),
+                             ({'document_status': 'بدون مدارک'}, 'MISSING_DOCUMENTS_REVIEW'),
+                             ({'document_status': 'فاقد مدارک'}, 'MISSING_DOCUMENTS_REVIEW')):
+            result, reason = d.candidate(dict(ad(), **change), evidence(), r, PAIR, normalize, 1405)
+            self.assertIsNone(reason)
+            self.assertIn(code, result['risk_codes'])
         e = evidence()
         e['diagnostics']['copy_label_decision_reason'] = 'conflict_price_vs_explicit_vehicle_text'
         self.assertEqual(d.candidate(ad(), e, r, PAIR, normalize, 1405)[1], 'SCIENTIFIC_CONFLICT_OR_INVALID_INPUT')

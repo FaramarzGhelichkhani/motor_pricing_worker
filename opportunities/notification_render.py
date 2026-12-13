@@ -1,0 +1,154 @@
+"""Phase 7 native Bale text. Immutable inputs; no LLM, HTTP or DB."""
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+import re
+import unicodedata
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
+
+from .bale import MAX_TEXT, text_units
+
+TEHRAN = ZoneInfo('Asia/Tehran')
+TITLE = 'لیست فرصت‌های خرید در آگهی‌های دیوار'
+RISK = {'LOW': 'کم', 'MEDIUM': 'متوسط', 'HIGH': 'زیاد', 'UNKNOWN': 'نامشخص'}
+WARN = {
+    'SEVERE_ENGINE_REPAIR_REVIEW': 'ایراد شدید / نیاز به تعمیر انجین',
+    'SEVERE_ACCIDENT_REVIEW': 'تصادف شدید',
+    'MISSING_DOCUMENTS_REVIEW': 'مدارک موجود نیست؛ انتقال بررسی شود',
+}
+TTL = timedelta(minutes=180)
+
+
+def aware(value):
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value)
+    if not isinstance(value, datetime) or value.utcoffset() is None:
+        raise ValueError('OBSERVATION_TIME_INVALID')
+    return value.astimezone(timezone.utc)
+
+
+def safe(value, limit=100):
+    if value is None:
+        return 'نامشخص'
+    s = ''.join(' ' if unicodedata.category(c).startswith('C') and c != '\u200c' else c
+                for c in str(value))
+    s = re.sub(r'(?i)\b(?:https?://|www\.)\S+', ' ', s)
+    s = re.sub(r'[\[\]()*_\x60<>]', ' ', s)
+    s = ' '.join(s.split())
+    return (s[:limit-1] + '…' if len(s) > limit else s) or 'نامشخص'
+
+
+def ad_link(value):
+    if not isinstance(value, str) or len(value) > 400:
+        return None
+    try:
+        u = urlsplit(value)
+        if (u.scheme == 'https' and u.netloc in ('divar.ir', 'www.divar.ir')
+                and u.path.startswith('/v/') and not u.query and not u.fragment
+                and not re.search(r'[\s\[\]()*\\<>\x00-\x1f]', value)):
+            return value
+    except ValueError:
+        pass
+    return None
+
+
+def million(value):
+    if type(value) is not int:
+        raise ValueError('PRICE_NOT_INTEGER_TOMAN')
+    return format(Decimal(value) / Decimal(1_000_000), 'f').rstrip('0').rstrip('.') if value % 1_000_000 else str(value // 1_000_000)
+
+
+@dataclass(frozen=True)
+class Candidate:
+    token: str
+    first_seen_at: datetime
+    card: str
+
+
+@dataclass(frozen=True)
+class Part:
+    tokens: tuple
+    text: str
+    expires_at: datetime
+
+
+def ranked_cards(opportunity, llm):
+    """Project authoritative economics and display evidence, full LLM rank order."""
+    if opportunity.get('status') != 'COMPLETE' or llm.get('status') != 'VALID':
+        return []
+    by_token = {c['token']: c for c in opportunity['shortlist']}
+    mapping, evidence = llm['candidate_ids'], llm['report_evidence']
+    ranks = llm['decision']['ranked_candidates']
+    if (len(ranks) > 30 or set(mapping) != {r['candidate_id'] for r in ranks}
+            or len(ranks) != len(mapping) or len(set(mapping.values())) != len(mapping)
+            or [r['rank'] for r in ranks] != list(range(1, len(ranks)+1))):
+        raise ValueError('RANK_COVERAGE_INVALID')
+    result = []
+    for r in ranks:
+        cid = r['candidate_id']
+        c, e = by_token[mapping[cid]], evidence[cid]
+        k, econ = c['key'], c['economics']
+        cell, price = econ['cell'], c['price']
+        low, mid = cell['price_low'], cell['price_mid']
+        if not all(type(v) is int for v in (price, low, mid)) or not 0 < price < low <= mid:
+            raise ValueError('ECONOMICS_INVALID')
+        if econ['gmid'] != mid-price:
+            raise ValueError('PRICE_GAP_MISMATCH')
+        name = safe(f'{k[1]} {k[2]}', 65)
+        if k[4] != 'DEFAULT':
+            name += ' ' + safe(k[4], 20)
+        url = ad_link(e.get('url'))
+        label = f'[{name}]({url})' if url else name + ' (لینک نامشخص)'
+        mape = e.get('estimated_mape_pct')
+        mape = f'{mape:.1f}٪' if type(mape) in (float, int) and 0 <= mape < 1000 else 'نامشخص'
+        risk = RISK[r['risk_level']]
+        warnings = [WARN[x] for x in c.get('risk_codes', []) if x in WARN]
+        reason = safe(r['opportunity_reason'], 70)
+        warning = '؛ '.join(warnings) if warnings else safe(r['warnings'][0], 65) if r['warnings'] else ''
+        km = c.get('mileage')
+        km = f'{km:,}' if type(km) is int and km >= 0 else 'نامشخص'
+        card = '\n'.join([
+            f"{r['rank']:02d}. {label} | امتیاز: {r['score']}/100",
+            f"{'طرح' if k[3] else 'اصلی'} | {k[5]} | {km} کیلومتر | {safe(e.get('district'), 35)}",
+            f"قیمت آگهی: {million(price)} | تخمین میانه: {million(mid)}",
+            f" *اختلاف قیمت: {million(mid-price)} میلیون تومان* ",
+            f"تخفیف میانه: {100*(mid-price)/mid:.1f}٪ | تخفیف کف: {100*(low-price)/low:.1f}٪",
+            f"خطا: {mape} | اعتبار: {safe(e.get('reliability_tier'), 8)} | ریسک: {risk}",
+            f"دلیل: {reason}" + (f"؛ هشدار: {warning}" if warning else ''),
+        ])
+        result.append(Candidate(c['token'], aware(c['first_seen_at']), card))
+    return result
+
+
+def opportunity_parts(candidates, day, slot, quota_used, model):
+    """Greedy pack whole cards; reserve room for final part numbering."""
+    if not candidates:
+        return []
+    if len(candidates) > 15 or len({c.token for c in candidates}) != len(candidates):
+        raise ValueError('CANDIDATE_LIMIT')
+    head = (f' *{TITLE}* \n{day.isoformat()} | نوبت {slot} | '
+            f'{len(candidates)} فرصت خرید')
+    quota_text = 'Shadow؛ سهمیه رزرو نشده' if quota_used is None else f'سهمیه رزروشده: {quota_used} از ۳۰'
+    foot = (f'\nتمام قیمت‌ها به میلیون تومان | {quota_text}'
+            f'\nمدل تحلیل: {safe(model, 50)}\nسلامت، مدارک و فعال بودن آگهی نیازمند بررسی است.')
+    sep = '\n────────────────\n'
+    groups = []
+    for c in candidates:
+        if not groups:
+            groups.append([])
+        group = groups[-1]
+        proposed = sep.join(x.card for x in group+[c])
+        if text_units(head+'\nبخش 15/15\n'+proposed+foot) > MAX_TEXT:
+            if not group:
+                raise ValueError('CARD_TOO_LONG')
+            group = []
+            groups.append(group)
+        group.append(c)
+        if text_units(head+'\nبخش 15/15\n'+sep.join(x.card for x in group)+foot) > MAX_TEXT:
+            raise ValueError('CARD_TOO_LONG')
+    return [Part(tuple(c.token for c in group),
+                 head + (f'\nبخش {i}/{len(groups)}' if len(groups) > 1 else '') + '\n'
+                 + sep.join(c.card for c in group) + foot,
+                 min(c.first_seen_at + TTL for c in group))
+            for i, group in enumerate(groups, 1)]

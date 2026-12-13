@@ -49,6 +49,9 @@ def isolated_environment(inherited, postgres=False):
         "OPPORTUNITY_MAX_CANDIDATES": "30",
         "OPPORTUNITY_MAX_PER_RUN": "15",
         "OPPORTUNITY_MATH_FALLBACK_ENABLED": "false",
+        "BALE_ENABLED": "false",
+        "DAILY_REPORT_ENABLED": "false",
+        "DIVAR_HEALTH_ALERT_ENABLED": "false",
         "PHASE1A_ISOLATED_TEST": "1",
         "PHASE1A_POSTGRES_OPT_IN": "1" if postgres else "0",
         "PYTHON_DOTENV_DISABLED": "1",
@@ -88,6 +91,9 @@ def main():
         "tests/test_opportunity_runner.py",
         "opportunities/reranker.py", "opportunities/llm_tracking.py", "opportunities/gemini_adapter.py",
         "tests/test_llm_reranker.py", "tests/test_llm_tracking.py", "tests/test_llm_adapter.py",
+        "opportunities/bale.py", "opportunities/notification_render.py", "opportunities/notification_reports.py",
+        "opportunities/notification_outbox.py", "opportunities/notification_shadow.py",
+        "tests/test_notification_phase7.py",
     ):
         source = (root / relative).read_bytes()
         compile(source, relative, "exec")
@@ -164,6 +170,9 @@ def main():
                                       top_level_dir=str(root / "tests")))
         suite.addTests(loader.discover(str(root / "tests"),
                                       pattern="test_llm_*.py",
+                                      top_level_dir=str(root / "tests")))
+        suite.addTests(loader.discover(str(root / "tests"),
+                                      pattern="test_notification_phase7.py",
                                       top_level_dir=str(root / "tests")))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     pg_skips = sum("PostgreSQL" in str(test) for test, _ in result.skipped)

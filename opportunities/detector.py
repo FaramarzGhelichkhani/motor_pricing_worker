@@ -5,7 +5,7 @@ import hashlib
 import json
 import math
 
-VERSION = 'opportunity-shadow-v1'
+VERSION = 'opportunity-shadow-v2'
 MAX_KEYS = 2000
 MAX_SHORTLIST = 30
 GROUP = ('motorcycle_model_id', 'real_brand', 'real_model', 'is_copy', 'model_variant')
@@ -153,13 +153,19 @@ def candidate(ad, evidence, rules, by_pair, normalize, year):
     severities = [integer(diagnostics.get(k)) for k in ('engine_issue_severity', 'accident_severity')]
     if any(v not in (0, 2, 3) for v in severities):
         return None, 'SEVERITY_EVIDENCE_UNAVAILABLE'
-    if 3 in severities or ad.get('engine_condition') == 'نیاز به تعمیر' or ad.get('document_status') in ('بدون مدارک', 'فاقد مدارک', 'غیرقابل انتقال'):
-        return None, 'EXPLICIT_SEVERE_RISK'
+    if ad.get('document_status') == 'غیرقابل انتقال':
+        return None, 'EXPLICIT_NONTRANSFERABLE'
     if any(isinstance(ad.get(k), str) and ad[k].strip() in ('فقط معاوضه', 'صرفا معاوضه', 'صرفاً معاوضه') for k in ('title', 'description')):
         return None, 'SWAP_ONLY_EXPLICIT'
     if not watch_match(ad, labels, rules):
         return None, 'WATCHLIST_NO_MATCH'
     risk = list(reasons)
+    if severities[0] == 3 or ad.get('engine_condition') == 'نیاز به تعمیر':
+        risk.append('SEVERE_ENGINE_REPAIR_REVIEW')
+    if severities[1] == 3:
+        risk.append('SEVERE_ACCIDENT_REVIEW')
+    if ad.get('document_status') in ('بدون مدارک', 'فاقد مدارک'):
+        risk.append('MISSING_DOCUMENTS_REVIEW')
     if 2 in severities:
         risk.append('REPAIR_OR_MINOR_ACCIDENT_REVIEW')
     for flag in ('flag_accident', 'flag_engine_issue', 'flag_incomplete_docs', 'flag_swap'):
@@ -170,7 +176,7 @@ def candidate(ad, evidence, rules, by_pair, normalize, year):
     if not text_value(ad.get('city')):
         risk.append('CITY_UNKNOWN')
     key = (mid, ad['real_brand'], ad['real_model'], bool(copy), variant, y, bucket, condition, 'مشکی')
-    return {'token': ad['token'], 'key': key, 'price': p, 'city': ad.get('city'),
+    return {'token': ad['token'], 'key': key, 'price': p, 'city': ad.get('city'), 'mileage': km,
             'risk_codes': sorted(set(risk)), 'input_sha256': evidence['input_sha256'],
             'labels': labels, 'diagnostics': diagnostics}, None
 
