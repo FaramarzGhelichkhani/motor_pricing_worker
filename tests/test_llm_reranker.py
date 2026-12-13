@@ -158,6 +158,57 @@ class RerankTests(unittest.TestCase):
         rows = llm.validate_response(json.dumps(good), req)['ranked_candidates']
         self.assertEqual([r['rank'] for r in rows], [1, 2])
 
+    def test_v4_shared_contract_and_schema(self):
+        from opportunities import reranking_prompt as rules
+        schema = llm.RankingResult.model_json_schema()
+        props = schema['$defs']['RankedCandidate']['properties']
+        self.assertEqual(llm.PROMPT_VERSION, 'fa-opportunity-ranking-v4')
+        self.assertEqual(llm.SCHEMA_VERSION, 'rank-all-score-v3')
+        self.assertEqual(llm.VERSION, 'reranking-shadow-v2')
+        self.assertEqual(props['rank']['minimum'], rules.MIN_RANK)
+        self.assertEqual((props['score']['minimum'], props['score']['maximum']), (0, 100))
+        for field, limit in (('opportunity_reason', 220), ('ranking_reason', 320)):
+            self.assertEqual(props[field]['minLength'], 1)
+            self.assertEqual(props[field]['maxLength'], limit)
+            self.assertIn(str(limit), props[field]['description'])
+            self.assertIn(f'{field} حداکثر {limit} کاراکتر', llm.PROMPT)
+        self.assertEqual(props['warnings']['maxItems'], 5)
+        self.assertEqual(props['warnings']['items']['minLength'], 1)
+        self.assertEqual(props['warnings']['items']['maxLength'], 180)
+        self.assertIn('warnings حداکثر 5', llm.PROMPT)
+        self.assertIn('حداکثر 180 کاراکتر', llm.PROMPT)
+        self.assertFalse(schema['additionalProperties'])
+        self.assertFalse(schema['$defs']['RankedCandidate']['additionalProperties'])
+
+    def test_exact_unicode_text_boundaries_and_fail_closed(self):
+        req = self.request(1)
+        good = json.loads(response(req))
+        row = good['ranked_candidates'][0]
+        row.update(opportunity_reason='آ'*220, ranking_reason='آ'*320,
+                   warnings=['آ'*180]*5, score=0)
+        self.assertEqual(llm.validate_response(json.dumps(good), req), good)
+        for field, value in (('opportunity_reason', 'آ'*221), ('opportunity_reason', ''),
+                             ('ranking_reason', 'آ'*321), ('ranking_reason', '  '),
+                             ('warnings', ['آ']*6), ('warnings', ['آ'*181]),
+                             ('warnings', ['']), ('warnings', ['  '])):
+            changed = json.loads(json.dumps(good))
+            changed['ranked_candidates'][0][field] = value
+            result = llm.assess(llm.Reply('OK', json.dumps(changed), 50, 20), req, CONFIG)
+            with self.subTest(field=field, value_length=len(value)):
+                self.assertEqual(result['reason'], 'RESPONSE_TEXT_LIMIT')
+                self.assertEqual(result['status'], 'FAILED')
+                self.assertIsNone(result['decision'])
+
+    def test_schema_numeric_constraints_preserve_diagnostics(self):
+        req = self.request(1)
+        for field, value, reason in (('rank', 0, 'RESPONSE_RANK_INVALID'),
+                                     ('score', -1, 'RESPONSE_SCORE_INVALID'),
+                                     ('score', 101, 'RESPONSE_SCORE_INVALID')):
+            good = json.loads(response(req))
+            good['ranked_candidates'][0][field] = value
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(llm.RerankUnavailable, reason):
+                llm.validate_response(json.dumps(good), req)
+
     def test_failure_usage_and_token_overrun(self):
         req = self.request()
         for status in ('TIMEOUT','RATE_LIMIT','REQUEST_DAILY_QUOTA','REQUEST_MINUTE_QUOTA',
