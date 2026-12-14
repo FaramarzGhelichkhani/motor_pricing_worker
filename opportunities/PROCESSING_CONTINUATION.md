@@ -132,3 +132,64 @@ If 004 is later applied, disable future continuation without dropping populated
 columns or rewriting historical evidence. After any new mixed-source ledger is
 used, reverting to the old start-time-only quota reader needs a separate review:
 it can miss reservations in long host cycles. No production migration/deploy.
+
+## Stages 5/6 — preparation path (not activation)
+
+The next commit adds `continuation_recovery.py` and `continuation_cohort.py`.
+The explicit `WORKER_OPPORTUNITY_PREPARATION_ENABLED` flag defaults to false.
+Keep it false outside isolated acceptance. Its preflight requires tracked runs,
+processing tracking, fresh-first, extraction health, enrichment, opportunity,
+Shadow, migration 004, and LLM/send/fallback disabled. It cannot be used to
+activate Stage 7. It initializes only genuinely new members in the atomic Raw
+insert; no historical NULL backfill. Unknown membership commit stops the child.
+
+Within the existing child: fresh processor -> canonical finalization -> bounded
+old-member selection -> recover eligible pending Raw rows -> one mixed-cohort
+preparation -> normal bounded backlog. `WORKER_RECOVERY_MAX_BATCHES` defaults to
+2 (0..1000, product with batch size <= 20000), count only. Old selection and
+processing use the same fixed set, ordered by expiry then token. One token is
+attempted at most once in that pass. No timer, additional job/process, or new
+schedule. Ordinary backlog excludes unexpired open continuation members and
+reserved members so that it cannot lose extraction evidence. Expired and final
+members still use canonical backlog processing if needed.
+
+A durable host `continuation_recovery` marker precedes recovery; same-host replay
+is refused. Source Runs must have verified complete crawl/count, compatible
+trigger and schedule, naturally finalized processing evidence, and acceptable
+health. Partial source Runs are allowed; a broken member is excluded, not a
+reason to invent SUCCESS. The original source status, processing summary and
+historical member processing_status are unchanged. Only supplemental per-token
+`continuation_member_health` is appended after a positively acknowledged terminal
+processor outcome, with recovery host, original source, observed timestamps and
+health. Missing/critical health or ambiguous canonical outcome is blocked; raw
+flag -1 is never reset. A crash after canonical commit but before health proof
+is conservative: no opportunity authorization from the flag alone. No automatic
+reconstruction of lost evidence, no baseline sample from recovery.
+
+The mixed snapshot reads the actual shared canonical SQL projection once (no
+per-source dataframe concatenation), checks source ownership, Raw/Processed
+provenance, member health, dtype/null/order, and locks and rereads the snapshot
+before committing member decisions plus `continuation_preparation` atomically.
+The existing `enrich_listings`, Detector candidate projection and `shortlist`
+are reused. One shared Top-30, no new scientific rule/fit. An old pending ranking
+member is re-evaluated with the current host's valid Reference; cumulative
+remaining-model budgets are checked before the shortlist. Local/comparable
+market queries can exclude the full mixed cohort to avoid self-comparisons.
+A reference failure leaves unfinished ready members retryable. The result is
+preparation evidence, not an LLM reservation or a notification. A corrupted
+schema/whole-cohort contract or critical source health can still block work;
+this is deliberate fail-closed behavior.
+
+Acceptance pending: the full-checkout tests in
+`test_opportunity_continuation_science.py` compare the real scientific functions
+on a union and source slices and exercise the real SQL projection, processor
+recovery and backlog exclusion. The isolated state/ledger/reference and new
+SQLite preparation contract tests ran in a partial checkout; full scientific
+and PostgreSQL integration are NOT established. No production migration,
+external API, or activation. Stage 7 still needs a dispatch driver, common
+available model selection, locked input/Reference recheck before reservation and
+response acceptance, comparable-market exclusion at dispatch, Outbox linkage,
+expiry policy and shared notification caps. Do not enable preparation on a live
+worker merely because the code is committed. A historical legacy member requires
+separately approved reconciliation; disabling the flag does not backfill or reset
+any member state. Keep prior operational evidence for rollback.

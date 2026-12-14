@@ -72,7 +72,6 @@ def _compare_snapshots(before, after):
 
 
 def _candidate_inputs(row, snapshot, bundle, publication_id):
-    from tasks.update_processed_listings import _identity_key
     frame, skipped, provenance, extras = snapshot
     prior = row['metrics']['enrichment']
     reference = dict({k: bundle[k] for k in REF_FIELDS}, publication_id=publication_id)
@@ -93,6 +92,13 @@ def _candidate_inputs(row, snapshot, bundle, publication_id):
             or health.get('collection_complete') is not True or health.get('cohort_evidence_valid') is not True
             or not isinstance(health.get('member_evidence'), dict)):
         raise d.OpportunityUnavailable('EXTRACTION_HEALTH_UNVERIFIED')
+    return (*_verified_candidates(frame, skipped, provenance, extras, evidence,
+                                  health['member_evidence'], bundle), reference)
+
+
+def _verified_candidates(frame, skipped, provenance, extras, evidence, member_health, bundle):
+    """Shared scientific candidate projection, after caller's provenance gate."""
+    from tasks.update_processed_listings import _identity_key
     @lru_cache(maxsize=4000)
     def normalize(value):
         return _identity_key(pd.Series([value])).iloc[0]
@@ -109,7 +115,7 @@ def _candidate_inputs(row, snapshot, bundle, publication_id):
         e = evidence[token]
         if not isinstance(e, dict) or d.digest(ad) != e.get('input_sha256'):
             raise d.OpportunityUnavailable('ENRICHMENT_INPUT_CHANGED')
-        he = health['member_evidence'].get(token)
+        he = member_health.get(token)
         if (not isinstance(he, dict) or he.get('outcome') != 'PROCESSED_OK' or not isinstance(he.get('last_signals'), list)
                 or set(he['last_signals']) & {'price_source', 'brand_model_raw', 'production_year', 'title', 'extraction_errors'}):
             decisions[token] = {'reason': 'MEMBER_HEALTH_UNVERIFIED'}
@@ -124,7 +130,7 @@ def _candidate_inputs(row, snapshot, bundle, publication_id):
                 raise d.OpportunityUnavailable('REFERENCE_IDENTITY_MISMATCH')
             cand['first_seen_at'] = first_seen[token].isoformat()
             candidates.append(cand)
-    return candidates, decisions, watch_hash, reference
+    return candidates, decisions, watch_hash
 
 
 def _stamp(value):

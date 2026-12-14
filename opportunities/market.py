@@ -183,7 +183,7 @@ def begin_read(db):
         raise OpportunityUnavailable('MARKET_DIALECT_UNSUPPORTED')
 
 
-def _local_rows(db, candidates, run_id, cutoff, days):
+def _local_rows(db, candidates, run_id, cutoff, days, *, exclude_tokens=()):
     from core.models import RawListing, ProcessedListing
     from core.operational_models import cycle_runs as runs, cycle_members as members
     p, raw = ProcessedListing.__table__, RawListing.__table__
@@ -205,6 +205,10 @@ def _local_rows(db, candidates, run_id, cutoff, days):
                   available.label('availability_known')).select_from(p.join(raw, raw.c.token == p.c.token)).where(
         tuple_(p.c.real_brand, p.c.real_model, p.c.city).in_(pairs), ~excluded,
         raw.c.crawled_at >= cutoff-timedelta(days=days), raw.c.crawled_at < cutoff, p.c.created_at < cutoff)
+    if exclude_tokens:
+        if len(exclude_tokens) > 20000:
+            raise OpportunityUnavailable('MARKET_EXCLUSION_LIMIT')
+        stmt = stmt.where(p.c.token.not_in(tuple(exclude_tokens)))
     return _bounded_rows(db, stmt, MAX_LOCAL_ROWS)
 
 
@@ -258,18 +262,19 @@ def local_summary(candidate, rows, days, cutoff, asserted_release_time):
     return summary
 
 
-def read_local_market(db, candidates, run_id, cutoff, pin):
+def read_local_market(db, candidates, run_id, cutoff, pin, *, exclude_tokens=()):
     """Two bounded queries at most, in a separate read-only snapshot."""
     published = aware(pin['published_at'])
     try:
         begin_read(db)
-        first = _local_rows(db, candidates, run_id, cutoff, 7)
+        options = {'exclude_tokens': exclude_tokens} if exclude_tokens else {}
+        first = _local_rows(db, candidates, run_id, cutoff, 7, **options)
         # Close database transaction before further work? A shared snapshot
         # across the two windows is required; only bounded simple summaries here.
         result = {c['token']: local_summary(c, first, 7, cutoff, published) for c in candidates}
         small = [c for c in candidates if result[c['token']]['sample_size_after_filters'] < MIN_LOCAL]
         if small:
-            wider = _local_rows(db, small, run_id, cutoff, 30)
+            wider = _local_rows(db, small, run_id, cutoff, 30, **options)
             for c in small:
                 result[c['token']] = local_summary(c, wider, 30, cutoff, published)
         return result
@@ -281,7 +286,7 @@ def read_local_market(db, candidates, run_id, cutoff, pin):
         db.rollback()
 
 
-def read_comparable_market(db, candidates, run_id, cutoff):
+def read_comparable_market(db, candidates, run_id, cutoff, *, exclude_tokens=()):
     """One bounded SELECT for the submitted candidates' 30-day market.
 
     Caller holds the Phase 6 read snapshot. Current canonical labels are
@@ -312,6 +317,10 @@ def read_comparable_market(db, candidates, run_id, cutoff):
         p.c.created_at < cutoff, raw.c.is_processed == 1, p.c.status == 'PROCESSED_OK',
         p.c.is_valid_ad == 1, p.c.is_real_price == 1, p.c.flag_installment == 0,
         p.c.price > 0)
+    if exclude_tokens:
+        if len(exclude_tokens) > 20000:
+            raise OpportunityUnavailable('MARKET_EXCLUSION_LIMIT')
+        stmt = stmt.where(p.c.token.not_in(tuple(exclude_tokens)))
     # Bound transferred rows. A failed/overflowed read means UNKNOWN, not zero.
     try:
         with db.begin_nested():

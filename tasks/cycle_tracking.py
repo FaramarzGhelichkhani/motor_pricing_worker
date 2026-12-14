@@ -6,6 +6,7 @@ Only caller-approved migration creates the operational tables.
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
+import os
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -367,7 +368,10 @@ def _resolve_commit(db, context, raw_table, returned, stmt):
 
 def save_tracked_batch(db, context, raw_table, stmt):
     """One transaction: lock owner, INSERT Raw RETURNING, insert Membership."""
+    preparation = os.getenv("WORKER_OPPORTUNITY_PREPARATION_ENABLED", "false").strip().lower() in ("1", "true", "yes")
     if not context.valid:
+        if preparation:
+            raise TrackingAbort("CONTINUATION_REQUIRES_VALID_MEMBERSHIP")
         return _store_invalid_batch(db, context, stmt)
     try:
         _bounded(db)
@@ -390,17 +394,27 @@ def save_tracked_batch(db, context, raw_table, stmt):
     try:
         if any(row["crawled_at"] is None for row in returned):
             raise ValueError("Raw observation timestamp missing")
-        db.execute(insert(members), [
-            {"run_id": context.run_id, "token": row["token"],
-             "first_seen_at": row["crawled_at"], "processing_status": "NOT_VERIFIED"}
-            for row in returned
-        ])
+        if preparation:
+            from opportunities.continuation_recovery import insert_members
+            insert_members(db, context, returned)
+        else:
+            db.execute(insert(members), [
+                {"run_id": context.run_id, "token": row["token"],
+                 "first_seen_at": row["crawled_at"], "processing_status": "NOT_VERIFIED"}
+                for row in returned
+            ])
     except Exception:
         _rollback_or_abort(db, "MEMBERSHIP_ROLLBACK_UNKNOWN")
+        if preparation:
+            raise TrackingAbort("CONTINUATION_MEMBERSHIP_UNCONFIRMED") from None
         return _fallback(db, context, stmt)
     try:
         db.commit()
     except Exception:
+        if preparation:
+            # Do not use the legacy fallback: it cannot prove the new state.
+            _rollback_or_abort(db, "CONTINUATION_MEMBERSHIP_ROLLBACK_UNKNOWN")
+            raise TrackingAbort("CONTINUATION_MEMBERSHIP_COMMIT_UNKNOWN") from None
         return _resolve_commit(db, context, raw_table, returned, stmt)
     return len(returned)
 

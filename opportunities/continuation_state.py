@@ -139,8 +139,7 @@ def transition(state, event, now, *, reason=None, evaluation_id=None, predecesso
         changes = dict(stage='DETECTOR', status='PENDING', reason='ENRICHMENT_OK')
     elif (event == 'DETECTOR_RESULT' and state.stage == 'DETECTOR'
           or event == 'REASSESS_RESULT' and state.stage == 'RANKING'
-          and state.status == 'RETRY_WAIT' and state.evaluation_id is not None
-          and predecessor_id == state.evaluation_id):
+          and state.status in OPEN and predecessor_id == state.evaluation_id):
         # New evidence at a later evaluation cutoff may reject a prior failed
         # candidate. Preserve its predecessor and all charged attempts.
         if reason == 'SHORTLISTED':

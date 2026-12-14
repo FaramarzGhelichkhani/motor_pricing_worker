@@ -26,7 +26,13 @@ def job_crawl_and_process(tracking_ids=None):
     processing = None
     processing_active = False
     monitor = None
+    prepare_mode = os.getenv("WORKER_OPPORTUNITY_PREPARATION_ENABLED", "false").strip().lower() in ("1", "true", "yes")
     try:
+        if prepare_mode:
+            from opportunities.continuation_recovery import preflight
+            if tracking_ids is None:
+                raise RuntimeError("CONTINUATION_REQUIRES_TRACKED_RUN")
+            preflight(db)
         # 1. اجرای کرالر
         print("start to crawl")
         if tracking_ids is not None:
@@ -150,7 +156,19 @@ def job_crawl_and_process(tracking_ids=None):
             processing_active = False  # never blindly replay an uncertain finalization
             outcome = finalize_run(db, context, processing, stop_reason)
             print(f"TRACKING: processing finalized run_status={outcome['run_status']}", flush=True)
-            if (outcome['run_status'] == 'SUCCESS' and
+            if prepare_mode:
+                # Stages 5/6 preparation only: never also enter the legacy LLM path.
+                if (context.valid and outcome['run_status'] in ('SUCCESS', 'PARTIAL')
+                        and outcome['crawl_evidence_valid'] and outcome['member_count_verified']):
+                    from opportunities.continuation_cohort import prepare_cycle
+                    report, recovered_tokens = prepare_cycle(
+                        db, context, run_processing_cycle, batch_size=BATCH_SIZE,
+                        pause=lambda: time.sleep(5))
+                    attempted.update(recovered_tokens)
+                    print(f"CONTINUATION PREPARATION: status={report['status']}", flush=True)
+                else:
+                    print("CONTINUATION PREPARATION: source run unverified", flush=True)
+            elif (outcome['run_status'] == 'SUCCESS' and
                     os.getenv('OPPORTUNITY_ENABLED', 'false').strip().lower() in ('1', 'true', 'yes') and
                     os.getenv('WORKER_ENRICHMENT_ENABLED', 'false').strip().lower() in ('1', 'true', 'yes')):
                 # Shadow-only; the canonical outcome has already committed.
@@ -184,7 +202,7 @@ def job_crawl_and_process(tracking_ids=None):
                 _, backlog_seen = process_selected(
                     db, run_processing_cycle, run_id=None, batch_size=BATCH_SIZE,
                     max_batches=int(os.getenv('WORKER_BACKLOG_MAX_BATCHES', '2')),
-                    exclude=attempted,
+                    exclude=attempted, exclude_open_opportunities=prepare_mode,
                     verify=lambda: verify_backlog_owner(db, context),
                     pause=lambda: time.sleep(5))
             except Exception:

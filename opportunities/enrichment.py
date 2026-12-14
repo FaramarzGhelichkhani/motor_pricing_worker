@@ -214,6 +214,33 @@ def _load_pin(now):
     return bundle, receipt['publication_id']
 
 
+def _read_canonical_frame(db, membership_filters, cutoff):
+    """Shared exact SQL projection; only the verified membership scope varies."""
+    from core.models import ProcessedListing
+    from core.operational_models import cycle_members as members
+    p = ProcessedListing.__table__.alias('p')
+    # Optional columns are determined from the actual Worker schema, as in
+    # Update Main. label_weight is not necessarily declared in the ORM.
+    available = {c['name'] for c in inspect(db.connection()).get_columns('processed_listings')}
+    columns = canonical_columns('publish_date' in available)
+    expressions = []
+    for name in columns:
+        if name in available:
+            expressions.append(p.c[name] if name in p.c else literal_column('p.label_weight').label(name))
+        elif name == 'label_weight':
+            expressions.append(literal(1.0).label(name))
+        elif name == 'flag_installment':
+            expressions.append(literal(0).label(name))
+        else:
+            raise EnrichmentUnavailable('CANONICAL_INPUT_COLUMN_UNAVAILABLE')
+    query = select(*expressions).select_from(members.join(p, p.c.token == members.c.token)).where(
+        *membership_filters,
+        p.c.status == 'PROCESSED_OK', p.c.is_valid_ad == 1, p.c.is_real_price == 1,
+        p.c.created_at >= cutoff - timedelta(days=60), p.c.created_at <= cutoff,
+    ).order_by(members.c.token)
+    return pd.read_sql(query, db.connection())
+
+
 def _load_cohort(db, row, *, lock=False):
     from core.models import RawListing, ProcessedListing
     from core.operational_models import cycle_members as members
@@ -248,27 +275,8 @@ def _load_cohort(db, row, *, lock=False):
             for r, reg in zip(provenance, registered))):
         raise EnrichmentUnavailable('MEMBER_COHORT_UNVERIFIED')
     registered = {r.token: r.processing_status for r in registered}
-    p = ProcessedListing.__table__.alias('p')
-    # Optional columns are determined from the actual Worker schema, as in
-    # Update Main. label_weight is not necessarily declared in the ORM.
-    available = {c['name'] for c in inspect(db.connection()).get_columns('processed_listings')}
-    columns = canonical_columns('publish_date' in available)
-    expressions = []
-    for name in columns:
-        if name in available:
-            expressions.append(p.c[name] if name in p.c else literal_column('p.label_weight').label(name))
-        elif name == 'label_weight':
-            expressions.append(literal(1.0).label(name))
-        elif name == 'flag_installment':
-            expressions.append(literal(0).label(name))
-        else:
-            raise EnrichmentUnavailable('CANONICAL_INPUT_COLUMN_UNAVAILABLE')
-    query = select(*expressions).select_from(members.join(p, p.c.token == members.c.token)).where(
-        members.c.run_id == row['run_id'], members.c.processing_status == 'PROCESSED_OK',
-        p.c.status == 'PROCESSED_OK', p.c.is_valid_ad == 1, p.c.is_real_price == 1,
-        p.c.created_at >= row['finished_at'] - timedelta(days=60), p.c.created_at <= row['finished_at'],
-    ).order_by(members.c.token)
-    frame = pd.read_sql(query, db.connection())
+    frame = _read_canonical_frame(db, (members.c.run_id == row['run_id'],
+        members.c.processing_status == 'PROCESSED_OK'), row['finished_at'])
     included = set(frame['token'])
     if not included.issubset({t for t, s in registered.items() if s == 'PROCESSED_OK'}):
         raise EnrichmentUnavailable('COHORT_QUERY_MISMATCH')
