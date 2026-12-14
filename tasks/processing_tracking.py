@@ -32,6 +32,8 @@ class ProcessingMetrics:
         self.observation_failed = False
         self.returned_finalized = 0
         self.health_monitor = None
+        # Opt-in recovery callback; runs inside the canonical terminal commit.
+        self.before_terminal_commit = None
 
     def note(self, event, tokens=()):
         for token in tokens:

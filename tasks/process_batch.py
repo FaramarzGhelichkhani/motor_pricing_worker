@@ -1,5 +1,6 @@
 from collections import Counter
 from tasks.extraction_health import observe
+from tasks.cycle_tracking import TrackingAbort
 from sqlalchemy.orm import Session
 from core.models import RawListing, ProcessedListing
 from pipeline import extract_raw_cleaned_features
@@ -18,6 +19,32 @@ def _observe(metrics, event, tokens=()):
         except Exception:
             # Telemetry cannot convert a committed canonical outcome to failure.
             metrics.observation_failed = True
+
+
+class RecoveryCommitUnconfirmed(TrackingAbort):
+    """Stop the pass; a canonical/evidence transaction may have committed."""
+
+
+def _commit_terminal(db, token, metrics):
+    callback = getattr(metrics, 'before_terminal_commit', None)
+    if callback is None:
+        db.commit()
+        return
+    try:
+        # Flush actual canonical writes (including server defaults) before
+        # proving their result. Callback MUST NOT commit or roll back.
+        from tasks.cycle_tracking import _bounded
+        _bounded(db)
+        db.flush()
+        callback(db, token)
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            db.invalidate()
+        # Never route a lost ACK through the legacy Raw=-1 error handler.
+        raise RecoveryCommitUnconfirmed('RECOVERY_TERMINAL_COMMIT_UNCONFIRMED') from None
 
 
 def run_processing_cycle(db: Session, batch_size: int = 30, *, metrics=None, tokens=None):
@@ -64,7 +91,10 @@ def run_processing_cycle(db: Session, batch_size: int = 30, *, metrics=None, tok
             is_valid, reject_reason = validate_pre_conditions(features)
             if not is_valid:
                 token = raw.token
-                _save_rejected(db, token, features, reject_reason)
+                if getattr(metrics, 'before_terminal_commit', None) is None:
+                    _save_rejected(db, token, features, reject_reason)
+                else:
+                    _save_rejected(db, token, features, reject_reason, metrics=metrics)
                 rejected_count += 1
                 _observe(metrics, "local_finalized", (token,))
                 continue
@@ -79,6 +109,8 @@ def run_processing_cycle(db: Session, batch_size: int = 30, *, metrics=None, tok
                 "sys_brand": sys_brand, "sys_model": sys_model, 
                 "engine_volume": features["engine_volume"],
             })
+        except RecoveryCommitUnconfirmed:
+            raise
         except Exception as e:
             db.rollback()
             print(f"Error prepping {raw.token}: {e}")
@@ -157,9 +189,11 @@ def run_processing_cycle(db: Session, batch_size: int = 30, *, metrics=None, tok
             raw_db_obj = db.query(RawListing).filter(RawListing.token == token).first()
             raw_db_obj.is_processed = 1
             
-            db.commit() 
+            _commit_terminal(db, token, metrics)
             success_count += 1
             
+        except RecoveryCommitUnconfirmed:
+            raise
         except Exception as e:
             db.rollback() # اگر ارور داد، فقط همین تراکنش لغو می‌شود
             print(f"❌ DB Save Error on token {token}: {e}")
@@ -177,10 +211,10 @@ def run_processing_cycle(db: Session, batch_size: int = 30, *, metrics=None, tok
     print(f"Batch finalized: AI={success_count} locally_rejected={rejected_count}")
     return success_count + rejected_count
 
-def _save_rejected(db, token, f, reason):
+def _save_rejected(db, token, f, reason, *, metrics=None):
     obj = ProcessedListing(token=token, status=reason, is_valid_ad=0, **f)
     db.merge(obj)
     raw_obj = db.query(RawListing).filter(RawListing.token == token).first()
     raw_obj.is_processed = 1
-    db.commit()
+    _commit_terminal(db, token, metrics)
     

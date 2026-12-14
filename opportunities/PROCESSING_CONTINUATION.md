@@ -244,3 +244,34 @@ Rollback: disable the new flags and stop/restart the scheduler only after
 operator approval; never delete existing ledgers, member states or outbox rows.
 The real scientific equality, full regression, PostgreSQL, network-free
 integration, and forward Shadow acceptance are still required before activation.
+
+## Recovery hardening after stages 7/8
+
+Owner-approved allowance: first reservations now freeze two extra attempts.
+Only a verified successor after five previously charged base attempts may
+spend this allowance; same-evaluation retries cannot borrow it. Existing
+zero-allowance records are not silently upgraded. No reset, no extra grant
+on successor, no cross-request replay of unknown outcomes. Model, global
+quota, original expiry, Reference and response gates are unchanged.
+
+Recovery Processor now writes supplemental member-health proof inside the
+same per-token transaction as ProcessedListing and RawListing.is_processed.
+The optional before_terminal_commit callback is used by both local rejection
+and AI success paths. Callback failures roll back the entire token, and a
+failed/unknown terminal commit stops the pass rather than setting Raw=-1 or
+replaying. Source Run status and historical processing_status stay unchanged.
+A subsequent Run can reuse proof even if the previous child stopped just after
+commit. Previously lost evidence and stopped fresh-source Run reconciliation
+are not silently reconstructed. Source metrics are updated once per recovered
+terminal token; measure JSON write overhead in acceptance.
+
+Run the existing isolated runner with --postgres against only the dedicated
+loopback phase1a_test DB and limited role. New tests apply the actual 004/005
+DDL in a disposable UUID schema and exercise reservation/completion races,
+disconnect before commit, lost ACK, and atomic health rollback/commit. Real
+scientific preparation under concurrency and PostgreSQL end-to-end acceptance
+remain separate evidence gates. Do not claim PG PASS until executed.
+
+The continuation projection uses a separate SQLAlchemy Table so schema
+translation applies to PostgreSQL acceptance tests. Preflight checks the
+mapped relation's validated 005 constraint, not hardcoded public in tests.

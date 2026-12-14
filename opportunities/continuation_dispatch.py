@@ -213,7 +213,7 @@ def run_shadow(db,context,*,config,transport,sleep=time.sleep):
         ledger.begin_write(db)
         current,frozen = _locked(db,context,verified)
         marker = ledger.reserve(db,context.run_id,context.attempt_id,bindings,
-                    request,mapping,frozen,config,now_utc(),extra_attempts=0)
+                    request,mapping,frozen,config,now_utc(),extra_attempts=ledger.APPROVED_EXTRA_ATTEMPTS)
         marker.update(preparation_sha256=ref.digest(report),market_context=market,
                       report_evidence=llm.report_evidence(report,verified[2].extras,mapping))
         ledger._save(db,ledger._host(db,context.run_id,context.attempt_id),marker,now_utc())

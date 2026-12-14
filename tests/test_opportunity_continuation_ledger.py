@@ -75,6 +75,13 @@ def success(mapping):
 
 
 class ReferenceTests(TestCase):
+    def test_member_projection_honors_postgres_schema_map(self):
+        from sqlalchemy.dialects import postgresql
+        sql=str(select(M).compile(dialect=postgresql.dialect(),
+                schema_translate_map={'public':'phase1a_fixture'},render_schema_translate=True))
+        self.assertIn('FROM phase1a_fixture.worker_cycle_members',sql)
+        self.assertNotIn('public.worker_cycle_members',sql)
+
     def test_new_day_is_new_evaluation_not_retry(self):
         prior = reference()
         tomorrow = NOW+timedelta(days=1)
@@ -354,6 +361,38 @@ class LedgerTests(TestCase):
         a=self.reassess(a,later2)
         with self.assertRaisesRegex(Error,'EVALUATION_BUDGET_EXHAUSTED'):
             self.reserve(host3,[a],later2,extra=2)
+        self.db.rollback()
+
+    def test_extra_attempts_only_after_five_in_prior_evaluations(self):
+        host=self.host()
+        a=self.member(host,'a',ready())
+        marker,req,rf=self.reserve(host,[a],extra=ledger.APPROVED_EXTRA_ATTEMPTS)
+        # One failed primary call in the first evaluation.
+        self.complete(host,marker,req,rf,NOW+timedelta(seconds=10))
+        later=NOW+timedelta(hours=3)
+        host2=self.host(later)
+        a=self.reassess(a,later)
+        marker,req,rf=self.reserve(host2,[a],later)
+        for i in range(1,5):
+            marker=self.complete(host2,marker,req,rf,later+timedelta(seconds=i*10),retry=True)
+        self.assertEqual(marker['status'],'FAILED')
+        self.assertEqual([x['model'] for x in marker['attempts']],[PRIMARY]*2+[RESERVE]*2)
+        later2=later+timedelta(hours=3)
+        host3=self.host(later2)
+        a=self.reassess(a,later2)
+        self.assertEqual(ledger.remaining_models(self.db,a,CONFIG,later2),(PRIMARY,RESERVE))
+        marker,req,rf=self.reserve(host3,[a],later2)
+        self.assertEqual(marker['origins']['a']['prior_attempts'],{PRIMARY:3,RESERVE:2})
+        for i in range(1,3):
+            marker=self.complete(host3,marker,req,rf,later2+timedelta(seconds=i*10),retry=True)
+        self.assertEqual(marker['status'],'FAILED')
+        self.assertEqual(len(marker['attempts']),2)
+        later3=later2+timedelta(hours=3)
+        host4=self.host(later3)
+        a=self.reassess(a,later3)
+        self.assertEqual(ledger.remaining_models(self.db,a,CONFIG,later3),())
+        with self.assertRaisesRegex(Error,'EVALUATION_BUDGET_EXHAUSTED'):
+            self.reserve(host4,[a],later3)
         self.db.rollback()
 
     def test_budget_preselection_and_no_retry_on_invalid(self):

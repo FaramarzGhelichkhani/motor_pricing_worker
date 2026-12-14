@@ -22,9 +22,10 @@ from .continuation_reference import digest, hash_ok, stamp, validate_metadata, r
 VERSION = 'mixed-source-evaluation-v1'
 PROMPT_VERSION = 'fa-opportunity-ranking-v5.1'
 SCHEMA_VERSION = 'rank-all-score-v3'
-# No automatic grant beyond the approved 3+2 policy. A later owner-approved
-# policy can explicitly assign up to two extra attempts at FIRST reservation.
+# Owner-approved successor-only recovery allowance. Freeze it at the
+# FIRST reservation; historical zero-allowance ledgers are not upgraded.
 MAX_EXTRA_ATTEMPTS = 2
+APPROVED_EXTRA_ATTEMPTS = 2
 KNOWN_RETRYABLE = policy.ACCESS_FAILURES - {'TRANSPORT_UNKNOWN'}
 
 
@@ -160,7 +161,9 @@ def _chain(db, token, source, first, expiry, predecessor, primary, reserve, now,
             or recorded_counts != counts or (previous_extra is not None and previous_extra != extra)):
         raise Error('EVALUATION_PREDECESSOR_UNVERIFIED')
     counts = {model: count+sum(a['model'] == model for a in attempts) for model,count in counts.items()}
-    if not _within_budget(counts, primary, reserve, extra):
+    if (not _within_budget(counts, primary, reserve, extra)
+            or (sum(recorded_counts.values()) < policy.MAX_ATTEMPTS
+                and not _within_budget(counts, primary, reserve, 0))):
         raise Error('EVALUATION_PREDECESSOR_UNVERIFIED')
     return counts, extra
 
@@ -177,7 +180,11 @@ def _can_add(origins, attempts, model, config):
         counts = {m: origin['prior_attempts'][m]+sum(a['model'] == m for a in attempts)
                   for m in (primary, reserve)}
         counts[model] += 1
-        if not _within_budget(counts, primary, reserve, origin['extra_attempts']):
+        # No model may borrow from the extra allowance in the evaluation
+        # that consumes the fifth base attempt. Only a verified successor
+        # with five previously charged attempts may spend the allowance.
+        allowance = origin['extra_attempts'] if sum(origin['prior_attempts'].values()) >= policy.MAX_ATTEMPTS else 0
+        if not _within_budget(counts, primary, reserve, allowance):
             return False
     return True
 

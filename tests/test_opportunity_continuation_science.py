@@ -70,7 +70,8 @@ class RecoveryDBTests(unittest.TestCase):
                 db.execute(insert(ProcessedListing).values(token=token,created_at=datetime.now(timezone.utc),
                     status='PROCESSED_OK',is_valid_ad=1,is_real_price=1))
                 db.execute(update(RawListing).where(RawListing.token==token).values(is_processed=1))
-                db.commit()
+                from tasks.process_batch import _commit_terminal
+                _commit_terminal(db,token,metrics)
                 metrics.note('ai_finalized',(token,))
             return len(tokens)
         original_metrics = self.row(old[0])['metrics']['processing']

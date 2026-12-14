@@ -114,6 +114,7 @@ class ShadowDispatchTests(TestCase):
             current = self.marker(self.origin)
             self.assertEqual(current['status'],'REQUEST_RESERVED')
             self.assertEqual(current['model'],model)
+            self.assertEqual(current['origins']['a']['extra_attempts'],2)
             self.assertEqual(request,self.request)
             seen.append(model)
             return llm.Reply('UNAVAILABLE')

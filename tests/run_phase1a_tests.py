@@ -97,6 +97,7 @@ def main():
         "opportunities/continuation_recovery.py", "opportunities/continuation_cohort.py",
         "opportunities/continuation_dispatch.py", "tests/test_opportunity_continuation_dispatch.py",
         "tests/test_opportunity_eight_slots.py",
+        "tests/test_opportunity_continuation_postgres.py",
         "tests/test_opportunity_continuation_prepare.py", "tests/test_opportunity_continuation_science.py",
         "opportunities/detector.py", "opportunities/market.py", "opportunities/runner.py",
         "tests/test_opportunity_detector.py", "tests/test_opportunity_market.py",

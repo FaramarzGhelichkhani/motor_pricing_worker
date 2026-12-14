@@ -6,7 +6,6 @@ appended to the source Run, not fabricated from a processed flag after a crash.
 """
 from datetime import datetime, timezone
 import os
-from collections import defaultdict
 from uuid import UUID
 from sqlalchemy import select, update, func, insert, text
 from core.operational_models import cycle_runs as runs
@@ -54,9 +53,17 @@ def preflight(db):
     try:
         db.execute(select(M).limit(0))
         if db.get_bind().dialect.name == 'postgresql':
+            connection = db.connection()
+            mapping = connection.get_execution_options().get('schema_translate_map') or {}
+            schema = mapping.get(M.schema, M.schema)
+            preparer = connection.dialect.identifier_preparer
+            relation = preparer.quote(M.name)
+            if schema is not None:
+                relation = preparer.quote_schema(schema) + '.' + relation
             migrated = db.execute(text("SELECT 1 FROM pg_constraint WHERE "
-                "conrelid = 'public.worker_cycle_members'::regclass AND "
-                "conname = 'ck_worker_member_opportunity_state_v2' AND convalidated")).scalar_one_or_none()
+                "conrelid = to_regclass(:relation) AND "
+                "conname = 'ck_worker_member_opportunity_state_v2' AND convalidated"),
+                {'relation': relation}).scalar_one_or_none()
             if migrated != 1:
                 raise Error('CONTINUATION_MIGRATION_005_REQUIRED')
     finally:
@@ -207,12 +214,74 @@ def expire_open(db, now, *, limit=MAX_MEMBERS):
             opportunity_updated_at=now, opportunity_revision=M.c.opportunity_revision+1))
 
 
+def atomic_member_evidence(db, context, metrics, token, expected, batch_tokens):
+    """Append proof in the SAME transaction as Raw and Processed writes.
+
+    A source Run is historical; only supplemental evidence is changed.
+    No begin_write/commit/rollback here: those would split the transaction.
+    """
+    from tasks.cycle_tracking import _validate_run_row
+    if not db.in_transaction() or token not in expected or token not in batch_tokens:
+        raise Error('RECOVERY_MEMBER_NOT_SELECTED')
+    host = db.execute(select(runs).where(runs.c.run_id == context.run_id,
+        runs.c.attempt_id == context.attempt_id).with_for_update()).mappings().one_or_none()
+    if (host is None or not context.valid or _validate_run_row(db,host) != context.scheduled_slot
+            or host['trigger_type'] != context.trigger_type
+            or host['schedule_version'] != context.schedule_version
+            or host['run_status'] not in ('SUCCESS','PARTIAL')
+            or host['finished_at'] is None or host['tracking_integrity'] != 'VALID'
+            or host['evaluation_status'] != 'BLOCKED'):
+        raise Error('RECOVERY_HOST_CHANGED')
+    marker = host['metrics'].get(RECOVERY_FIELD)
+    if (not isinstance(marker,dict) or marker.get('status') != 'STARTED'
+            or marker.get('attempt_id') != str(context.attempt_id)
+            or token not in marker.get('old_tokens',())):
+        raise Error('RECOVERY_HOST_CHANGED')
+    member = db.execute(select(M).where(M.c.token==token).with_for_update()).mappings().one()
+    source_id,state = expected[token]
+    if (member['run_id'] != source_id or source_id == context.run_id
+            or read_state(db,member) != state or member['processing_status'] != 'PENDING'
+            or state.stage != 'PROCESSING' or state.status not in OPEN):
+        raise Error('RECOVERY_MEMBER_CHANGED')
+    sources = source_rows(db,host,[member],lock=True)
+    if source_id not in sources:
+        raise Error('RECOVERY_SOURCE_UNVERIFIED')
+    canonical,outcome = canonical_rows(db,[token])[token]
+    monitor = metrics.health_monitor
+    if outcome not in TERMINAL or monitor is None or metrics.observation_failed:
+        raise Error('RECOVERY_CANONICAL_EVIDENCE_UNVERIFIED')
+    # Preserve the existing batch health assessment over observed extraction
+    # signals; other tokens' terminal outcomes are not needed for that rate.
+    report = monitor.report({t:outcome if t==token else 'PENDING' for t in batch_tokens},
+                            None,natural=False,collector_complete=True,evidence_valid=True)
+    evidence = report['member_evidence'].get(token)
+    now = datetime.now(timezone.utc)
+    if (report['collection_complete'] is not True or report['cohort_evidence_valid'] is not True
+            or not isinstance(evidence,dict) or evidence.get('outcome') != outcome
+            or not state.first_seen_at <= datetime.fromisoformat(evidence['last_at']) <= now
+            or _stamp(db,canonical['created_at']) > now):
+        raise Error('RECOVERY_HEALTH_EVIDENCE_UNVERIFIED')
+    row = sources[source_id]
+    old = row['metrics'].get(EVIDENCE,{})
+    if not isinstance(old,dict) or token in old:
+        raise Error('RECOVERY_EVIDENCE_ALREADY_RECORDED')
+    proof = dict(outcome=outcome,member_evidence=evidence,
+        created_at=_stamp(db,canonical['created_at']).isoformat(),observed_at=now.isoformat(),
+        recovery_run_id=str(context.run_id),collection_complete=True,
+        severity=report['assessment']['severity'],atomic_terminal_commit=True)
+    changed = db.execute(update(runs).where(runs.c.run_id==source_id,
+        runs.c.attempt_id==row['attempt_id']).values(metrics=dict(row['metrics'],
+            **{EVIDENCE:dict(old,**{token:proof})}),updated_at=now))
+    if changed.rowcount != 1:
+        raise Error('RECOVERY_SOURCE_CHANGED')
+
+
 def recover_pending(db, context, processor, *, batch_size, max_batches, pause=None):
     """Process at most max_batches of older, verified, still-pending members.
 
     Caller owns the existing single worker. Recheck before each batch. No DB
-    transaction across the processor/HTTP. A crash before health persistence
-    cannot turn an already committed raw flag into authorization to evaluate.
+    transaction across the processor/HTTP. Terminal canonical writes and
+    their supplemental health proof commit together, one token at a time.
     """
     from tasks.processing_tracking import ProcessingMetrics
     from tasks.extraction_health import HealthMonitor
@@ -260,48 +329,30 @@ def recover_pending(db, context, processor, *, batch_size, max_batches, pause=No
             continue
         verify_backlog_owner(db, context)
         metrics = ProcessingMetrics()
-        monitor = metrics.health_monitor = HealthMonitor()
-        processor(db, batch_size=batch_size, metrics=metrics, tokens=tokens)
+        metrics.health_monitor = HealthMonitor()
+        expected = {r['token']:(r['run_id'],read_state(db,r)) for r in selected if r['token'] in tokens}
+        metrics.before_terminal_commit = lambda session,token: atomic_member_evidence(
+            session,context,metrics,token,expected,tuple(tokens))
+        # The canonical processor invokes the callback before EVERY successful
+        # terminal commit. A commit error stops this pass, with no second write
+        # or automatic retry based on an uncertain result.
+        processor(db,batch_size=batch_size,metrics=metrics,tokens=tokens)
         db.rollback()
-        ledger.begin_write(db)
-        host = ledger._host(db, context.run_id, context.attempt_id)
-        fresh = list(db.execute(select(M).where(M.c.token.in_(tokens)).order_by(M.c.token)
-                                .with_for_update()).mappings())
-        initial = {r['token']: read_state(db, r) for r in selected}
-        if len(fresh) != len(tokens) or any(read_state(db, r) != initial[r['token']] for r in fresh):
-            raise Error('RECOVERY_MEMBER_CHANGED')
-        sources = source_rows(db, host, fresh, lock=True)
-        canonical = canonical_rows(db, tokens, lock=True)
-        outcomes = {t: canonical[t][1] for t in tokens}
-        report = monitor.report(outcomes, None, natural=False,
-            collector_complete=not metrics.observation_failed, evidence_valid=True)
-        now = datetime.now(timezone.utc)
-        by_source = defaultdict(dict)
-        for r in fresh:
-            token, rid, state = r['token'], r['run_id'], initial[r['token']]
-            row, outcome = canonical[token]
-            if rid not in sources or outcome not in TERMINAL or not _health_ok(report):
+        # Read-only contract check; never manufacture proof after the fact.
+        canonical = canonical_rows(db,tokens)
+        for token in tokens:
+            row,outcome = canonical[token]
+            if outcome not in TERMINAL:
                 continue
-            ack = 'local_finalized' if outcome == 'LOCAL_REJECTED' else 'ai_finalized'
-            evidence = report['member_evidence'].get(token)
-            if (token not in metrics.tokens[ack] or token in metrics.tokens['db_failed']
-                    or not isinstance(evidence, dict) or evidence.get('outcome') != outcome):
-                continue
-            by_source[rid][token] = dict(outcome=outcome, member_evidence=evidence,
-                created_at=_stamp(db, row['created_at']).isoformat(), observed_at=now.isoformat(),
-                recovery_run_id=str(context.run_id), collection_complete=True,
-                severity=report['assessment']['severity'])
-        for rid, proof in by_source.items():
-            row = sources[rid]
-            old = row['metrics'].get(EVIDENCE, {})
-            if not isinstance(old, dict) or set(old)&set(proof):
-                raise Error('RECOVERY_EVIDENCE_ALREADY_RECORDED')
-            changed = db.execute(update(runs).where(runs.c.run_id == rid,
-                runs.c.attempt_id == row['attempt_id']).values(metrics=dict(row['metrics'],
-                    **{EVIDENCE: dict(old, **proof)}), updated_at=now))
-            if changed.rowcount != 1:
-                raise Error('RECOVERY_SOURCE_CHANGED')
-        db.commit()  # uncertain commit: caller stops, never replay the batch
+            member = db.execute(select(M).where(M.c.token==token)).mappings().one()
+            source = db.execute(select(runs).where(runs.c.run_id==member['run_id'])).mappings().one()
+            proof = source['metrics'].get(EVIDENCE,{}).get(token)
+            if (not isinstance(proof,dict) or proof.get('atomic_terminal_commit') is not True
+                    or proof.get('recovery_run_id') != str(context.run_id) or proof.get('outcome') != outcome
+                    or proof.get('created_at') != _stamp(db,row['created_at']).isoformat()):
+                db.rollback()
+                raise Error('RECOVERY_ATOMIC_PROOF_MISSING')
+        db.rollback()
         if pause:
             pause()
     return old_tokens, attempted

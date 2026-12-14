@@ -5,18 +5,20 @@ must keep working before migration and with continuation disabled. No commits,
 DDL or automatic backfill here; one owning transaction per state transition.
 """
 from datetime import timezone
-from sqlalchemy import DateTime, Integer, String, Uuid, column, select, table, update
+from sqlalchemy import Column, DateTime, Integer, MetaData, String, Table, Uuid, select, update
 from .continuation_state import MemberState, OPEN, ContinuationUnavailable, aware, transition, new_member, review_ttl_minutes
 
-M = table('worker_cycle_members',
-          column('run_id', Uuid()), column('token', String),
-          column('first_seen_at', DateTime(timezone=True)),
-          column('processing_status', String),
-          column('opportunity_expires_at', DateTime(timezone=True)),
-          column('opportunity_updated_at', DateTime(timezone=True)),
-          column('opportunity_stage', String), column('opportunity_status', String),
-          column('opportunity_reason', String), column('opportunity_revision', Integer),
-          column('opportunity_evaluation_id', Uuid()), schema='public')
+# A separate Table (not TableClause) preserves the legacy projection while
+# honoring SQLAlchemy's schema_translate_map in isolated PG test schemas.
+M = Table('worker_cycle_members', MetaData(schema='public'),
+          Column('run_id', Uuid()), Column('token', String),
+          Column('first_seen_at', DateTime(timezone=True)),
+          Column('processing_status', String),
+          Column('opportunity_expires_at', DateTime(timezone=True)),
+          Column('opportunity_updated_at', DateTime(timezone=True)),
+          Column('opportunity_stage', String), Column('opportunity_status', String),
+          Column('opportunity_reason', String), Column('opportunity_revision', Integer),
+          Column('opportunity_evaluation_id', Uuid()))
 FIELDS = {'expires_at': 'opportunity_expires_at', 'updated_at': 'opportunity_updated_at',
           'stage': 'opportunity_stage', 'status': 'opportunity_status',
           'reason': 'opportunity_reason', 'revision': 'opportunity_revision',

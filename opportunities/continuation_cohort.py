@@ -197,7 +197,8 @@ def compute(db, host, snapshot, now):
             if state.stage == 'RANKING':
                 from uuid import UUID
                 try:
-                    models = ledger.remaining_models(db, ledger.Binding(UUID(snapshot.origins[t]), t, state, proof), config, now)
+                    models = ledger.remaining_models(db, ledger.Binding(UUID(snapshot.origins[t]), t, state, proof),
+                                                     config, now, extra_attempts=ledger.APPROVED_EXTRA_ATTEMPTS)
                 except Error:
                     models = ()
             if not models:
