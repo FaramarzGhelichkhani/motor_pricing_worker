@@ -20,8 +20,13 @@ def _observe(metrics, event, tokens=()):
             metrics.observation_failed = True
 
 
-def run_processing_cycle(db: Session, batch_size: int = 30, *, metrics=None):
-    raw_ads = db.query(RawListing).filter(RawListing.is_processed == 0).order_by(RawListing.crawled_at, RawListing.token).limit(batch_size).all()
+def run_processing_cycle(db: Session, batch_size: int = 30, *, metrics=None, tokens=None):
+    query = db.query(RawListing).filter(RawListing.is_processed == 0)
+    if tokens is not None:
+        if len(tokens) > batch_size or len(set(tokens)) != len(tokens):
+            raise ValueError("INVALID_PROCESSING_SELECTION")
+        query = query.filter(RawListing.token.in_(tokens))
+    raw_ads = query.order_by(RawListing.crawled_at, RawListing.token).limit(batch_size).all()
     if not raw_ads: return 0
     _observe(metrics, "selected", (raw.token for raw in raw_ads))
 

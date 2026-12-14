@@ -477,12 +477,12 @@ class ProcessingCases:
             "pagination": {"data": {"page": 2}}}
         http.get.return_value.status_code = 200
         http.get.return_value.json.return_value = fixture()
-        with patch.dict(os.environ, {"WORKER_PROCESSING_TRACKING_ENABLED": "true"}), patch(
+        with patch.dict(os.environ, {"WORKER_PROCESSING_TRACKING_ENABLED": "true", "WORKER_FRESH_FIRST_ENABLED": "true"}), patch(
                 "core.config.TARGET_PAGE", 1), patch("core.database.get_db", return_value=iter([self.db])), patch(
                 "pipeline._00_crawler.get_crawler_session", return_value=http), patch("main.time.sleep"), patch(
                 "tasks.process_batch.run_processing_cycle", return_value=0) as processor:
             main.job_crawl_and_process((ctx.run_id, ctx.attempt_id))
-        self.assertEqual(processor.call_count, 5)
+        self.assertEqual(processor.call_count, 1)  # poison member is attempted once per bounded pass
         self.assertEqual((http.post.call_count, http.get.call_count), (1, 1))
         run, outcomes = self.read(ctx)
         self.assertEqual(run["run_status"], "PARTIAL")

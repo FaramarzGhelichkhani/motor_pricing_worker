@@ -37,6 +37,7 @@ def isolated_environment(inherited, postgres=False):
         "PROXY_URL": "",
         "WORKER_RUN_TRACKING_ENABLED": "false",
         "WORKER_PROCESSING_TRACKING_ENABLED": "false",
+        "WORKER_FRESH_FIRST_ENABLED": "false",
         "DIVAR_HEALTH_MONITORING_ENABLED": "false",
         "WORKER_REFERENCE_EXPORT_ENABLED": "false",
         "WORKER_ENRICHMENT_ENABLED": "false",
@@ -78,7 +79,7 @@ def main():
     for relative in (
         "main.py", "core/crawl_schedule.py", "core/operational_models.py",
         "pipeline/_00_crawler.py", "tasks/cycle_tracking.py", "tasks/process_batch.py",
-        "tasks/processing_tracking.py", "tests/test_worker_run_tracking.py",
+        "tasks/processing_tracking.py", "tasks/processing_selection.py", "tests/test_opportunity_processing_selection.py", "tests/test_worker_run_tracking.py",
         "tests/test_worker_processing_tracking.py", "tests/run_phase1a_tests.py",
         "tasks/extraction_health.py", "tests/test_extraction_health.py",
         "tests/test_extraction_health_integration.py",

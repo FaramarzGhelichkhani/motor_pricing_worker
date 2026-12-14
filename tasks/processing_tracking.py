@@ -19,7 +19,7 @@ from tasks.cycle_tracking import (
 
 LOCAL_REJECTIONS = frozenset(("INVALID_TITLE_SPAM", "INVALID_PRICE_RANGE", "INVALID_OLD_YEAR"))
 TERMINAL = frozenset(("LOCAL_REJECTED", "INVALID_AD", "QUARANTINE", "PROCESSED_OK"))
-NORMAL_STOPS = frozenset(("QUEUE_EMPTY", "NO_PROGRESS"))
+NORMAL_STOPS = frozenset(("QUEUE_EMPTY", "NO_PROGRESS", "MEMBERS_COMPLETE"))
 EVENTS = ("selected", "local_finalized", "ai_submitted", "ai_returned", "ai_finalized",
           "db_failed", "prep_failed", "ai_empty_response")
 

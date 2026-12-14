@@ -90,45 +90,59 @@ def job_crawl_and_process(tracking_ids=None):
         
         print("🧠 Crawler finished. Starting AI Processor immediately...")
 
-        total_processed = 0
-        consecutive_no_progress = 0 # Batches without finalized listings
+        fresh_first = processing is not None and enabled("WORKER_FRESH_FIRST_ENABLED")
+        if fresh_first:
+            # Canonical membership, not the global backlog, defines this pass.
+            from tasks.processing_selection import process_selected
+            limit = int(os.getenv('WORKER_CURRENT_MAX_BATCHES', '1000'))
+            finalized, attempted = process_selected(
+                db, run_processing_cycle, run_id=context.run_id,
+                batch_size=BATCH_SIZE, max_batches=limit, metrics=processing,
+                verify=lambda: verify_processing_attempt(db, context),
+                pause=lambda: time.sleep(5))
+            processing.returned_finalized += finalized
+            from tasks.processing_selection import pending_tokens
+            stop_reason = "NO_PROGRESS" if pending_tokens(db, run_id=context.run_id, limit=1) else "MEMBERS_COMPLETE"
+        else:
+            total_processed = 0
+            consecutive_no_progress = 0 # Batches without finalized listings
         
-        stop_reason = "QUEUE_EMPTY"
-        while True:
-            pending_count = db.query(RawListing).filter(RawListing.is_processed == 0).count()
-            if pending_count == 0:
-                print("🏁 No more raw listings left. Processing queue is completely empty!")
-                break
-                
-            print(f"⏳ Remaining raw listings to process: {pending_count}")
-            
-            if processing is not None:
-                verify_processing_attempt(db, context)
-                processed_in_batch = run_processing_cycle(db, batch_size=BATCH_SIZE, metrics=processing)
-                processing.returned_finalized += processed_in_batch
-            else:
-                if context is not None:
-                    verify_processing_owner(db, context)
-                processed_in_batch = run_processing_cycle(db, batch_size=BATCH_SIZE)
-            
-            if processed_in_batch == 0:
-                # No progress may mean preparation, API, or database failure.
-                consecutive_no_progress += 1
-                print(f"⚠️ No processing progress (Attempt {consecutive_no_progress}/5). Retrying in 15s...")
-                time.sleep(15)
-                
-                # Stop after five consecutive batches without progress.
-                if consecutive_no_progress >= 5:
-                    print("🚨 Too many batches without progress. Aborting processing shift.")
-                    stop_reason = "NO_PROGRESS"
+            stop_reason = "QUEUE_EMPTY"
+            while True:
+                pending_count = db.query(RawListing).filter(RawListing.is_processed == 0).count()
+                if pending_count == 0:
+                    print("🏁 No more raw listings left. Processing queue is completely empty!")
                     break
-                continue # رفتن به ابتدای حلقه (تلاش مجدد)
                 
-            consecutive_no_progress = 0
-            total_processed += processed_in_batch
-            print(f"📦 Batch done. Total finalized this shift: {total_processed}")
+                print(f"⏳ Remaining raw listings to process: {pending_count}")
             
-            time.sleep(5) # استراحت طبیعی برای جلوگیری از Rate Limit
+                if processing is not None:
+                    verify_processing_attempt(db, context)
+                    processed_in_batch = run_processing_cycle(db, batch_size=BATCH_SIZE, metrics=processing)
+                    processing.returned_finalized += processed_in_batch
+                else:
+                    if context is not None:
+                        verify_processing_owner(db, context)
+                    processed_in_batch = run_processing_cycle(db, batch_size=BATCH_SIZE)
+            
+                if processed_in_batch == 0:
+                    # No progress may mean preparation, API, or database failure.
+                    consecutive_no_progress += 1
+                    print(f"⚠️ No processing progress (Attempt {consecutive_no_progress}/5). Retrying in 15s...")
+                    time.sleep(15)
+                
+                    # Stop after five consecutive batches without progress.
+                    if consecutive_no_progress >= 5:
+                        print("🚨 Too many batches without progress. Aborting processing shift.")
+                        stop_reason = "NO_PROGRESS"
+                        break
+                    continue # رفتن به ابتدای حلقه (تلاش مجدد)
+                
+                consecutive_no_progress = 0
+                total_processed += processed_in_batch
+                print(f"📦 Batch done. Total finalized this shift: {total_processed}")
+            
+                time.sleep(5) # استراحت طبیعی برای جلوگیری از Rate Limit
         if monitor is not None:
             observe(monitor, "end_stage", "processing")
         if processing_active:
@@ -162,6 +176,19 @@ def job_crawl_and_process(tracking_ids=None):
                         except Exception:
                             pass
                     print("ENRICHMENT SHADOW: unavailable; canonical outcome unchanged", flush=True)
+        if fresh_first:
+            # Failure here cannot re-finalize or alter the completed source Run.
+            try:
+                from tasks.processing_selection import process_selected, verify_backlog_owner
+                _, backlog_seen = process_selected(
+                    db, run_processing_cycle, run_id=None, batch_size=BATCH_SIZE,
+                    max_batches=int(os.getenv('WORKER_BACKLOG_MAX_BATCHES', '2')),
+                    exclude=attempted,
+                    verify=lambda: verify_backlog_owner(db, context),
+                    pause=lambda: time.sleep(5))
+            except Exception:
+                db.rollback()
+                print('BACKLOG: bounded pass unavailable; source outcome unchanged', flush=True)
     except Exception as e:
         if monitor is not None:
             observe(monitor, "end_stage", "processing")
