@@ -1,10 +1,14 @@
-# Processing continuation — implementation status
+# Processing continuation — implementation status (stages 2–4 draft)
 
-This commit contains only the fresh-member priority prerequisite. The complete
-24-hour cross-run opportunity recovery design is NOT implemented or approved.
-Leave WORKER_FRESH_FIRST_ENABLED=false until the remaining recovery work lands.
+Base: `9d932a6a56a4458776d6d90fca9ba635d8859edc`. This patch prepares the
+member-state, mixed-source ledger and Reference renewal contracts. The full
+24-hour cross-run pipeline is NOT enabled or integrated. Keep
+`WORKER_FRESH_FIRST_ENABLED=false` until the later integration gates pass.
+The patch fixes the missing-variable default to false.
 
-When enabled with processing tracking, main processes the current membership
+## Existing fresh-first prerequisite
+
+When enabled with processing tracking, main processes current membership
 before finalization and opportunity analysis. WORKER_CURRENT_MAX_BATCHES bounds
 that pass (default 1000, range 0..1000). Each token is attempted once per pass so
 poison rows cannot repeatedly occupy the first batch. Existing scientific code
@@ -12,10 +16,119 @@ and the processor integer return contract are unchanged. Existing pacing remains
 After opportunity analysis, WORKER_BACKLOG_MAX_BATCHES (default 2, range 0..1000)
 limits the general backlog pass by batch count only. Tokens already attempted
 in the fresh pass are excluded. Background failure cannot re-finalize the run.
-The existing single active scheduler/processor requirement still applies.
+No separate recovery job/process, new schedule or processing time budget.
 
-Pending work: member-level opportunity state, stable 24-hour expiry, mixed-source
-evaluation ledger, reference renewal, durable bounded recovery across scheduled
-cycles, quota integration, partial-member scientific parity, unknown-outcome
-handling and recovery delivery deduplication. No new schedules or live delivery
-permission are introduced by this prerequisite.
+## Stage 2 — member state and review deadline
+
+- `continuation_state.py`: independent state, fixed expiry from original
+  first observation, explicit stage/reason, irreversible final and unknown
+  outcomes. `OPPORTUNITY_REVIEW_TTL_MINUTES` defaults to 1440 for new state;
+  accepted range 1..10080 (proposed seven-day bound). Changes do not reset expiry.
+- `continuation_members.py`: `registration_values()` for atomic NEW membership
+  insertion in the future caller; `eligible_members()` for bounded metadata;
+  `advance()` for non-provider CAS transitions. Ranking reservation/result
+  transitions are private to the atomic ledger. No automatic legacy backfill.
+- Draft migration 004 adds nullable fields/index to `worker_cycle_members`.
+  Existing rows remain NULL. The legacy ORM is unchanged. Do NOT apply this
+  migration before separate approval and PostgreSQL migration/lock tests.
+- Reassessment after a known failure can give a new detector decision while
+  retaining the predecessor evaluation ID and original expiry. Missing price
+  reference can wait; final rejection, Top-30 exclusion, valid/unknown decisions
+  do not reopen. Expired opportunities may still enter normal processing.
+- **No caller currently initializes these fields in production.** New-member
+  registration and verified reconciliation of historical rows are integration
+  tasks; never enable a new writer alongside the legacy pipeline blindly.
+- Review TTL is not delivery TTL. Legacy 180-minute preview/outbox rules and
+  existing Run freshness are unchanged. Explicitly approve their coordination
+  before attaching the new delivery path; do not silently extend notifications.
+
+## Stage 3 — mixed-source evaluation ledger and shared quota
+
+`continuation_ledger.py` stores one immutable evaluation per current host Run
+in `worker_cycle_runs.metrics.llm_reranking`, with the existing version and
+reservation format. No extra Queue, Batch or Evaluation table. A member's
+`opportunity_evaluation_id` points to that host Run UUID; `request_id` is the
+separate provider-attempt reservation identity. The member's original `run_id`
+never changes. Origins record original times, source Run, evidence hash,
+revision and predecessor. The actual request is not persisted; its canonical
+hash and candidate mapping are persisted. A new host must not already have a
+legacy or continuation LLM record. A future dispatcher must choose one path,
+not evaluate both paths in the same Run.
+
+- `begin_write()` shares advisory lock 730046; `reserve()` uses the existing
+  V5.1 request contract and reserves all members plus the first attempt in one
+  transaction. `complete_reply()` calls the unchanged `reranker.assess` and
+  atomically completes the attempt/result or reserves the next attempt.
+  These primitives never commit or dispatch. The caller must commit once and
+  confirm ownership, immutable scientific evidence, TTL and provider day
+  before external dispatch. No transaction across HTTP/sleep. A rediscovered
+  reservation is not a dispatch ticket. `mark_unknown()` is explicit stopped-
+  owner reconciliation, never an automatic retry.
+- Previous attempts are derived from predecessor records and cross-checked
+  against saved counts. Each attempted batch charges every member. A prior
+  valid or unknown result cannot authorize a successor. `remaining_models()`
+  is a preselection hint to avoid including an exhausted member; actual
+  reservation repeats the checks. The integration must filter ineligible
+  members before the shared Top-30 and ensure a common available model.
+- Each evaluation keeps the 3+2 policy. Default cumulative budget per member
+  is three primary and two reserve attempts across evaluations. An explicit
+  **draft** `extra_attempts=0..2` can be set only at a member's first reservation;
+  default zero; no automatic recovery quota increase or reset. Nonzero allowance
+  requires separate owner approval. With zero, a fully exhausted member
+  cannot make a new request. An early known failure may use remaining capacity
+  next cycle. Timeout does not guarantee external non-execution; all attempts
+  are charged. Unknown crash/commit outcome never grants a successor.
+- `provider_budget.py` is the common RPD/RPM/input-TPM reader; the legacy
+  `llm_tracking._quota()` delegates to it. Same local caps, Pacific day, legacy
+  ledger compatibility and conservative byte bound. It also scans recently
+  updated host rows so long cycles are counted; keeps the 128-row fail-closed
+  limit. A pending completion must match exactly one existing reservation.
+  No provider quota API. External account usage remains unknown.
+- No valid-result replay, live permission, notification reservation or delivery.
+  Final results are terminal. Raw ad descriptions, raw responses and API keys
+  are not persisted by these new primitives. The future driver must preserve
+  fixed provider diagnostics, elapsed time, and all existing pre-dispatch guards.
+
+## Stage 4 — new Reference versus retry
+
+`continuation_reference.load_current()` uses the existing signed Reference
+loader, explicitly pinned Release parser and fingerprint-checked Worker market
+SQL reader. A NEW evaluation uses the **current host operational day**, not the
+source Run day; the evaluation cutoff must not precede the host start. No
+latest-file discovery, automatic price publication or stale fallback. Reference
+creation and Release publication must be no later than the new evaluation
+cutoff; age, year, receipt, source commit, quality flags, exact-key fingerprints
+and global release date retain the existing checks. `00:00` retains the current
+operational-day rule; schedule version changes are a later stage.
+
+The immutable stamp stores Reference version/checksum/source/cutoff, Release
+identity/pin hash/date, scope hashes, price/history evidence hash and deadlines.
+`reload_frozen()` must reproduce the same stamp for an already reserved request;
+any changed Reference, Release or price evidence blocks that request's retry or
+acceptance. A known failed evaluation may have a NEW successor on a later Run
+with a different valid stamp and rebuilt scientific evidence; original expiry
+and attempt history stay unchanged. No refresh of an old accepted decision.
+The read-only market transaction is closed before the caller's write phase.
+
+## Acceptance and remaining integration
+
+The isolated state/ledger/reference metadata tests use synthetic SQLite with
+an additive-column projection and synthetic assessed results. Integration tests
+also exercise the actual request builder/Validator, legacy quota entry point
+and market SQL reader; the signed bundle loader is mocked in the latter test,
+with existing signed-reference tests still required. Run full isolated suite
+and separately approved disposable PostgreSQL tests before activation.
+
+Remaining: verified historical member reconciliation; bounded recovery in the
+same crawl cycle; durable health evidence for partial members; canonical SQL,
+null, dtype, order and actual scientific function parity on mixed cohorts;
+locked recheck of all inputs before dispatch and result acceptance; one shared
+Top-30, Top-15 and daily Outbox budget; notification expiry coordination;
+crash/commit-ambiguity and PG migration/concurrency gates; eight-slot schedule
+and reporting. Preserve all prior Run outcomes, no fake SUCCESS or health.
+
+Rollback before integration: do not apply 004; the existing flow stays in place.
+If 004 is later applied, disable future continuation without dropping populated
+columns or rewriting historical evidence. After any new mixed-source ledger is
+used, reverting to the old start-time-only quota reader needs a separate review:
+it can miss reservations in long host cycles. No production migration/deploy.

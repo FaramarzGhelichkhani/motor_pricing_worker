@@ -488,6 +488,25 @@ class ProcessingCases:
         self.assertEqual(run["run_status"], "PARTIAL")
         self.assertEqual(outcomes, {"x": "PENDING"})
 
+    def test_main_fresh_first_is_opt_in_when_unset(self):
+        ctx = tracking.create_run(self.db)
+        http = Mock()
+        http.post.return_value.json.return_value = {
+            "list_widgets": [{"widget_type": "POST_ROW", "data": {"token": "x"}}],
+            "pagination": {"data": {"page": 2}}}
+        http.get.return_value.status_code = 200
+        http.get.return_value.json.return_value = fixture()
+        with patch.dict(os.environ, {"WORKER_PROCESSING_TRACKING_ENABLED": "true"}), patch(
+                "core.config.TARGET_PAGE", 1), patch("core.database.get_db", return_value=iter([self.db])), patch(
+                "pipeline._00_crawler.get_crawler_session", return_value=http), patch("main.time.sleep"), patch(
+                "tasks.process_batch.run_processing_cycle", return_value=0) as processor:
+            os.environ.pop("WORKER_FRESH_FIRST_ENABLED", None)
+            main.job_crawl_and_process((ctx.run_id, ctx.attempt_id))
+        self.assertEqual(processor.call_count, 5)  # legacy bounded no-progress behavior
+        run, outcomes = self.read(ctx)
+        self.assertEqual(run["run_status"], "PARTIAL")
+        self.assertEqual(outcomes, {"x": "PENDING"})
+
     def test_main_stale_processing_owner_stops_before_batch(self):
         ctx = tracking.create_run(self.db)
         http = Mock()

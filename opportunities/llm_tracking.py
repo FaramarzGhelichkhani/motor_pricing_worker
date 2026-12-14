@@ -116,91 +116,14 @@ def _begin_write(db):
 
 
 def _quota(db, config, now, size, *, pending_completion=None):
-    """Count our durable reservations; Google is authoritative for external use.
-
-    No quota API calls or extra service. Unknown attempts count in full.
-    The input byte bound is an approximation, not an actual provider tokenizer.
-    """
-    from core.operational_models import cycle_runs as runs
-    day = now.astimezone(PACIFIC).date()
-    midnight = datetime.combine(day, clock_time.min, tzinfo=PACIFIC).astimezone(timezone.utc)
-    minute = now-timedelta(seconds=60)
-    metrics = runs.c.metrics
-    if db.get_bind().dialect.name == 'postgresql':
-        root_kind, kind = func.jsonb_typeof(metrics), func.jsonb_typeof(metrics[FIELD])
-    else:
-        root_kind, kind = func.json_type(metrics), func.json_type(metrics, '$.' + FIELD)
-    records = db.execute(select(root_kind, kind, metrics[FIELD].as_json()).where(
-        runs.c.started_at >= min(midnight, minute)-timedelta(minutes=180)).limit(MAX_DAY_ROWS+1)).all()
-    if len(records) > MAX_DAY_ROWS:
-        raise llm.RerankUnavailable('QUOTA_SCAN_LIMIT')
-    counts = {model: dict(day=0, minute=0, bytes=0, daily_block=False, minute_block=False, token_block=False)
-              for model in (config.model, config.reserve_model)}
-    for root, kind, value in records:
-        if root != 'object':
-            raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
-        if kind is None and value is None:
-            continue
-        if (kind != 'object' or not isinstance(value, dict) or value.get('version') != llm.VERSION
-                or type(value.get('attempts')) is not list or len(value['attempts']) > MAX_ATTEMPTS):
-            raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
-        status = value.get('status')
-        if (status not in ('VALID', 'FAILED', 'REQUEST_RESERVED', 'SKIPPED_EMPTY', 'SKIPPED_LIMIT')
-                or bool(value['attempts']) == status.startswith('SKIPPED')):
-            raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
-        models = [a.get('model') if isinstance(a, dict) else None for a in value['attempts']]
-        policy = value.get('access_policy')
-        if policy is None:
-            # Original v2 records had at most one reservation per approved model.
-            if (len(models) > 2 or any(not isinstance(model, str) or model not in counts for model in models)
-                    or len(set(models)) != len(models)):
-                raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
-        elif policy in (LEGACY_POLICY_VERSION, POLICY_VERSION):
-            primary, reserve = value.get('primary_model'), value.get('reserve_model')
-            if (not isinstance(primary, str) or not isinstance(reserve, str)
-                    or primary == reserve or primary not in counts or reserve not in counts
-                    or (models and not valid_attempt_order(models, primary, reserve, policy=policy))):
-                raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
-        else:
-            raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
-        for index, attempt in enumerate(value['attempts']):
-            if pending_completion is not None and value.get('request_id') == pending_completion[0] and index == len(models)-1:
-                replacement = pending_completion[1]
-                if (not isinstance(attempt, dict) or attempt.get('status') != 'RESERVED'
-                        or any(attempt.get(k) != replacement.get(k) for k in ('model','requested_at','input_bytes'))):
-                    raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
-                attempt = replacement
-            if not isinstance(attempt, dict):
-                raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
-            model, bound = attempt.get('model'), attempt.get('input_bytes')
-            if model not in counts or type(bound) is not int or not 1 <= bound <= 120000:
-                raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
-            if index < len(models)-1 and attempt.get('status') in ('RESERVED','OK'):
-                raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
-            stamp = m.aware(attempt['requested_at'])
-            finish = m.aware(attempt.get('finished_at', attempt['requested_at']))
-            if not stamp <= finish <= now:
-                raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
-            counter = counts[model]
-            if stamp >= midnight:
-                counter['day'] += 1
-            if stamp >= minute:
-                counter['minute'] += 1
-                usage_data = attempt.get('usage', {})
-                if not isinstance(usage_data, dict):
-                    raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
-                usage = usage_data.get('input_tokens')
-                counter['bytes'] += max(bound, usage if type(usage) is int and usage >= 0 else 0)
-            if attempt.get('status') == 'REQUEST_DAILY_QUOTA' and finish >= midnight:
-                counter['daily_block'] = True
-            if attempt.get('status') == 'REQUEST_MINUTE_QUOTA' and finish >= minute:
-                counter['minute_block'] = True
-            if attempt.get('status') == 'TOKEN_QUOTA_EXCEEDED' and finish >= minute:
-                counter['token_block'] = True
-    return {model: ('RPD' if c['daily_block'] or c['day'] >= config.rpd else
-                    'RPM' if c['minute_block'] or c['minute'] >= config.rpm else
-                    'TPM' if c['token_block'] or c['bytes']+size > config.tpm else None)
-            for model, c in counts.items()}
+    """Use the shared reader for legacy and mixed-source reservations."""
+    from .provider_budget import quota, QuotaUnavailable, LEDGER_VERSION
+    if llm.VERSION != LEDGER_VERSION:
+        raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
+    try:
+        return quota(db, config, now, size, pending_completion=pending_completion)
+    except QuotaUnavailable as exc:
+        raise llm.RerankUnavailable(str(exc)) from None
 
 
 def _reservation(model, now, size):

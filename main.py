@@ -90,7 +90,8 @@ def job_crawl_and_process(tracking_ids=None):
         
         print("🧠 Crawler finished. Starting AI Processor immediately...")
 
-        fresh_first = processing is not None and enabled("WORKER_FRESH_FIRST_ENABLED")
+        fresh_first = processing is not None and os.getenv(
+            "WORKER_FRESH_FIRST_ENABLED", "false").strip().lower() in ("1", "true", "yes")
         if fresh_first:
             # Canonical membership, not the global backlog, defines this pass.
             from tasks.processing_selection import process_selected
