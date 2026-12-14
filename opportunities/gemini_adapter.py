@@ -51,7 +51,7 @@ def make_transport(api_key):
                         system_instruction=request['instruction'],
                         response_mime_type='application/json',
                         response_json_schema=llm.RankingResult.model_json_schema(),
-                        candidate_count=1, max_output_tokens=config.output_tokens,
+                        candidate_count=1,
                         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True)))
                 usage = _usage(response)
                 candidates = response.candidates or []

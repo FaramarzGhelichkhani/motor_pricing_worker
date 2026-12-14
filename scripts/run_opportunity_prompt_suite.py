@@ -1,6 +1,6 @@
 """Run all six previously exercised fixtures in independent isolated processes.
 
-Default: all six offline V5. --suite final defaults to V5.1 Mixed and Stress.
+Default: all six offline V5.1. --suite final selects Mixed and Stress.
 Opt in to real Gemini with --live --confirm-free-tier.
 One UTF-8 log contains raw requests/responses, validation, previews and summary.
 No real listings, production database, Bale or new scientific settings.
@@ -118,7 +118,7 @@ def stop_reason(summary):
 def required_wait(completions, now):
     """Clear rolling RPM and TPM exposure before a new disposable ledger.
 
-    A child can reserve three primary attempts and one reserve attempt.
+    A child can reserve three primary attempts and two reserve attempts.
     Wait one full minute from the previous child's completion; actual
     shared/external provider usage is still unknown.
     """
@@ -144,9 +144,9 @@ def main():
     parser.add_argument('--output', type=Path, help='New UTF-8 log path (never overwrite)')
     args = parser.parse_args()
     cases = suite_cases(args.suite)
-    args.prompt_version = args.prompt_version or ('v5.1' if args.suite == 'final' else 'v5')
+    args.prompt_version = args.prompt_version or 'v5.1'
     if args.live and not args.confirm_free_tier:
-        parser.error(f'--live requires --confirm-free-tier ({len(cases)} planned calls, up to {4*len(cases)} under bounded access retry policy)')
+        parser.error(f'--live requires --confirm-free-tier ({len(cases)} planned calls, up to {5*len(cases)} under bounded access retry policy)')
     key = ''
     if args.live:
         from dotenv import dotenv_values
@@ -175,7 +175,7 @@ def main():
         event(f'Prompt suite: {args.prompt_version} | {mode} | {args.suite} | {len(cases)} independent synthetic cases')
         event('Live calls are real quota; no external quota visibility. No Bale delivery or production DB.')
         if args.live:
-            event(f'{len(cases)} planned primary calls, at most {4*len(cases)} attempts under bounded access retry policy; no batch replay.')
+            event(f'{len(cases)} planned primary calls, at most {5*len(cases)} attempts under bounded access retry policy; no batch replay.')
         try:
             for index, (case, order, expected) in enumerate(cases, 1):
                 if args.live:

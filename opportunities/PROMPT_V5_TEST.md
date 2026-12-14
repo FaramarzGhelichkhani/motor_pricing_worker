@@ -1,6 +1,6 @@
 # Experimental V5 comparison — owner-approved local suite
 
-V4 remains the runtime default and its source is unchanged. V5 is selected
+Historical comparison: V5.1 is now the runtime default. V4 source is unchanged. V5 is selected
 only by the isolated smoke-test CLI; it records its own prompt version before
 building or reserving any request. Schema V3 and ledger V2 are unchanged.
 The owner clarified that Hamrah Motor is the recipient, primarily trading bikes
@@ -20,9 +20,9 @@ verified local proxy (default http://127.0.0.1:10808):
 python -X utf8 scripts/run_opportunity_prompt_suite.py --live --confirm-free-tier
 ```
 
-Offline optional: omit both flags. The default suite uses V5. A single case can
+Offline optional: omit both flags. The default suite now uses V5.1; select V5 explicitly for historical comparison. A single case can
 still be run with check_opportunity_prompt.py --case mixed --prompt-version v5.
-The single-case script defaults to V4, preserving prior behavior.
+The single-case script defaults to V5.1.
 
 The six fixtures (single, tradeoff, tradeoff-strong, mixed normal, mixed reverse,
 stress) are exactly the existing synthetic scenarios. The suite uses separate
@@ -32,8 +32,8 @@ terminal prints the path and progress; send the entire file for review.
 No overwrite, no real data, no actual Bale delivery. All attempted cases retain
 their response, validation, math/rerank, usage, ID diagnostics and preview in the
 same file, including failures. At the end it appends a machine-readable summary.
-There are six planned primary calls; up to 24 attempts under the current
-primary-three-v1 access policy (18 primary and six reserve). See
+There are six planned primary calls; up to 30 attempts under the current
+primary-three-reserve-two-v2 access policy (18 primary and 12 reserve). See
 PROVIDER_ACCESS_POLICY.md. The suite stops after a terminal access failure,
 a daily quota rejection even if reserve succeeds, or a missing final report.
 Successful recovery from other access failures and non-access validation

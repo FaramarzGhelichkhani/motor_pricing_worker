@@ -158,11 +158,11 @@ class RerankTests(unittest.TestCase):
         rows = llm.validate_response(json.dumps(good), req)['ranked_candidates']
         self.assertEqual([r['rank'] for r in rows], [1, 2])
 
-    def test_v4_shared_contract_and_schema(self):
+    def test_active_v51_shared_contract_and_schema(self):
         from opportunities import reranking_prompt as rules
         schema = llm.RankingResult.model_json_schema()
         props = schema['$defs']['RankedCandidate']['properties']
-        self.assertEqual(llm.PROMPT_VERSION, 'fa-opportunity-ranking-v4')
+        self.assertEqual(llm.PROMPT_VERSION, 'fa-opportunity-ranking-v5.1')
         self.assertEqual(llm.SCHEMA_VERSION, 'rank-all-score-v3')
         self.assertEqual(llm.VERSION, 'reranking-shadow-v2')
         self.assertEqual(props['rank']['minimum'], rules.MIN_RANK)
@@ -180,12 +180,13 @@ class RerankTests(unittest.TestCase):
         self.assertFalse(schema['additionalProperties'])
         self.assertFalse(schema['$defs']['RankedCandidate']['additionalProperties'])
 
-    def test_experimental_v5_keeps_v4_default_and_same_input_contract(self):
+    def test_historical_v5_same_input_contract_and_v51_default(self):
         from unittest.mock import patch
         from opportunities import reranking_prompt_v5 as v5
         from opportunities.reranking_prompt import PROMPT as v4
-        self.assertEqual(llm.PROMPT, v4)
-        self.assertEqual(llm.PROMPT_VERSION, 'fa-opportunity-ranking-v4')
+        from opportunities.reranking_prompt_v51 import PROMPT as active
+        self.assertEqual(llm.PROMPT, active)
+        self.assertEqual(llm.PROMPT_VERSION, 'fa-opportunity-ranking-v5.1')
         self.assertEqual(v5.PROMPT_VERSION, 'fa-opportunity-ranking-v5')
         self.assertNotEqual(v4, v5.PROMPT)
         for text in ('خریدوفروش', 'رنگ در مدل فعلی تخمین قیمت Feature فعال نیست',
@@ -202,15 +203,15 @@ class RerankTests(unittest.TestCase):
             self.assertEqual(llm.RankingResult.model_json_schema(), schema)
             self.assertEqual(llm.validate_response(response(dict(changed, instruction=v5.PROMPT)),
                                                    dict(changed, instruction=v5.PROMPT))['ranked_candidates'][0]['rank'], 1)
-        self.assertEqual(llm.PROMPT, v4)
-        self.assertEqual(llm.PROMPT_VERSION, 'fa-opportunity-ranking-v4')
+        self.assertEqual(llm.PROMPT, active)
+        self.assertEqual(llm.PROMPT_VERSION, 'fa-opportunity-ranking-v5.1')
 
     def test_v51_only_two_grounding_revisions(self):
         from unittest.mock import patch
         from opportunities import reranking_prompt_v5 as v5, reranking_prompt_v51 as v51
         self.assertEqual(v51.PROMPT_VERSION, 'fa-opportunity-ranking-v5.1')
         self.assertEqual(v5.PROMPT_VERSION, 'fa-opportunity-ranking-v5')
-        self.assertEqual(llm.PROMPT_VERSION, 'fa-opportunity-ranking-v4')
+        self.assertEqual(llm.PROMPT_VERSION, 'fa-opportunity-ranking-v5.1')
         additions = (
             ' نبود مانع شناخته‌شده نیز سرعت، آسانی یا کم‌هزینه‌بودن تماس، کارشناسی یا انتقال را ثابت نمی‌کند؛ در نبود شاهد فقط بگو «در اطلاعات موجود مانع مشخصی گزارش نشده است».',
             ' وضعیت مدارک در مدل فعال، Feature یا بُعد مستقل سطح قیمت نیست؛ اما این موضوع نبود اثر غیرمستقیم آن در قیمت‌های آموزشی را ثابت نمی‌کند. اگر این مسئله برای تحلیل آگهی مرتبط است، بگو تعدیل اختصاصی مدارک احراز نشده و امکان احراز مالکیت و انتقال نیازمند بررسی است؛ ادعا نکن مرجع هیچ اثری از وضعیت مدارک ندارد.',
@@ -228,7 +229,7 @@ class RerankTests(unittest.TestCase):
                              {k:v for k,v in before.items() if k != 'instruction'})
             self.assertEqual(len(llm.validate_response(response(request), request)['ranked_candidates']),
                              len(request['candidates']))
-        self.assertEqual(llm.PROMPT_VERSION, 'fa-opportunity-ranking-v4')
+        self.assertEqual(llm.PROMPT_VERSION, 'fa-opportunity-ranking-v5.1')
 
     def test_exact_unicode_text_boundaries_and_fail_closed(self):
         req = self.request(1)
@@ -268,6 +269,15 @@ class RerankTests(unittest.TestCase):
             self.assertEqual(result['usage_status'], 'UNKNOWN')
             self.assertIsNone(result['decision'])
             self.assertNotIn('secret raw body', json.dumps(result))
-        self.assertEqual(llm.assess(llm.Reply('OK', response(req), 100, 16001), req, CONFIG)['reason'],
-                         'PROVIDER_TOKEN_OVERRUN')
+        # No client-side output-token limit; keep actual usage and schema validation.
+        for tokens in (16001, 32000, 65536):
+            result = llm.assess(llm.Reply('OK', response(req), 100, tokens), req, CONFIG)
+            self.assertEqual(result['status'], 'VALID')
+            self.assertEqual(result['usage']['output_tokens'], tokens)
+        self.assertEqual(llm.assess(llm.Reply('OK', response(req), CONFIG.tpm+1, 1),
+                                    req, CONFIG)['reason'], 'PROVIDER_TOKEN_OVERRUN')
+        self.assertEqual(llm.assess(llm.Reply('OK', '{}', 100, 32000), req, CONFIG)['status'], 'FAILED')
+        self.assertEqual(CONFIG.timeout_seconds, 150)
+        with self.assertRaises(llm.RerankUnavailable):
+            replace(CONFIG, timeout_seconds=151)
         self.assertEqual(llm.assess(llm.Reply('OK', response(req)), req, CONFIG)['usage_status'], 'UNKNOWN')

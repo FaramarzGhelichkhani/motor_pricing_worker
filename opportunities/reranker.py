@@ -9,11 +9,11 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from . import detector as d
 from .provider_policy import ACCESS_FAILURES
-from .reranking_prompt import (PROMPT, MIN_SCORE, MAX_SCORE, MIN_RANK,
+from .reranking_prompt_v51 import PROMPT, PROMPT_VERSION
+from .reranking_prompt import (MIN_SCORE, MAX_SCORE, MIN_RANK,
     OPPORTUNITY_REASON_LIMIT, RANKING_REASON_LIMIT, MAX_WARNINGS, WARNING_LIMIT, MAX_RESPONSE_BYTES)
 
 VERSION = 'reranking-shadow-v2'
-PROMPT_VERSION = 'fa-opportunity-ranking-v4'
 SCHEMA_VERSION = 'rank-all-score-v3'
 PRIMARY = 'gemini-4-hydrogen'
 RESERVE = 'gemini-3.8-flash'
@@ -38,9 +38,8 @@ class Config:
     reserve_model: str = RESERVE
     max_candidates: int = 30
     max_per_run: int = 15
-    timeout_seconds: int = 60
+    timeout_seconds: int = 150
     input_byte_limit: int = 120000
-    output_tokens: int = 16000
     rpd: int = 20
     rpm: int = 5
     tpm: int = 250000
@@ -50,8 +49,8 @@ class Config:
             raise RerankUnavailable('MODEL_NOT_APPROVED')
         for field, low, high in (
             ('max_candidates', 1, 30), ('max_per_run', 0, 15),
-            ('timeout_seconds', 1, 120), ('input_byte_limit', 1, 120000),
-            ('output_tokens', 1, 16000), ('rpd', 1, 20), ('rpm', 1, 5),
+            ('timeout_seconds', 1, 150), ('input_byte_limit', 1, 120000),
+            ('rpd', 1, 20), ('rpm', 1, 5),
             ('tpm', 1, 250000)):
             value = getattr(self, field)
             if type(value) is not int or not low <= value <= high:
@@ -257,8 +256,7 @@ def assess(reply, request, config):
                   usage={k: v if type(v) is int and v >= 0 else None for k, v in usage.items()})
     if not isinstance(reply, Reply) or reply.status != 'OK':
         result['reason'] = reply.status if isinstance(reply, Reply) and reply.status in (ACCESS_FAILURES | {'REFUSED', 'TRUNCATED'}) else 'TRANSPORT_UNKNOWN'
-    elif (type(usage['input_tokens']) is int and usage['input_tokens'] > config.tpm
-          or type(usage['output_tokens']) is int and usage['output_tokens'] > config.output_tokens):
+    elif type(usage['input_tokens']) is int and usage['input_tokens'] > config.tpm:
         result['reason'] = 'PROVIDER_TOKEN_OVERRUN'
     else:
         try:

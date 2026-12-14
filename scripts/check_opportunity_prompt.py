@@ -61,8 +61,8 @@ def main():
                         default='mixed')
     parser.add_argument('--order', choices=('normal', 'reverse'), default='normal',
                         help='Reverse candidate array only, keeping IDs and context unchanged')
-    parser.add_argument('--prompt-version', choices=('v4', 'v5', 'v5.1'), default='v4',
-                        help='V5/V5.1 experimental, only in this isolated test process')
+    parser.add_argument('--prompt-version', choices=('v4', 'v5', 'v5.1'), default='v5.1',
+                        help='V5.1 active; V4/V5 historical comparison in this isolated process')
     parser.add_argument('--live', action='store_true', help='Actually call Gemini')
     parser.add_argument('--confirm-free-tier', action='store_true',
                         help='Confirm the configured Gemini project is approved and non-billed')
@@ -227,7 +227,7 @@ def main():
             show_json('PROVIDER DIAGNOSTICS', dict(
                 model=model, prompt_version=llm.PROMPT_VERSION, sdk_version=version,
                 requested_at=started_at, elapsed_seconds=round(clock.monotonic()-started, 3),
-                timeout_seconds=config.timeout_seconds, output_token_limit=config.output_tokens,
+                timeout_seconds=config.timeout_seconds, output_token_limit=None,
                 input_byte_limit=config.input_byte_limit, proxy=proxy_url,
                 request_sha256=detector.digest(request), request_bytes=llm.request_size(request),
                 provider_status=reply.status, diagnostic_code=diagnostic_code(reply.status),
@@ -379,7 +379,7 @@ def main():
             print('no double counting, relative ranking and warnings. VALID is not a quality verdict.')
 
     selected_prompt, selected_version = {
-        'v4': (V4_PROMPT, llm.PROMPT_VERSION),
+        'v4': (V4_PROMPT, 'fa-opportunity-ranking-v4'),
         'v5': (v5.PROMPT, v5.PROMPT_VERSION),
         'v5.1': (v51.PROMPT, v51.PROMPT_VERSION),
     }[args.prompt_version]
@@ -390,7 +390,7 @@ def main():
         print('Mode:', 'REAL GEMINI' if args.live else 'SIMULATED (no network)')
         print('Case:', args.case, '| Order:', args.order, '| Prompt:', llm.PROMPT_VERSION, '| Schema:', llm.SCHEMA_VERSION)
         if args.live:
-            print('Proxy:', proxy_url, '| Real provider quota; at most three primary and one reserve attempt.')
+            print('Proxy:', proxy_url, '| Real provider quota; at most three primary and two reserve attempts.')
         result = unittest.TextTestRunner(verbosity=2).run(
             unittest.TestSuite([PromptSmoke('test_smoke')]))
     return 0 if result.wasSuccessful() else 1

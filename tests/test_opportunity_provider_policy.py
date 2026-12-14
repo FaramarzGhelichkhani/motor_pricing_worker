@@ -12,7 +12,8 @@ class ProviderPolicyTests(unittest.TestCase):
                 self.assertEqual(p.next_model('a','a','b',status,1), 'a')
                 self.assertEqual(p.next_model('a','a','b',status,2), 'a')
                 self.assertEqual(p.next_model('a','a','b',status,3), 'b')
-                self.assertIsNone(p.next_model('b','a','b',status,4))
+                self.assertEqual(p.next_model('b','a','b',status,1), 'b')
+                self.assertIsNone(p.next_model('b','a','b',status,2))
 
     def test_daily_direct_and_no_retry_of_invalid_analysis(self):
         for n in (1,2,3):
@@ -22,10 +23,15 @@ class ProviderPolicyTests(unittest.TestCase):
         self.assertIsNone(p.next_model('b','a','b','REQUEST_DAILY_QUOTA',2))
 
     def test_old_and_new_ledger_orders(self):
-        for models in (['a'],['b'],['a','b'],['a','a'],['a','a','a'],['a','a','a','b']):
-            self.assertTrue(p.valid_attempt_order(models, {'a','b'}))
-        for models in ([],['c'],['a','b','a'],['a','b','b'],['a']*4,['a']*3+['b']*2):
-            self.assertFalse(p.valid_attempt_order(models, {'a','b'}))
+        for models in (['a'],['b'],['a','b'],['a','a'],['a','a','a'],['a','a','a','b'],
+                       ['a','b','b'], ['b','b'], ['a']*3+['b']*2):
+            self.assertTrue(p.valid_attempt_order(models, 'a', 'b'))
+        for models in ([],['c'],['a','b','a'],['a']*4,['a']*3+['b']*3,['b']*3):
+            self.assertFalse(p.valid_attempt_order(models, 'a', 'b'))
+        self.assertTrue(p.valid_attempt_order(['a']*3+['b'], 'a', 'b', policy=p.LEGACY_POLICY_VERSION))
+        self.assertFalse(p.valid_attempt_order(['a']*3+['b']*2, 'a', 'b', policy=p.LEGACY_POLICY_VERSION))
+        self.assertFalse(p.valid_attempt_order(['a','b'], 'a', 'b', policy='unknown'))
+        self.assertIsNone(p.next_model('b','a','b','REQUEST_DAILY_QUOTA',1))
 
     def test_delays_are_bounded(self):
         self.assertEqual(p.retry_delay('HIGH_DEMAND',1),2)

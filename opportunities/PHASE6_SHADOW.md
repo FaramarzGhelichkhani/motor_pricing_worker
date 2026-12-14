@@ -31,15 +31,18 @@ request. The provider-approval flag is an operator assertion; the API cannot
 prove billing is disabled. No live call is authorized by this development.
 The two approved models have RPD=20, RPM=5, TPM=250000 each per user's dashboard.
 They use one bounded batch per Run with at most three primary attempts and
-one reserve attempt. Daily request quota (local or verified structured provider
-rejection) selects reserve directly. Other access failures retry the primary
-up to three attempts, then reserve once. A successful response, refusal,
+two reserve attempts. Daily request quota (local or verified structured provider
+rejection) selects reserve directly, if its own quota permits. Other access failures
+retry the primary up to three attempts, then reserve up to twice. Reserve daily
+quota is terminal. A successful response, refusal,
 truncation or validator failure terminates the batch; no retry on invalid
 analysis. Local RPM/TPM always gate dispatch; an initial blocked minute budget
 does not bypass the three-attempt rule. Between attempts wait 2/4 seconds
 (or 61 seconds for rate limits), and at most one extra 61-second wait for
 a rolling budget. No DB lock is held during waits. No Redis, new tables or SDK upgrades. SDK 2.4.0 options:
-attempts=1, redirects disabled, request timeout 60s, max_output_tokens=16000.
+attempts=1, redirects disabled, request timeout 150s, no explicit max_output_tokens (provider default).
+V5.1 is the active Shadow prompt; V4/V5 are historical test comparisons only.
+Record actual token usage, without the former 16000-output-token rejection.
 Local UTF-8 byte limit 120000 including schema/margin is an approximation,
 not exact tokenizer or provider usage. The local minute counter uses the
 reserved bound or greater known prompt usage. Google's quota is authoritative;

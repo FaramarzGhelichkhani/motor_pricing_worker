@@ -1,4 +1,4 @@
-"""Experimental V5.1 instruction. V4 remains the runtime default.
+"""Active V5.1 instruction for the opportunity Shadow reranker.
 
 Same input, schema and limits; only the qualitative decision objective changes.
 """

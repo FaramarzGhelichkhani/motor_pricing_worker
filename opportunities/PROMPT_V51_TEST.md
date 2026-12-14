@@ -1,9 +1,9 @@
 # V5.1 final local gate (owner-approved)
-V4 is still the runtime default. V5 and V4 sources remain unchanged. V5.1 differs
+V5.1 is now the runtime Shadow default. V5 and V4 remain unchanged for historical comparisons. V5.1 differs
 from V5 by two evidence-grounding additions: documents are not an independent
 active price feature (indirect training effects are unknown), and no known
 obstacle does not establish easy/fast/cheap investigation or transfer.
-Schema V3, Ledger V2, provider model, quota, timeout and token limits are intact.
+Schema V3, Ledger V2, models and request quota limits are intact. The approved follow-up uses 150-second timeout and provider-default output token limit; actual usage is still recorded.
 
 From the repository root in the active local venv:
 
@@ -17,7 +17,7 @@ an approved non-billed project using the existing loopback proxy. Both select
 V5.1 by default in final mode. Two independent cases: Mixed (5), Stress (30).
 One exclusive UTF-8 log per invocation in logs/prompt_v5.1_<mode>_<timestamp>.log.
 The old all-six suite and V4/V5 CLI selections are retained. Up to three primary
-attempts plus one reserve attempt per case under the new access policy; no
+attempts plus two reserve attempts per case under the new access policy; no
 automatic replay of a crashed/ambiguous batch. The suite stops after a terminal
 access failure or a daily quota rejection (even if reserve succeeds).
 It waits one rolling minute between independent live children.

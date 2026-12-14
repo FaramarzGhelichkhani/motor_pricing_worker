@@ -67,6 +67,7 @@ class AdapterTests(unittest.TestCase):
         client.models.generate_content.assert_called_once()
         opts = genai.Client.call_args.kwargs
         self.assertFalse(opts['vertexai'])
+        self.assertEqual(opts['http_options']['timeout'], 150000)
         self.assertEqual(opts['http_options']['retry_options'], {'attempts':1})
         self.assertFalse(opts['http_options']['client_args']['follow_redirects'])
         cfg = client.models.generate_content.call_args.kwargs['config']
@@ -74,3 +75,4 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(cfg['response_json_schema'], llm.RankingResult.model_json_schema())
         self.assertEqual(cfg['automatic_function_calling'], {'disable':True})
         self.assertNotIn('tools', cfg)
+        self.assertNotIn('max_output_tokens', cfg)

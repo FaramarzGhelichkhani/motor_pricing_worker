@@ -12,7 +12,8 @@ FIELD = 'llm_reranking'
 BUDGET_LOCK = 730046
 MAX_DAY_ROWS = 128
 PACIFIC = ZoneInfo('America/Los_Angeles')
-from .provider_policy import MAX_ATTEMPTS, POLICY_VERSION, next_model, retry_delay, valid_attempt_order
+from .provider_policy import (MAX_ATTEMPTS, POLICY_VERSION, LEGACY_POLICY_VERSION,
+                              next_model, retry_delay, valid_attempt_order)
 from .provider_diagnostics import diagnostic_code
 
 
@@ -148,14 +149,20 @@ def _quota(db, config, now, size, *, pending_completion=None):
                 or bool(value['attempts']) == status.startswith('SKIPPED')):
             raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
         models = [a.get('model') if isinstance(a, dict) else None for a in value['attempts']]
-        if models and not valid_attempt_order(models, counts):
-            raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
-        if value.get('access_policy') == POLICY_VERSION:
+        policy = value.get('access_policy')
+        if policy is None:
+            # Original v2 records had at most one reservation per approved model.
+            if (len(models) > 2 or any(not isinstance(model, str) or model not in counts for model in models)
+                    or len(set(models)) != len(models)):
+                raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
+        elif policy in (LEGACY_POLICY_VERSION, POLICY_VERSION):
             primary, reserve = value.get('primary_model'), value.get('reserve_model')
             if (not isinstance(primary, str) or not isinstance(reserve, str)
                     or primary == reserve or primary not in counts or reserve not in counts
-                    or (models and models[0] == reserve and len(models) != 1)):
+                    or (models and not valid_attempt_order(models, primary, reserve, policy=policy))):
                 raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
+        else:
+            raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
         for index, attempt in enumerate(value['attempts']):
             if pending_completion is not None and value.get('request_id') == pending_completion[0] and index == len(models)-1:
                 replacement = pending_completion[1]
@@ -231,7 +238,7 @@ def _locked_recheck(db, context, fresh, snapshot):
 
 
 def run_shadow_reranking(db, context, *, config=None, transport=None):
-    """One batch, at most three primary attempts and one reserve attempt."""
+    """One batch, at most three primary attempts and two reserve attempts."""
     if not op._enabled('OPPORTUNITY_LLM_ENABLED'):
         return _blocked('LLM_DISABLED')
     if (not op._enabled('OPPORTUNITY_ENABLED') or not op._enabled('OPPORTUNITY_SHADOW_MODE', 'true')
@@ -274,7 +281,7 @@ def run_shadow_reranking(db, context, *, config=None, transport=None):
                       market_context=market, market_observed_at=now.isoformat(),
                       report_evidence=llm.report_evidence(row['metrics']['opportunity'], snapshot[3], mapping),
                       max_per_run=config.max_per_run, max_candidates=config.max_candidates,
-                      input_byte_limit=config.input_byte_limit, output_token_limit=config.output_tokens,
+                      input_byte_limit=config.input_byte_limit, output_token_limit=None,
                       timeout_seconds=config.timeout_seconds, decision=None, fallback_ids=[],
                       usage_status='NOT_REQUESTED' if skip else 'UNKNOWN')
         _save(db, context, current, marker)
@@ -313,11 +320,12 @@ def run_shadow_reranking(db, context, *, config=None, transport=None):
                 if type(code) is int and 100 <= code <= 599:
                     completed['http_status'] = code
             attempts = marker['attempts'][:-1]+[completed]
-            target = next_model(model, config.model, config.reserve_model, outcome['reason'], len(attempts))
+            model_attempts = sum(a['model'] == model for a in attempts)
+            target = next_model(model, config.model, config.reserve_model, outcome['reason'], model_attempts)
             if target is None:
                 break
             if target == model:
-                time.sleep(retry_delay(outcome['reason'], len(attempts)))
+                time.sleep(retry_delay(outcome['reason'], model_attempts))
             # Recheck immutable inputs, TTL and quota before EACH new attempt.
             # The completed prior attempt and new reservation are committed
             # together; crash or ambiguous commit never resumes an old batch.
