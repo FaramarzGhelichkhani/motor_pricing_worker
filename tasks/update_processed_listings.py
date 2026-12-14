@@ -20,6 +20,7 @@ from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 from core.database import SessionLocal, DjangoSession
 import time
+from tasks.reference_cache import open_capture, observe_capture
 
 CURRENT_JALALI_YEAR = 1405
 DRY_RUN = False
@@ -82,6 +83,7 @@ def _get_price_reference(
     target: pd.DataFrame,
     has_publish_date: bool,
     has_flag_installment: bool,
+    *, capture=None,
 ):
     publication = (
         "p.publish_date AS publish_date,"
@@ -121,7 +123,10 @@ def _get_price_reference(
         }
     )
 
+    observe_capture(capture, 'count', 'history_rows', len(history))
+    observe_capture(capture, 'mark', 'history_query')
     history = _set_publish_date(history)
+    observe_capture(capture, 'mark', 'history_dates')
 
     print(
         f"V10 history rows: {len(history):,}"
@@ -129,6 +134,7 @@ def _get_price_reference(
 
     # ساخت مرجع قیمت فقط در حافظه
     price_reference = fit_price_reference(history)
+    observe_capture(capture, 'mark', 'copy_reference_fit')
 
     if not price_reference.get("families"):
         raise RuntimeError(
@@ -152,7 +158,7 @@ def _identity_key(s: pd.Series) -> pd.Series:
     )
 
 
-def _attach_django_model_identity(df: pd.DataFrame, django_db: Session) -> pd.DataFrame:
+def _attach_django_model_identity(df: pd.DataFrame, django_db: Session, *, capture=None) -> pd.DataFrame:
     """In-memory many-to-one join; DB writes remain token-based only.
 
     Missing mappings are intentionally left as NA so V10 freezes copy changes
@@ -171,6 +177,7 @@ def _attach_django_model_identity(df: pd.DataFrame, django_db: Session) -> pd.Da
         WHERE m.parent_id IS NOT NULL
     """
     models = pd.read_sql(text(query_ids), django_db.bind)
+    observe_capture(capture, 'mark', 'identity_query')
     required = {"motorcycle_model_id", "real_brand", "real_model", "is_original"}
     if not required.issubset(models.columns):
         raise RuntimeError(f"Django model query lacks: {sorted(required - set(models.columns))}")
@@ -221,12 +228,15 @@ def _attach_django_model_identity(df: pd.DataFrame, django_db: Session) -> pd.Da
           f"{int((~matched).sum()):,} unmatched (V10 freezes their is_copy).")
     if not matched.any():
         raise RuntimeError("Zero (real_brand, real_model) matches. Refusing database update.")
+    observe_capture(capture, 'capture_identity', models)
+    observe_capture(capture, 'mark', 'identity_join')
     return joined
 
 
 def update_main():
     db: Session = SessionLocal()
     django_db: Session | None = None
+    capture = open_capture()
     try:
         columns = {c["name"]: c["type"] for c in inspect(db.bind).get_columns("processed_listings")}
         required = {"brand_model_raw", "created_at"}
@@ -274,7 +284,10 @@ def update_main():
           AND p.created_at >= NOW() - INTERVAL '60 days'
         """
 
+        observe_capture(capture, "mark", "schema_inspection")
         df = pd.read_sql(text(SQL), db.bind)
+        observe_capture(capture, "count", "target_rows", len(df))
+        observe_capture(capture, "mark", "target_query")
         print(f"Rows loaded: {len(df):,}")
         if df.empty:
             print("No matching ads. Nothing to update.")
@@ -283,13 +296,14 @@ def update_main():
         # Identity is fetched separately from PRODUCTION Django DB.
         # It exists only in-memory and is NEVER part of processed_listings UPDATE.
         django_db = DjangoSession()
-        df = _attach_django_model_identity(df, django_db)
+        df = _attach_django_model_identity(df, django_db, capture=capture)
         django_db.close()
         django_db = None
 
         # V10 price scoring requires a *Jalali* publish_date, not a Gregorian date.
         df = _set_publish_date(df)
-        price_reference = _get_price_reference(db, df, has_publish_date, "flag_installment" in columns)
+        observe_capture(capture, 'mark', 'target_dates')
+        price_reference = _get_price_reference(db, df, has_publish_date, "flag_installment" in columns, capture=capture)
 
         # ============================================================
         # 2) TEMP FEATURES + V10 CORRECTION BEFORE MODEL VARIANT
@@ -304,7 +318,9 @@ def update_main():
 
         old_copy = df["is_copy"].copy()
         old_is_original = df["is_original"].copy(deep=True)
+        observe_capture(capture, 'mark', 'temporary_features')
         df = _correct_is_copy_labels(df, price_reference=price_reference)
+        observe_capture(capture, 'mark', 'copy_apply')
         pd.testing.assert_series_equal(df["is_original"], old_is_original, check_dtype=True)
         print("\nIS_COPY V10")
         print("Changed labels:", int(df["is_copy"].ne(old_copy).sum()))
@@ -315,12 +331,20 @@ def update_main():
         # ============================================================
         # 3) MODEL VARIANT: ORIGINAL FUNCTION UNCHANGED
         # ============================================================
-        df = _add_model_variant(df)
+        if capture is not None and not capture.failed:
+            # Same canonical fit and apply; return the registry already produced.
+            observe_capture(capture, 'count', 'variant_fit_rows', len(df))
+            df, registry = _add_model_variant(df, return_registry=True)
+            observe_capture(capture, 'capture_registry', registry)
+        else:
+            df = _add_model_variant(df)
+        observe_capture(capture, 'mark', 'variant_fit_apply')
 
         # ============================================================
         # 4) CONDITION TIER: ORIGINAL FUNCTION UNCHANGED
         # ============================================================
         df = _build_condition_features(df)
+        observe_capture(capture, 'mark', 'condition_apply')
 
         result = df[["token", "model_variant", "condition_tier", "is_copy"]].copy()
         result["is_copy"] = pd.to_numeric(result["is_copy"], errors="coerce").astype("Int64")
@@ -371,6 +395,9 @@ def update_main():
         copy_is_boolean = isinstance(columns["is_copy"], Boolean)
 
         total = len(result)
+        observe_capture(capture, 'mark', 'result_preview')
+        update_seconds = 0.0
+        sleep_seconds = 0.0
         updated_total = 0
         for start in range(0, total, BATCH_SIZE):
             batch = result.iloc[start:start + BATCH_SIZE]
@@ -388,15 +415,23 @@ def update_main():
                 )
             update_sql = text(UPDATE_SQL_TEMPLATE.format(values=",\n".join(values_sql)))
             try:
+                if capture is not None:
+                    update_started = time.perf_counter()
                 result_update = db.execute(update_sql, params)
                 db.commit()
                 updated_total += result_update.rowcount
+                if capture is not None:
+                    update_seconds += time.perf_counter() - update_started
             except Exception:
                 db.rollback()
                 print(f"\nERROR IN BATCH {start:,} - {min(start + BATCH_SIZE, total):,}")
                 raise
             done = min(start + BATCH_SIZE, total)
+            if capture is not None:
+                sleep_started = time.perf_counter()
             time.sleep(0.5)
+            if capture is not None:
+                sleep_seconds += time.perf_counter() - sleep_started
             print(f"Processed: {done:,} / {total:,} | DB rows changed: {updated_total:,}")
         print("\n" + "=" * 70)
         print("BATCH UPDATE FINISHED")
@@ -425,11 +460,17 @@ def update_main():
             COUNT(DISTINCT condition_tier) AS condition_count
         FROM processed_listings;
         """
+        observe_capture(capture, "mark", "canonical_batches")
+        observe_capture(capture, "count", "canonical_execute_commit_seconds", update_seconds)
+        observe_capture(capture, "count", "canonical_sleep_seconds", sleep_seconds)
         check = pd.read_sql(text(VERIFY_SQL), db.bind)
         print("\n" + "=" * 70)
         print("DATABASE VERIFICATION")
         print("=" * 70)
         print(check.to_string(index=False))
+        observe_capture(capture, "mark", "canonical_verification")
+        # Export only after every original batch commit and verification succeeds.
+        observe_capture(capture, "finish", price_reference, CURRENT_JALALI_YEAR, updated_total)
     except Exception:
         db.rollback()
         print("\nDATABASE UPDATE FAILED.")

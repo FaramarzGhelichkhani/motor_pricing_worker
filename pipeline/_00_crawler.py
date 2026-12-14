@@ -11,11 +11,16 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from core.models import RawListing, CrawlerState
 from core.network import get_crawler_session 
 from typing import Optional, Dict, Any
+from tasks.cycle_tracking import TrackingAbort, RawStorageFailed, CrawlObservation, save_tracked_batch
+from tasks.extraction_health import observe
 
 class DivarEnterpriseCrawler:
-    def __init__(self, db: Session, target_pages=30):
+    def __init__(self, db: Session, target_pages=30, *, run_context=None):
         self.db = db
         self.target_pages = target_pages
+        self.run_context = run_context
+        self.observation = CrawlObservation() if run_context is not None else None
+        self.health_monitor = None
         self.search_url = "https://api.divar.ir/v8/postlist/w/search"
         self.details_url = "https://api.divar.ir/v8/posts-v2/web/{token}"
         
@@ -89,15 +94,21 @@ class DivarEnterpriseCrawler:
 
     def fetch_raw_detail(self, token):
         url = self.details_url.format(token=token)
+        step = "http"
         try:
+            observe(self.health_monitor, "detail_attempt", token)
             resp = self.session.get(url, headers=self._get_headers(f"https://divar.ir/v/{token}"), timeout=10)
+            if self.health_monitor is not None:
+                observe(self.health_monitor, "detail_status", resp.status_code)
             if resp.status_code == 200:
+                step = "json"
                 return resp.json()
             elif resp.status_code == 429:
                 print("Rate limit hit! Sleeping for 60 seconds...")
                 time.sleep(60)
             return None
         except Exception as e:
+            observe(self.health_monitor, "detail_error", step)
             print(f"Error fetching detail for {token}: {str(e)}")
             return None
 
@@ -113,13 +124,33 @@ class DivarEnterpriseCrawler:
         """Commit a small batch without overwriting existing tokens."""
         if not records:
             return 0
-        dialect = self.db.get_bind().dialect.name
-        insert = {"postgresql": pg_insert, "sqlite": sqlite_insert}[dialect]
-        stmt = insert(RawListing).values([
-            {"token": token, "raw_json": json.dumps(raw, ensure_ascii=False),
-             "is_processed": 0}
-            for token, raw in records
-        ]).on_conflict_do_nothing(index_elements=["token"])
+        try:
+            dialect = self.db.get_bind().dialect.name
+            insert = {"postgresql": pg_insert, "sqlite": sqlite_insert}[dialect]
+            stmt = insert(RawListing).values([
+                {"token": token, "raw_json": json.dumps(raw, ensure_ascii=False),
+                 "is_processed": 0}
+                for token, raw in records
+            ]).on_conflict_do_nothing(index_elements=["token"])
+        except Exception:
+            if self.run_context is not None:
+                # The detail payload is already in memory. A storage/setup
+                # failure must not send this tracked page back to the network.
+                raise RawStorageFailed("TRACKED_RAW_STATEMENT_UNAVAILABLE") from None
+            raise
+        if self.run_context is not None:
+            try:
+                count = save_tracked_batch(self.db, self.run_context, RawListing.__table__, stmt)
+            except TrackingAbort:
+                raise
+            except Exception:
+                # Even an unexpected rollback/connection error cannot enter
+                # the page retry handler or expose raw JSON in a traceback.
+                raise TrackingAbort("TRACKED_STORAGE_UNCONFIRMED") from None
+            tokens = {token for token, _ in records}
+            self.observation.accounted.update(tokens)
+            self.observation.insert_conflicts += len(tokens) - count
+            return count
         result = self.db.execute(stmt)
         count = result.rowcount
         self.db.commit()
@@ -131,6 +162,8 @@ class DivarEnterpriseCrawler:
         return 0
 
     def run(self, force_new_cycle=False):
+        if self.run_context is not None and (not force_new_cycle or self.target_pages < 1):
+            raise TrackingAbort("TRACKED_CRAWL_REQUIRES_FRESH_POSITIVE_PAGE_LIMIT")
         pages_crawled, saved_payload, cycle_id = self._get_or_create_state(force_new_cycle)
         print(f"Crawler Active | Cycle: {cycle_id} | Progress: {pages_crawled}/{self.target_pages}")
         retry_delays = (30, 30, 120, 60, 60)
@@ -146,23 +179,44 @@ class DivarEnterpriseCrawler:
                 }
                 if saved_payload:
                     payload["pagination_data"] = saved_payload
+                list_step = "http"
                 try:
+                    if self.observation is not None:
+                        self.observation.requested_pages.add(pages_crawled + 1)
+                        if consecutive_errors:
+                            self.observation.retry_attempts += 1
+                    observe(self.health_monitor, "list_attempt", pages_crawled + 1)
                     resp = self.session.post(self.search_url, json=payload,
                                              headers=self._get_headers(), timeout=15)
+                    if self.health_monitor is not None:
+                        observe(self.health_monitor, "list_status", resp.status_code)
                     resp.raise_for_status()
+                    list_step = "json"
                     data = resp.json()
+                    list_step = "payload"
+                    observe(self.health_monitor, "list_payload", pages_crawled + 1, data)
                     if not isinstance(data, dict) or not isinstance(data.get("list_widgets"), list):
                         print(f"WARNING: DIVAR_LIST_SCHEMA_SUSPECTED page={pages_crawled + 1} "
                               "list_widgets missing or not a list", flush=True)
+                        if self.observation is not None:
+                            self.observation.schema_failures += 1
                         raise RuntimeError("Unexpected Divar list schema")
                     tokens = list(dict.fromkeys(
                         w["data"]["token"] for w in data.get("list_widgets", [])
                         if w.get("widget_type") == "POST_ROW"
                     ))
+                    if self.observation is not None:
+                        self.observation.discovered.update(tokens)
                     if not tokens:
+                        if self.observation is not None:
+                            # No POST_ROW is not proof of a natural end.
+                            self.observation.completion_reason = "EMPTY_LIST_UNVERIFIED"
                         print("No tokens found. Reached end of category.")
                         break
                     existing = self._existing_tokens(tokens)
+                    if self.observation is not None:
+                        self.observation.existing.update(existing - self.observation.accounted)
+                        self.observation.unresolved_details.difference_update(existing - self.observation.schema_details)
                     new_ads_count = 0
                     records = []
                     print(f"Processing Page {pages_crawled + 1} | Found {len(tokens)} ads.")
@@ -170,6 +224,10 @@ class DivarEnterpriseCrawler:
                         if token in existing:
                             continue
                         raw = self.fetch_raw_detail(token)
+                        if self.observation is not None:
+                            self.observation.record_detail(token, raw)
+                            observe(self.health_monitor, "detail_result", token, raw,
+                                    raw is not None and token in self.observation.schema_details)
                         if raw:
                             records.append((token, raw))
                             if len(records) >= 5:
@@ -178,26 +236,50 @@ class DivarEnterpriseCrawler:
                         time.sleep(random.uniform(1.2, 2.8))
                     new_ads_count += self.save_raw_batch(records)
                     print(f"Saved {new_ads_count} new raw listings.")
+                    if self.observation is not None:
+                        self.observation.record_pagination(data.get("pagination"), saved_payload)
                     pagination_data = data.get("pagination", {}).get("data")
                     if not pagination_data:
+                        if self.observation is not None:
+                            self.observation.completion_reason = "PAGINATION_END_UNVERIFIED"
+                            self.observation.completed_pages.add(pages_crawled + 1)
                         break
                     if pagination_data == saved_payload:
                         raise RuntimeError("Pagination did not advance")
                     self._update_state(pages_crawled + 1, pagination_data)
+                    if self.observation is not None:
+                        self.observation.completed_pages.add(pages_crawled + 1)
                     pages_crawled += 1
                     saved_payload = pagination_data
                     consecutive_errors = 0
                     time.sleep(random.uniform(3.0, 5.0))
+                except TrackingAbort:
+                    # An operational table failure must never refetch a page.
+                    raise
                 except Exception as exc:
                     self.db.rollback()
+                    observe(self.health_monitor, "list_error", pages_crawled + 1, list_step)
+                    observe(self.health_monitor, "checkpoint", pages_crawled + 1)
                     consecutive_errors += 1
+                    if self.observation is not None:
+                        self.observation.page_failures += 1
                     print(f"Crawl page failure {consecutive_errors}/{max_attempts}: {exc}")
                     if consecutive_errors >= max_attempts:
                         raise RuntimeError("Crawl stopped after six page failures") from exc
+                    if self.observation is not None:
+                        self.observation.retries_scheduled += 1
                     delay = retry_delays[consecutive_errors - 1]
                     print(f"Retrying page {pages_crawled + 1} in {delay}s", flush=True)
                     time.sleep(delay)
             self._reset_state()
+            if self.observation is not None:
+                if pages_crawled >= self.target_pages:
+                    self.observation.completion_reason = "PAGE_LIMIT"
+                result = self.observation.result()
+                result["complete"] = result["complete"] and self.run_context.valid
+                print(f"TRACKING: crawl ended reason={result['completion_reason']} "
+                      f"complete={result['complete']}", flush=True)
+                return result
             print(f"Crawl mission (Cycle: {cycle_id}) completed successfully.")
         finally:
             self.session.close()

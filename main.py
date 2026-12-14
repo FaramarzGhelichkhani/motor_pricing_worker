@@ -6,9 +6,10 @@ import sys
 import time
 
 import schedule
+from core.crawl_schedule import SLOTS, TEHRAN, active_slots, active_version, EIGHT_SCHEDULE_VERSION
 
 
-def job_crawl_and_process():
+def job_crawl_and_process(tracking_ids=None):
     """وظیفه 1: کرال کردن و سپس پردازش آنی (ساعات 9,20، 15 و 00)"""
     from core.database import get_db
     from core.config import BATCH_SIZE, TARGET_PAGE
@@ -21,61 +22,248 @@ def job_crawl_and_process():
     db_gen = get_db()
     db = next(db_gen)
     
+    context = None
+    processing = None
+    processing_active = False
+    monitor = None
+    prepare_mode = os.getenv("WORKER_OPPORTUNITY_PREPARATION_ENABLED", "false").strip().lower() in ("1", "true", "yes")
     try:
+        if prepare_mode:
+            from opportunities.continuation_recovery import preflight
+            if tracking_ids is None:
+                raise RuntimeError("CONTINUATION_REQUIRES_TRACKED_RUN")
+            preflight(db)
         # 1. اجرای کرالر
         print("start to crawl")
-        crawler = DivarEnterpriseCrawler(db=db, target_pages=TARGET_PAGE)
-        crawler.run(force_new_cycle=True)
+        if tracking_ids is not None:
+            from tasks.cycle_tracking import (start_crawl, mark_crawl_complete, mark_crawl_failed,
+                                              verify_processing_owner, TrackingAbort, OwnershipLost)
+            context = start_crawl(db, *tracking_ids)
+            if health_monitoring_enabled():
+                if processing_tracking_enabled():
+                    from tasks.extraction_health import HealthMonitor, observe
+                    monitor = HealthMonitor()
+                    if os.getenv('DIVAR_HEALTH_ALERT_ENABLED', 'false').strip().lower() in ('1', 'true', 'yes'):
+                        try:
+                            from opportunities.notification_shadow import critical_preview_callback
+                            monitor.notification_preview_callback = critical_preview_callback(context)
+                        except Exception:
+                            print('CRITICAL NOTIFICATION SHADOW: unavailable', flush=True)
+                    observe(monitor, "start_stage", "crawl")
+                else:
+                    print("HEALTH: monitoring requires processing tracking; disabled", flush=True)
+            crawler = None
+            try:
+                crawler = DivarEnterpriseCrawler(db=db, target_pages=TARGET_PAGE, run_context=context)
+                if monitor is not None:
+                    crawler.health_monitor = monitor
+                result = crawler.run(force_new_cycle=True)
+            except Exception as exc:
+                if monitor is not None:
+                    observe(monitor, "end_stage", "crawl")
+                if not isinstance(exc, OwnershipLost):
+                    try:
+                        # Tracking errors are sanitized codes; never persist external exception text.
+                        code = str(exc) if isinstance(exc, TrackingAbort) else "CRAWL_NOT_COMPLETED"
+                        observation = getattr(crawler, "observation", None)
+                        failure_result = observation.result() if observation else {}
+                        if monitor is not None:
+                            failure_result["health"] = observe(monitor, "crawl_report")
+                        mark_crawl_failed(db, context, failure_result, error_code=code)
+                    except Exception:
+                        print("TRACKING: crawl failure marker unavailable", flush=True)
+                raise
+            # A failed/ambiguous completion marker cannot authorize processing.
+            # Do not retry the crawl or overwrite a possibly committed marker.
+            if monitor is not None:
+                observe(monitor, "end_stage", "crawl")
+                result["health"] = observe(monitor, "crawl_report")
+            mark_crawl_complete(db, context, result)
+            verify_processing_owner(db, context)
+            if processing_tracking_enabled():
+                from tasks.processing_tracking import ProcessingMetrics, start_processing, verify_processing_attempt, finalize_run
+                processing = ProcessingMetrics()
+                processing.health_monitor = monitor
+                start_processing(db, context)
+                processing_active = True
+                if monitor is not None:
+                    observe(monitor, "start_stage", "processing")
+        else:
+            if health_monitoring_enabled():
+                print("HEALTH: monitoring requires run and processing tracking; disabled", flush=True)
+            crawler = DivarEnterpriseCrawler(db=db, target_pages=TARGET_PAGE)
+            crawler.run(force_new_cycle=True)
         
         print("🧠 Crawler finished. Starting AI Processor immediately...")
 
-        total_processed = 0
-        consecutive_no_progress = 0 # Batches without finalized listings
+        fresh_first = processing is not None and os.getenv(
+            "WORKER_FRESH_FIRST_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+        if fresh_first:
+            # Canonical membership, not the global backlog, defines this pass.
+            from tasks.processing_selection import process_selected
+            limit = int(os.getenv('WORKER_CURRENT_MAX_BATCHES', '1000'))
+            finalized, attempted = process_selected(
+                db, run_processing_cycle, run_id=context.run_id,
+                batch_size=BATCH_SIZE, max_batches=limit, metrics=processing,
+                verify=lambda: verify_processing_attempt(db, context),
+                pause=lambda: time.sleep(5))
+            processing.returned_finalized += finalized
+            from tasks.processing_selection import pending_tokens
+            stop_reason = "NO_PROGRESS" if pending_tokens(db, run_id=context.run_id, limit=1) else "MEMBERS_COMPLETE"
+        else:
+            total_processed = 0
+            consecutive_no_progress = 0 # Batches without finalized listings
         
-        while True:
-            pending_count = db.query(RawListing).filter(RawListing.is_processed == 0).count()
-            if pending_count == 0:
-                print("🏁 No more raw listings left. Processing queue is completely empty!")
-                break
-                
-            print(f"⏳ Remaining raw listings to process: {pending_count}")
-            
-            processed_in_batch = run_processing_cycle(db, batch_size=BATCH_SIZE)
-            
-            if processed_in_batch == 0:
-                # No progress may mean preparation, API, or database failure.
-                consecutive_no_progress += 1
-                print(f"⚠️ No processing progress (Attempt {consecutive_no_progress}/5). Retrying in 15s...")
-                time.sleep(15)
-                
-                # Stop after five consecutive batches without progress.
-                if consecutive_no_progress >= 5:
-                    print("🚨 Too many batches without progress. Aborting processing shift.")
+            stop_reason = "QUEUE_EMPTY"
+            while True:
+                pending_count = db.query(RawListing).filter(RawListing.is_processed == 0).count()
+                if pending_count == 0:
+                    print("🏁 No more raw listings left. Processing queue is completely empty!")
                     break
-                continue # رفتن به ابتدای حلقه (تلاش مجدد)
                 
-            consecutive_no_progress = 0
-            total_processed += processed_in_batch
-            print(f"📦 Batch done. Total finalized this shift: {total_processed}")
+                print(f"⏳ Remaining raw listings to process: {pending_count}")
             
-            time.sleep(5) # استراحت طبیعی برای جلوگیری از Rate Limit
+                if processing is not None:
+                    verify_processing_attempt(db, context)
+                    processed_in_batch = run_processing_cycle(db, batch_size=BATCH_SIZE, metrics=processing)
+                    processing.returned_finalized += processed_in_batch
+                else:
+                    if context is not None:
+                        verify_processing_owner(db, context)
+                    processed_in_batch = run_processing_cycle(db, batch_size=BATCH_SIZE)
+            
+                if processed_in_batch == 0:
+                    # No progress may mean preparation, API, or database failure.
+                    consecutive_no_progress += 1
+                    print(f"⚠️ No processing progress (Attempt {consecutive_no_progress}/5). Retrying in 15s...")
+                    time.sleep(15)
+                
+                    # Stop after five consecutive batches without progress.
+                    if consecutive_no_progress >= 5:
+                        print("🚨 Too many batches without progress. Aborting processing shift.")
+                        stop_reason = "NO_PROGRESS"
+                        break
+                    continue # رفتن به ابتدای حلقه (تلاش مجدد)
+                
+                consecutive_no_progress = 0
+                total_processed += processed_in_batch
+                print(f"📦 Batch done. Total finalized this shift: {total_processed}")
+            
+                time.sleep(5) # استراحت طبیعی برای جلوگیری از Rate Limit
+        if monitor is not None:
+            observe(monitor, "end_stage", "processing")
+        if processing_active:
+            processing_active = False  # never blindly replay an uncertain finalization
+            outcome = finalize_run(db, context, processing, stop_reason)
+            print(f"TRACKING: processing finalized run_status={outcome['run_status']}", flush=True)
+            if prepare_mode:
+                # Stages 5/6 preparation only: never also enter the legacy LLM path.
+                if (context.valid and outcome['run_status'] in ('SUCCESS', 'PARTIAL')
+                        and outcome['crawl_evidence_valid'] and outcome['member_count_verified']):
+                    from opportunities.continuation_cohort import prepare_cycle
+                    report, recovered_tokens = prepare_cycle(
+                        db, context, run_processing_cycle, batch_size=BATCH_SIZE,
+                        pause=lambda: time.sleep(5))
+                    attempted.update(recovered_tokens)
+                    print(f"CONTINUATION PREPARATION: status={report['status']}", flush=True)
+                    if report['status'] == 'COMPLETE' and os.getenv(
+                            'OPPORTUNITY_LLM_ENABLED', 'false').strip().lower() in ('1','true','yes'):
+                        from opportunities.continuation_dispatch import run_configured_shadow
+                        ranked = run_configured_shadow(db, context)
+                        print(f"CONTINUATION LLM SHADOW: status={ranked['status']}", flush=True)
+                else:
+                    print("CONTINUATION PREPARATION: source run unverified", flush=True)
+            elif (outcome['run_status'] == 'SUCCESS' and
+                    os.getenv('OPPORTUNITY_ENABLED', 'false').strip().lower() in ('1', 'true', 'yes') and
+                    os.getenv('WORKER_ENRICHMENT_ENABLED', 'false').strip().lower() in ('1', 'true', 'yes')):
+                # Shadow-only; the canonical outcome has already committed.
+                try:
+                    from opportunities.enrichment import run_shadow_enrichment
+                    report = run_shadow_enrichment(db, context)
+                    print(f"ENRICHMENT SHADOW: status={report['status']}", flush=True)
+                    if (report['status'] == 'COMPLETE' and
+                            os.getenv('OPPORTUNITY_ENABLED', 'false').strip().lower() in ('1', 'true', 'yes')):
+                        from opportunities.runner import run_shadow_opportunity
+                        opportunity = run_shadow_opportunity(db, context)
+                        print(f"OPPORTUNITY SHADOW: status={opportunity['status']}", flush=True)
+                        if (opportunity['status'] == 'COMPLETE' and
+                                os.getenv('OPPORTUNITY_LLM_ENABLED', 'false').strip().lower() in ('1', 'true', 'yes')):
+                            from opportunities.gemini_adapter import run_configured_shadow
+                            result = run_configured_shadow(db, context)
+                            print(f"LLM SHADOW: status={result['status']}", flush=True)
+                except Exception:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        try:
+                            db.invalidate()
+                        except Exception:
+                            pass
+                    print("ENRICHMENT SHADOW: unavailable; canonical outcome unchanged", flush=True)
+        if fresh_first:
+            # Failure here cannot re-finalize or alter the completed source Run.
+            try:
+                from tasks.processing_selection import process_selected, verify_backlog_owner
+                _, backlog_seen = process_selected(
+                    db, run_processing_cycle, run_id=None, batch_size=BATCH_SIZE,
+                    max_batches=int(os.getenv('WORKER_BACKLOG_MAX_BATCHES', '2')),
+                    exclude=attempted, exclude_open_opportunities=prepare_mode,
+                    verify=lambda: verify_backlog_owner(db, context),
+                    pause=lambda: time.sleep(5))
+            except Exception:
+                db.rollback()
+                print('BACKLOG: bounded pass unavailable; source outcome unchanged', flush=True)
     except Exception as e:
+        if monitor is not None:
+            observe(monitor, "end_stage", "processing")
+        if processing_active:
+            from tasks.cycle_tracking import TrackingAbort
+            if not isinstance(e, TrackingAbort):
+                try:
+                    finalize_run(db, context, processing, "PROCESSOR_EXCEPTION")
+                except TrackingAbort:
+                    print("TRACKING: failure finalization unavailable", flush=True)
         print(f"🔥 Error in Crawl/Process Job: {e}")
         raise
     finally:
         db.close()
+        if context is not None and os.getenv('DAILY_REPORT_ENABLED', 'false').strip().lower() in ('1', 'true', 'yes'):
+            # Shadow report only, separate short operational session; no delivery.
+            try:
+                from opportunities.notification_shadow import record_closing_preview
+                record_closing_preview(context)
+            except Exception:
+                print('DAILY REPORT SHADOW: unavailable', flush=True)
 
 
 def enabled(name):
     return os.getenv(name, "true").strip().lower() in ("1", "true", "yes")
 
 
-def run_child_job(name):
+def run_child_job(name, tracking_ids=None, without_tracking=False):
     # Imports happen only inside the child, never in the long-lived scheduler.
     if not enabled("WORKER_SCHEDULER_ENABLED"):
         raise SystemExit("Worker scheduler disabled; job execution refused.")
     if name == "crawl_and_process":
-        job_crawl_and_process()
+        if processing_tracking_enabled() and not run_tracking_enabled():
+            raise SystemExit("Processing tracking requires run tracking")
+        if without_tracking and run_tracking_enabled():
+            raise SystemExit("TRACKING: untracked override refused while tracking enabled")
+        if tracking_ids is None and run_tracking_enabled():
+            from tasks.cycle_tracking import prepare_run, TrackingAbort
+            try:
+                context = prepare_run()
+                tracking_ids = (context.run_id, context.attempt_id)
+            except TrackingAbort as exc:
+                raise SystemExit(f"TRACKING: manual registration refused: {exc}") from None
+            except Exception:
+                raise SystemExit("TRACKING: manual registration could not be verified") from None
+        if tracking_ids is None:
+            job_crawl_and_process()
+        else:
+            if not run_tracking_enabled():
+                raise SystemExit("Tracking context supplied while tracking disabled")
+            job_crawl_and_process(tracking_ids)
     elif name == "zero_prices":
         from tasks.zero_prices_task import sync_zero_prices_task
         sync_zero_prices_task()
@@ -92,7 +280,20 @@ def run_child_job(name):
         raise SystemExit(f"Unknown Worker job: {name}")
 
 
-def run_scheduled_job(name):
+def health_monitoring_enabled():
+    return os.getenv("DIVAR_HEALTH_MONITORING_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+
+
+def processing_tracking_enabled():
+    return os.getenv("WORKER_PROCESSING_TRACKING_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+
+
+def run_tracking_enabled():
+    # New flags default OFF. Do not use enabled(), whose default is true.
+    return os.getenv("WORKER_RUN_TRACKING_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+
+
+def run_scheduled_job(name, scheduled_slot=None):
     if not enabled("WORKER_SCHEDULER_ENABLED"):
         return
     env = dict(os.environ)
@@ -106,6 +307,29 @@ def run_scheduled_job(name):
         command = [sys.executable, "-u", "-m", "tasks.estimator_runner", "--publish"]
     else:
         command = [sys.executable, "-u", os.path.abspath(__file__), "--run-job", name]
+    context = None
+    if name == "crawl_and_process" and processing_tracking_enabled() and not run_tracking_enabled():
+        print("TRACKING: processing tracking requires run tracking; not spawning", flush=True)
+        return
+    if name == "crawl_and_process" and run_tracking_enabled():
+        from tasks.cycle_tracking import prepare_run, DuplicateSlot, TrackingAbort
+        if scheduled_slot is None or scheduled_slot is False:
+            print("TRACKING: scheduled slot missing; not spawning", flush=True)
+            return
+        try:
+            context = prepare_run(scheduled_slot)
+        except DuplicateSlot:
+            print("TRACKING: duplicate scheduled slot; skipped", flush=True)
+            return
+        except TrackingAbort as exc:
+            print(f"TRACKING: registration refused; not spawning: {exc}", flush=True)
+            return
+        except Exception:
+            print("TRACKING: registration could not be verified; not spawning", flush=True)
+            return
+        if context is not None:
+            command.extend(["--tracking-run", str(context.run_id),
+                            "--tracking-attempt", str(context.attempt_id)])
     print(f"Starting isolated Worker job: {name}", flush=True)
     try:
         # Keep the original blocking/serial scheduling semantics.
@@ -113,21 +337,63 @@ def run_scheduled_job(name):
         print(f"Worker job exited successfully: {name}", flush=True)
     except (subprocess.CalledProcessError, OSError) as exc:
         print(f"Worker job process failed: {name}: {exc}", flush=True)
+        if context is not None:
+            from tasks.cycle_tracking import mark_spawn_failed
+            try:
+                mark_spawn_failed(context, "SPAWN_FAILED" if isinstance(exc, OSError)
+                                  else "CHILD_EXIT_BEFORE_CRAWL")
+            except Exception:
+                # The child may already have started. Never overwrite its outcome.
+                print("TRACKING: spawn failure marker not applicable or unavailable", flush=True)
 
 
 def job_train_and_transfer():
     run_scheduled_job("estimator")
 
 
+def register_crawl_job(at):
+    job = schedule.every().day.at(at)
+
+    def callback():
+        if not run_tracking_enabled():
+            return run_scheduled_job("crawl_and_process")
+        from zoneinfo import ZoneInfo
+        # schedule 1.2.2 stores next_run as naive *system-local* time.
+        # It is still the due slot when Job.run invokes the callback.
+        try:
+            due = job.next_run.astimezone(ZoneInfo(TEHRAN))
+        except (ValueError, KeyError, AttributeError):
+            print("TRACKING: due slot unavailable; not spawning", flush=True)
+            return
+        if due.strftime("%H:%M") != at:
+            # No invented timestamp if the runtime timezone disagrees.
+            print("TRACKING: scheduler timezone mismatch; not spawning", flush=True)
+            return
+        return run_scheduled_job("crawl_and_process", scheduled_slot=due)
+
+    job.do(callback)
+    return job
+
+
 def register_jobs():
-    for at in ("09:00", "15:00", "20:30", "00:00"):
-        schedule.every().day.at(at).do(run_scheduled_job, "crawl_and_process")
+    if active_version() == EIGHT_SCHEDULE_VERSION:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        if not run_tracking_enabled() or datetime.now().astimezone().utcoffset() != datetime.now(ZoneInfo(TEHRAN)).utcoffset():
+            raise SystemExit("Eight-slot scheduler requires run tracking and Tehran runtime timezone")
+    # At shared due times, maintenance/reference jobs run first; scheduler
+    # remains serial and the crawl keeps its original due-slot identity.
     schedule.every().day.at("22:30").do(run_scheduled_job, "zero_prices")
     schedule.every().day.at("23:00").do(run_scheduled_job, "factory_prices")
     schedule.every().day.at("23:30").do(run_scheduled_job, "dollar_price")
     if enabled("ESTIMATOR_ENABLED"):
         schedule.every().day.at("03:00").do(job_train_and_transfer)
     schedule.every().day.at("06:00").do(run_scheduled_job, "update_main")
+    for at in active_slots():
+        if run_tracking_enabled():
+            register_crawl_job(at)
+        else:
+            schedule.every().day.at(at).do(run_scheduled_job, "crawl_and_process")
 
 
 def stop_scheduler(signum, frame):
@@ -139,11 +405,36 @@ if __name__ == "__main__":
     from dotenv import load_dotenv
     load_dotenv()
 
-    if len(sys.argv) == 3 and sys.argv[1] == "--run-job":
-        run_child_job(sys.argv[2])
+    if len(sys.argv) == 5 and sys.argv[1] == "--reconcile-stopped-run" and sys.argv[4] == "--all-writers-stopped":
+        # Explicit operator-only reconciliation; never automatically invoked.
+        if not (run_tracking_enabled() and processing_tracking_enabled()):
+            raise SystemExit("Both tracking flags must be enabled for reconciliation")
+        from core.database import SessionLocal
+        from tasks.processing_tracking import recover_stopped_run
+        from tasks.cycle_tracking import TrackingAbort
+        try:
+            with SessionLocal() as db:
+                outcome = recover_stopped_run(db, sys.argv[2], sys.argv[3], stopped_owner_confirmed=True)
+            print(f"TRACKING: reconciliation run_status={outcome['run_status']}", flush=True)
+        except (TrackingAbort, ValueError):
+            raise SystemExit("Reconciliation refused or unconfirmed; inspect durable state") from None
+        sys.exit(0)
+
+    if len(sys.argv) >= 3 and sys.argv[1] == "--run-job":
+        name = sys.argv[2]
+        args = sys.argv[3:]
+        if not args:
+            run_child_job(name)
+        elif name == "crawl_and_process" and args == ["--without-tracking"]:
+            run_child_job(name, without_tracking=True)
+        elif (name == "crawl_and_process" and len(args) == 4 and
+              args[0] == "--tracking-run" and args[2] == "--tracking-attempt"):
+            run_child_job(name, tracking_ids=(args[1], args[3]))
+        else:
+            raise SystemExit("Invalid Worker job arguments")
         sys.exit(0)
     if len(sys.argv) != 1:
-        raise SystemExit("Usage: main.py [--run-job NAME]")
+        raise SystemExit("Usage: main.py [--run-job NAME | --reconcile-stopped-run RUN_ID ATTEMPT_ID --all-writers-stopped]")
 
     signal.signal(signal.SIGTERM, stop_scheduler)
     print("Initializing Motor Pricing Worker Daemon...", flush=True)
