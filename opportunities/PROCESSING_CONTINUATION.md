@@ -275,3 +275,24 @@ remain separate evidence gates. Do not claim PG PASS until executed.
 The continuation projection uses a separate SQLAlchemy Table so schema
 translation applies to PostgreSQL acceptance tests. Preflight checks the
 mapped relation's validated 005 constraint, not hardcoded public in tests.
+
+## Remote PostgreSQL acceptance (AsiaTech)
+
+The dedicated test runner can now read PHASE1A_TEST_DATABASE_URL from the
+project .env (an explicitly exported value takes precedence). It never loads
+DATABASE_URL as a test fallback. For the existing remote-asiatech.runflare.com
+endpoint run python -X utf8 tests/run_phase1a_tests.py --postgres
+--allow-remote-postgres (one command). Loopback remains supported without the
+extra flag. The database must be phase1a_test, with an explicit port and a
+dedicated non-admin role. Only optional sslmode=require/verify-full is accepted.
+Default libpq TLS negotiation is unchanged when sslmode is omitted; it does
+not guarantee encryption. No other remote host, connection option, or database
+is permitted. Python network blocking and exact libpq connection fencing remain.
+The remote proxy can report a different internal server IP and port; actual
+database/user and privilege checks remain mandatory before DDL.
+
+The existing test database must have empty public schema. Grant the test role
+CONNECT and CREATE on phase1a_test, plus USAGE and CREATE on its public schema
+(needed for the existing literal migration test). No superuser, database/role
+creation, replication or bypass-RLS attributes; no grants on operational DBs.
+No automatic removal of pre-existing tables. No production migration/deploy.

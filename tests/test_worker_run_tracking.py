@@ -1,7 +1,7 @@
 """Phase 1A tests. Synthetic HTTP only; SQLite by default, optional isolated PG.
 
 SQLite uses disposable files by default. Optional PG requires the dedicated
-runner --postgres flag, explicit loopback phase1a_test DB and limited test role.
+runner --postgres flag, an approved phase1a_test endpoint and limited test role.
 No Docker required. Never use production.
 """
 import os
@@ -23,7 +23,7 @@ if os.getenv("PHASE1A_ISOLATED_TEST") != "1":
     raise unittest.SkipTest("Use python tests/run_phase1a_tests.py")
 
 from sqlalchemy import create_engine, select, inspect, text, insert, update, event
-from sqlalchemy.engine import make_url
+from phase1a_pg_config import validate_test_url, backend_matches, REMOTE_APPROVAL
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import DBAPIError
 from core.database import Base
@@ -771,11 +771,11 @@ MIGRATION_1B = MIGRATION.with_name("002_worker_processing_completion.sql")
 
 
 def _pg_admin(test):
-    url = make_url(os.environ["PHASE1A_TEST_DATABASE_URL"])
-    if (url.drivername not in ("postgresql", "postgresql+psycopg2")
-            or url.host not in ("127.0.0.1", "::1") or not url.port
-            or url.database != "phase1a_test" or not url.username or url.query):
-        test.fail("Use explicit loopback phase1a_test with a dedicated limited role and no URL options")
+    try:
+        url = validate_test_url(os.environ.get("PHASE1A_TEST_DATABASE_URL"),
+                                allow_remote=os.getenv(REMOTE_APPROVAL) == "1")
+    except ValueError:
+        test.fail("Use an explicitly approved phase1a_test endpoint with a dedicated limited role")
     engine = create_engine(url)
     test.addCleanup(engine.dispose)
     with engine.connect() as conn:
@@ -783,14 +783,22 @@ def _pg_admin(test):
             SELECT current_database() AS db, current_user AS usr,
                    host(inet_server_addr()) AS server, inet_server_port() AS port,
                    r.rolsuper, r.rolcreaterole, r.rolcreatedb, r.rolreplication,
-                   r.rolbypassrls
+                   r.rolbypassrls,
+                   has_database_privilege(current_user, current_database(), 'CREATE') AS db_create,
+                   has_schema_privilege(current_user, 'public', 'USAGE') AS public_usage,
+                   has_schema_privilege(current_user, 'public', 'CREATE') AS public_create,
+                   NOT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                       WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','f','S')) AS public_empty
             FROM pg_roles r WHERE r.rolname = current_user
         """)).mappings().one()
-        if (row["db"] != url.database or row["usr"] != url.username
-                or row["server"] != url.host or row["port"] != url.port
+        if (not backend_matches(url, row)
                 or any(row[k] for k in ("rolsuper", "rolcreaterole", "rolcreatedb",
                                         "rolreplication", "rolbypassrls"))):
             test.fail("PostgreSQL endpoint or least-privilege test role could not be verified")
+        if not all(row[k] for k in ("db_create", "public_usage", "public_create")):
+            test.fail("Grant CREATE on phase1a_test and USAGE, CREATE on its public schema to the test role")
+        if not row["public_empty"]:
+            test.fail("PostgreSQL tests require an empty disposable public schema; no automatic cleanup")
     return engine, url
 
 

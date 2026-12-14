@@ -1,4 +1,4 @@
-"""Isolated test runner; no Docker, real network or production credentials.
+"""Isolated test runner; no Docker, provider network or production credentials.
 
     python tests/run_phase1a_tests.py --baseline
     python tests/run_phase1a_tests.py
@@ -6,17 +6,20 @@
 Optional PostgreSQL integration is for a reviewer-owned disposable database only:
     PHASE1A_TEST_DATABASE_URL=postgresql+psycopg2://...@127.0.0.1:PORT/phase1a_test
     python tests/run_phase1a_tests.py --postgres
+For the approved AsiaTech remote endpoint add --allow-remote-postgres.
+Only the dedicated test URL can be read from the project .env.
 Use a dedicated non-superuser role and empty public schema. No implicit opt-in.
 """
 import argparse
 import os
 from pathlib import Path
-import re
 import socket
 import sys
 import unittest
 
 import dotenv
+from phase1a_pg_config import (read_test_url, validate_test_url, expected_connect_kwargs,
+                               native_connection_allowed, REMOTE_APPROVAL)
 
 
 def isolated_environment(inherited, postgres=False):
@@ -66,13 +69,17 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--baseline", action="store_true", help="Existing tests only")
     parser.add_argument("--postgres", action="store_true", help="Explicit disposable PostgreSQL integration opt-in")
+    parser.add_argument("--allow-remote-postgres", action="store_true",
+                        help="Explicitly allow the approved AsiaTech phase1a_test endpoint")
     args = parser.parse_args()
+    if args.allow_remote_postgres and not args.postgres:
+        parser.error("--allow-remote-postgres requires --postgres")
     if args.baseline and args.postgres:
         parser.error("--postgres is only for the full suite")
-    pg_url = os.environ.get("PHASE1A_TEST_DATABASE_URL") if args.postgres else None
-    if args.postgres and not pg_url:
-        parser.error("--postgres requires PHASE1A_TEST_DATABASE_URL")
     root = Path(__file__).resolve().parents[1]
+    pg_url = read_test_url(root, os.environ) if args.postgres else None
+    if args.postgres and not pg_url:
+        parser.error("--postgres requires PHASE1A_TEST_DATABASE_URL in environment or project .env")
     os.chdir(root)
     sys.path.insert(0, str(root))
     sys.dont_write_bytecode = True
@@ -98,6 +105,7 @@ def main():
         "opportunities/continuation_dispatch.py", "tests/test_opportunity_continuation_dispatch.py",
         "tests/test_opportunity_eight_slots.py",
         "tests/test_opportunity_continuation_postgres.py",
+        "tests/phase1a_pg_config.py", "tests/test_opportunity_postgres_config.py",
         "tests/test_opportunity_continuation_prepare.py", "tests/test_opportunity_continuation_science.py",
         "opportunities/detector.py", "opportunities/market.py", "opportunities/runner.py",
         "tests/test_opportunity_detector.py", "tests/test_opportunity_market.py",
@@ -124,19 +132,13 @@ def main():
     allowed_native = []
     pg_expected = None
     if args.postgres:
-        from sqlalchemy.engine import make_url
         try:
-            url = make_url(pg_url)
-            if (url.drivername not in ("postgresql", "postgresql+psycopg2")
-                    or url.host not in ("127.0.0.1", "::1") or not url.port
-                    or url.database != "phase1a_test" or not url.username
-                    or url.password is None or url.query):
-                raise ValueError("Invalid test endpoint")
-            pg_expected = {"dbname": url.database, "user": url.username, "password": url.password,
-                           "host": url.host, "port": url.port}
-        except Exception:
-            parser.error("Use explicit loopback phase1a_test URL with port, dedicated user/password and no options")
+            url = validate_test_url(pg_url, allow_remote=args.allow_remote_postgres)
+            pg_expected = expected_connect_kwargs(url)
+        except ValueError as exc:
+            parser.error(str(exc))
         os.environ["PHASE1A_TEST_DATABASE_URL"] = pg_url
+        os.environ[REMOTE_APPROVAL] = "1" if args.allow_remote_postgres else "0"
 
     def deny_network(*a, **k):
         attempts.append(1)
@@ -153,11 +155,7 @@ def main():
     native_connect = psycopg2.connect
 
     def guarded_pg_connect(*a, **kw):
-        options = kw.get("options", "")
-        safe_options = not options or re.fullmatch(r"-csearch_path=phase1a_[0-9a-f]{32}", options)
-        if (pg_expected is None or a or not safe_options
-                or set(kw) - (set(pg_expected) | {"options"})
-                or any(kw.get(k) != v for k, v in pg_expected.items())):
+        if not native_connection_allowed(pg_expected, a, kw):
             attempts.append(1)
             raise OSError("Unapproved native PostgreSQL connection blocked")
         allowed_native.append(1)
