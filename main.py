@@ -6,7 +6,7 @@ import sys
 import time
 
 import schedule
-from core.crawl_schedule import SLOTS, TEHRAN
+from core.crawl_schedule import SLOTS, TEHRAN, active_slots, active_version, EIGHT_SCHEDULE_VERSION
 
 
 def job_crawl_and_process(tracking_ids=None):
@@ -166,6 +166,11 @@ def job_crawl_and_process(tracking_ids=None):
                         pause=lambda: time.sleep(5))
                     attempted.update(recovered_tokens)
                     print(f"CONTINUATION PREPARATION: status={report['status']}", flush=True)
+                    if report['status'] == 'COMPLETE' and os.getenv(
+                            'OPPORTUNITY_LLM_ENABLED', 'false').strip().lower() in ('1','true','yes'):
+                        from opportunities.continuation_dispatch import run_configured_shadow
+                        ranked = run_configured_shadow(db, context)
+                        print(f"CONTINUATION LLM SHADOW: status={ranked['status']}", flush=True)
                 else:
                     print("CONTINUATION PREPARATION: source run unverified", flush=True)
             elif (outcome['run_status'] == 'SUCCESS' and
@@ -371,17 +376,24 @@ def register_crawl_job(at):
 
 
 def register_jobs():
-    for at in SLOTS:
-        if run_tracking_enabled():
-            register_crawl_job(at)
-        else:
-            schedule.every().day.at(at).do(run_scheduled_job, "crawl_and_process")
+    if active_version() == EIGHT_SCHEDULE_VERSION:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        if not run_tracking_enabled() or datetime.now().astimezone().utcoffset() != datetime.now(ZoneInfo(TEHRAN)).utcoffset():
+            raise SystemExit("Eight-slot scheduler requires run tracking and Tehran runtime timezone")
+    # At shared due times, maintenance/reference jobs run first; scheduler
+    # remains serial and the crawl keeps its original due-slot identity.
     schedule.every().day.at("22:30").do(run_scheduled_job, "zero_prices")
     schedule.every().day.at("23:00").do(run_scheduled_job, "factory_prices")
     schedule.every().day.at("23:30").do(run_scheduled_job, "dollar_price")
     if enabled("ESTIMATOR_ENABLED"):
         schedule.every().day.at("03:00").do(job_train_and_transfer)
     schedule.every().day.at("06:00").do(run_scheduled_job, "update_main")
+    for at in active_slots():
+        if run_tracking_enabled():
+            register_crawl_job(at)
+        else:
+            schedule.every().day.at(at).do(run_scheduled_job, "crawl_and_process")
 
 
 def stop_scheduler(signum, frame):

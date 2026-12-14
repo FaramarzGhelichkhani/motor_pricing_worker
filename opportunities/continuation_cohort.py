@@ -32,14 +32,22 @@ class Snapshot:
     stopped: dict
 
 
-def load_snapshot(db, host, old_tokens, now, *, lock=False):
+def load_snapshot(db, host, old_tokens, now, *, lock=False, exact_tokens=None):
     """One canonical SELECT, not concatenated per-Run frames (dtype drift)."""
     from core.models import ProcessedListing
     from . import enrichment as en, runner as op
     scope = (M.c.run_id == host['run_id']) | M.c.token.in_(tuple(old_tokens))
-    stmt = select(M).where(scope, M.c.opportunity_status.in_(tuple(sorted(OPEN))),
-        M.c.first_seen_at <= now, M.c.opportunity_updated_at <= now,
-        M.c.opportunity_expires_at >= now).order_by(M.c.token).limit(recovery.MAX_MEMBERS+1)
+    if exact_tokens is None:
+        stmt = select(M).where(scope, M.c.opportunity_status.in_(tuple(sorted(OPEN))),
+            M.c.first_seen_at <= now, M.c.opportunity_updated_at <= now,
+            M.c.opportunity_expires_at >= now)
+    else:
+        # Exact originally ready scope, including finalized non-shortlisted
+        # and currently reserved members. Reading is not replay authorization.
+        if len(exact_tokens) > recovery.MAX_MEMBERS or len(set(exact_tokens)) != len(exact_tokens):
+            raise Error('MIXED_CANONICAL_COHORT_INVALID')
+        stmt = select(M).where(M.c.token.in_(tuple(exact_tokens)))
+    stmt = stmt.order_by(M.c.token).limit(recovery.MAX_MEMBERS+1)
     selected = list(db.execute(stmt.with_for_update() if lock else stmt).mappings())
     if len(selected) > recovery.MAX_MEMBERS:
         raise Error('MEMBER_COHORT_LIMIT')
@@ -115,12 +123,46 @@ def input_contract(frame):
                 row_order='TOKEN_ASC')
 
 
+def science_hash(snapshot, evidence):
+    """Hash exact scientific inputs plus all trusted extraction/display inputs."""
+    from . import enrichment as en
+    return digest(dict(contract=input_contract(snapshot.frame), evidence=evidence,
+        origins={t:snapshot.origins[t] for t in snapshot.frame['token']},
+        first_seen={t:snapshot.states[t].first_seen_at.isoformat() for t in snapshot.frame['token']},
+        health=snapshot.health,
+        extras={t:{k:en._scalar(v) for k,v in x.items()} for t,x in snapshot.extras.items()}))
+
+
 def _base_report(snapshot):
     return dict(version=VERSION, status='COMPLETE', mode='SHADOW', evaluation_authorized=False,
                 delivery_authorized=False, fallback_authorized=False, reference=None,
                 input_contract=input_contract(snapshot.frame), origins=snapshot.origins,
                 members={t:{'reason':r} for t,r in snapshot.stopped.items()}, shortlist=[],
                 groups={}, local_samples={}, counts={}, evidence_hashes={}, remaining_models={})
+
+
+def submission_scope(selected, priced, counts, models, config):
+    """Preserve mathematical top-N; defer only incompatible model budgets.
+
+    One request has one model. Choose the model covering most of the top-N
+    when there is no common one, preferring primary on a tie. Never promote
+    a lower economic rank past the configured top-N or reset member attempts.
+    """
+    for c in selected[config.max_candidates:]:
+        priced[c['token']]['status'] = 'SHORTLIST_LIMIT'
+    top = selected[:config.max_candidates]
+    if top:
+        common = set.intersection(*(set(models[c['token']]) for c in top))
+        if not common:
+            target = max((config.model,config.reserve_model),
+                key=lambda model:sum(model in models[c['token']] for c in top))
+            deferred = [c for c in top if target not in models[c['token']]]
+            for c in deferred:
+                priced[c['token']]['status'] = 'MODEL_BUDGET_DEFERRED'
+            counts['MODEL_BUDGET_DEFERRED'] = len(deferred)
+            top = [c for c in top if target in models[c['token']]]
+    counts['SHORTLIST'] = len(top)
+    return top
 
 
 def compute(db, host, snapshot, now):
@@ -135,6 +177,8 @@ def compute(db, host, snapshot, now):
         if stamp(bundle['created_at']) > cutoff:
             raise Error('REFERENCE_CREATED_AFTER_CUTOFF')
         _, evidence = scientific_inputs(snapshot, bundle)
+        report['science_tokens'] = list(snapshot.frame['token'])
+        report['science_sha256'] = science_hash(snapshot, evidence)
         candidates, decisions, watch_hash = op._verified_candidates(snapshot.frame, {}, snapshot.provenance,
             snapshot.extras, evidence, snapshot.health, bundle)
         report['members'].update(decisions)
@@ -170,6 +214,9 @@ def compute(db, host, snapshot, now):
         if frozen['reference'] != dict({k:bundle[k] for k in REF_FIELDS}, publication_id=publication):
             raise Error('REFERENCE_CHANGED_DURING_EVALUATION')
         selected, priced, counts = d.shortlist(allowed, cells, pinned)
+        selected = submission_scope(selected,priced,counts,report['remaining_models'],config)
+        report['max_candidates'] = config.max_candidates
+        report['hard_filter_pass_count'] = len(candidates)
         report.update(reference=frozen, counts=counts)
         report['members'].update(priced)
         for rank,c in enumerate(selected,1):

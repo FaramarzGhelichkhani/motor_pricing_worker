@@ -12,7 +12,7 @@ from uuid import uuid4
 from sqlalchemy import (Table, Column, MetaData, String, Text, Uuid, Date,
                         DateTime, Integer, JSON, select, insert, update, text)
 from sqlalchemy.dialects.postgresql import JSONB
-from .notification_render import aware, opportunity_parts, ranked_cards, TTL, TEHRAN
+from .notification_render import aware, opportunity_parts, ranked_cards, TTL, TEHRAN, candidate_expiry
 from .notification_reports import daily_text, expected_slots, slot_rows
 from .bale import DeliveryResult, MAX_TEXT, text_units
 
@@ -72,6 +72,29 @@ def _expired(row, now):
 
 def _hash(payload):
     return sha256(payload.encode('utf-8')).hexdigest()
+
+
+def select_opportunities(candidates, previous_tokens, used, now, *, max_per_run=15, max_per_day=30):
+    """Shared deterministic cap/dedup/expiry selection for preview and outbox.
+
+    Shadow callers supply simulated prior selections, never actual reservations.
+    Live callers supply durable outbox reservations under the day lock.
+    """
+    now = aware(now)
+    tokens = list(previous_tokens)
+    if (type(used) is not int or len(tokens) != used or len(set(tokens)) != used
+            or not all(isinstance(t, str) and t for t in tokens) or not 0 <= used <= 30
+            or type(max_per_run) is not int or not 0 <= max_per_run <= 15
+            or type(max_per_day) is not int or not 0 <= max_per_day <= 30
+            or len(candidates) > 30 or len({c.token for c in candidates}) != len(candidates)):
+        raise OutboxUnavailable('QUOTA_LEDGER_UNVERIFIED')
+    seen = set(tokens)
+    fresh = [c for c in candidates if c.token not in seen and c.first_seen_at <= now <= candidate_expiry(c)]
+    selected = fresh[:min(max_per_run, max(0, max_per_day-used))]
+    return selected, dict(ranked=len(candidates), duplicate=sum(c.token in seen for c in candidates),
+        expired_or_future=sum(c.token not in seen and not c.first_seen_at <= now <= candidate_expiry(c) for c in candidates),
+        run_limit_excluded=max(0,len(fresh)-max_per_run),
+        quota_excluded=min(len(fresh),max_per_run)-len(selected))
 
 
 class Outbox:
@@ -177,6 +200,10 @@ class Outbox:
                     or any(v.get('delivery_authorized') is not True or v.get('evaluation_authorized') is not True for v in (opp,llm))
                     or run['metrics']['processing'].get('recovered') is not False):
                 raise OutboxUnavailable('SHADOW_OR_UNAUTHORIZED')
+            # Mixed continuation remains Shadow-only until a separately
+            # approved live ownership/evidence verifier is implemented.
+            if llm.get('continuation_version') is not None:
+                raise OutboxUnavailable('MIXED_LIVE_AUTHORIZATION_REQUIRED')
             if type(llm.get('max_per_run')) is not int or not 0 <= llm['max_per_run'] <= 15:
                 raise OutboxUnavailable('RANK_LIMIT_INVALID')
             candidates = ranked_cards(opp, llm)
@@ -184,15 +211,8 @@ class Outbox:
             reserved = [r for r in rows if r['event_type'] == 'OPPORTUNITY']
             tokens = [t for r in reserved for t in r['candidate_tokens']]
             used = sum(r['opportunity_count'] for r in reserved)
-            if len(tokens) != used or len(set(tokens)) != used or used > 30:
-                raise OutboxUnavailable('QUOTA_LEDGER_UNVERIFIED')
-            available = [c for c in candidates if c.token not in tokens and c.first_seen_at <= now <= c.first_seen_at+TTL]
-            run_cap = min(max_per_run, llm['max_per_run'])
-            selected = available[:min(run_cap, max(0, max_per_day-used))]
-            selection = dict(ranked=len(candidates), duplicate=sum(c.token in tokens for c in candidates),
-                             expired_or_future=sum(c.token not in tokens and not c.first_seen_at <= now <= c.first_seen_at+TTL for c in candidates),
-                             run_limit_excluded=max(0,len(available)-run_cap),
-                             quota_excluded=min(len(available),run_cap)-len(selected))
+            selected, selection = select_opportunities(candidates, tokens, used, now,
+                max_per_run=min(max_per_run,llm['max_per_run']), max_per_day=max_per_day)
             slot = aware(run['scheduled_slot']).astimezone(TEHRAN).strftime('%H:%M')
             parts = opportunity_parts(selected, day, slot, used+len(selected), llm['model'],
                                       prompt_version=llm.get('prompt_version'))

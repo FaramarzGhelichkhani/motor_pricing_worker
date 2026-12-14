@@ -1,23 +1,33 @@
 """Read existing metrics only. Missing observations are never invented as zero."""
 from collections import Counter
 from datetime import datetime, timedelta, time
-from core.crawl_schedule import SLOTS, SCHEDULE_VERSION
+from core.crawl_schedule import SLOTS, SCHEDULE_VERSION, active_version, slots_for
 from .notification_render import TEHRAN, aware, safe
 from .bale import MAX_TEXT, text_units
 
 
-def expected_slots(day):
+def expected_slots(day, version=None):
     return {s: datetime.combine(day + timedelta(days=s == '00:00'),
-                                time.fromisoformat(s), tzinfo=TEHRAN) for s in SLOTS}
+                                time.fromisoformat(s), tzinfo=TEHRAN) for s in slots_for(version or active_version())}
+
+
+def report_version(rows):
+    versions = {r['schedule_version'] for r in rows if r['trigger_type'] == 'SCHEDULED'}
+    if len(versions) > 1:
+        raise ValueError('MIXED_SCHEDULE_DAY')
+    version = next(iter(versions), active_version())
+    slots_for(version)
+    return version
 
 
 def slot_rows(day, rows):
-    slots = expected_slots(day)
+    version = report_version(rows)
+    slots = expected_slots(day, version)
     result = {}
     for row in rows:
         if row['trigger_type'] != 'SCHEDULED':
             continue
-        if row['schedule_version'] != SCHEDULE_VERSION or row['operational_day'] != day:
+        if row['schedule_version'] != version or row['operational_day'] != day:
             raise ValueError('SCHEDULE_CONTRACT_CHANGED')
         stamp = aware(row['scheduled_slot']).astimezone(TEHRAN)
         slot = stamp.strftime('%H:%M')
@@ -63,19 +73,33 @@ def critical_text(assessment, slot):
     return '\n'.join(lines)
 
 
+def _report_metrics(row):
+    """Project mixed preparation into the report's existing statistics fields."""
+    metrics = row.get('metrics', {})
+    if not isinstance(metrics,dict):
+        return {}
+    mixed = metrics.get('continuation_preparation')
+    if 'opportunity' not in metrics and isinstance(mixed,dict):
+        frozen = mixed.get('reference') or {}
+        return dict(metrics,opportunity=dict(mixed,release=frozen.get('release'),
+            reference=frozen.get('reference')))
+    return metrics
+
+
 def daily_text(day, rows, outbox_rows, *, shadow):
     slots = slot_rows(day, rows)
-    metrics = [slots[s]['metrics'] for s in SLOTS if s in slots and isinstance(slots[s].get('metrics'), dict)]
+    schedule_slots = slots_for(report_version(rows))
+    metrics = [_report_metrics(slots[s]) for s in schedule_slots if s in slots and isinstance(slots[s].get('metrics'), dict)]
     statuses = Counter()
     summaries = []
     health_lines = []
-    for slot in SLOTS:
+    for slot in schedule_slots:
         r = slots.get(slot)
         status = r['run_status'] if r else 'MISSED'
         if r and (r.get('finished_at') is None or status == 'RUNNING'):
             status = 'UNFINISHED'
         statuses[status] += 1
-        m = r.get('metrics', {}) if r else {}
+        m = _report_metrics(r) if r else {}
         llm = lookup(m, 'llm_reranking') or {}
         opp = lookup(m, 'opportunity') or {}
         severity = lookup(m, 'health', 'assessment', 'severity') or 'نامشخص'
@@ -111,10 +135,10 @@ def daily_text(day, rows, outbox_rows, *, shadow):
     rss = [v for v in rss if type(v) is int and v >= 0]
     lines = [' *گزارش روزانه همراه موتور* ', f'روز عملیاتی تهران: {day.isoformat()}',
              'پیش‌نمایش Shadow؛ هیچ ارسال واقعی انجام نشده' if shadow else 'وضعیت تحویل در لحظه بستن گزارش',
-             'وضعیت: ' + ('نیازمند بررسی' if health_lines or statuses['SUCCESS'] != 4 else 'چهار نوبت موفق؛ سلامت جداگانه بررسی شود')]
+             'وضعیت: ' + ('نیازمند بررسی' if health_lines or statuses['SUCCESS'] != len(schedule_slots) else 'همه نوبت‌ها موفق؛ سلامت جداگانه بررسی شود')]
     if health_lines:
         lines += ['هشدار سلامت؛ بررسی داده و توقف ارزیابی آسیب‌دیده:'] + health_lines
-    lines += ['────────────────', 'نوبت‌ها (۴ مورد مورد انتظار)'] + summaries
+    lines += ['────────────────', f'نوبت‌ها ({len(schedule_slots)} مورد مورد انتظار)'] + summaries
     lines += ['────────────────', 'کرال',
               f'صفحات کامل: {total(metrics, "pages_completed")} | آگهی جدید: {total(metrics, "inserted_tokens")}',
               f'جزئیات حل‌نشده: {total(metrics, "detail_transient_unresolved")} | retry: {total(metrics, "retry_attempts")}',
@@ -147,8 +171,8 @@ def daily_text(day, rows, outbox_rows, *, shadow):
               f'Peak RSS فرایند: {number(max(rss)/1048576 if rss else None)} MiB',
               f'پیام‌های SENT/UNKNOWN/FAILED: {messages["SENT"]}/{messages["UNKNOWN"]}/{messages["FAILED"]}',
               'Release / Reference:']
-    for slot in SLOTS:
-        m = slots.get(slot, {}).get('metrics', {})
+    for slot in schedule_slots:
+        m = _report_metrics(slots.get(slot, {}))
         release = lookup(m, 'opportunity', 'release', 'date')
         ref = lookup(m, 'opportunity', 'reference', 'reference_version')
         lines.append(f'{slot}: release {safe(release,30)} | reference {safe(ref,40)}')

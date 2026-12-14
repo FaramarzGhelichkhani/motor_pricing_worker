@@ -193,3 +193,54 @@ expiry policy and shared notification caps. Do not enable preparation on a live
 worker merely because the code is committed. A historical legacy member requires
 separately approved reconciliation; disabling the flag does not backfill or reset
 any member state. Keep prior operational evidence for rollback.
+
+## Stages 7/8 — opt-in mixed Shadow and versioned schedule
+
+The new continuation_dispatch driver runs only inside the same existing child,
+after committed preparation, with WORKER_OPPORTUNITY_PREPARATION_ENABLED,
+OPPORTUNITY_LLM_ENABLED and OPPORTUNITY_LLM_PROVIDER_APPROVED explicitly true
+and Shadow true, send/fallback false. The flag is still off by default. Previous
+Stage 5/6 preparation records lacking the new full-science hash are deliberately
+not dispatchable. No historical NULL state backfill or automatic reservation replay.
+Apply migrations 004 and 005 only after separate approval and disposable PG tests;
+005 is additive to the already committed 004, not a rewrite. Preflight checks both.
+
+One mathematical top-N over the mixed cohort. If cumulative remaining-model
+sets have no intersection, retain the model covering most of top-N (primary on
+tie), defer incompatible members without promoting lower ranks or resetting
+attempts. Budget exhausted members fail closed. No grant beyond existing 3+2.
+Rebuild all originally ready science rows, exact dtype/order/evidence hash,
+watchlist, candidate inputs, prices, pin and group context before reservation
+and after each response; compare the canonical snapshot and reread market
+evidence under locks before the corresponding ledger commit. Comparative market
+is read once, excluding the full preparation cohort. Every dispatched attempt
+requires its own confirmed durable reservation, no transaction across HTTP,
+backoff or automatic rediscovery. Unknown transport outcome is terminal across
+evaluations and is not retried by the mixed driver. Provider errors, quotas,
+timeouts, cumulative model budget, original member expiry and frozen Reference
+remain bounded. A changed input after response cannot be accepted as VALID.
+
+The existing Outbox selector is shared by the mixed and legacy Shadow previews
+and live legacy reserve. Shadow simulates the 15/30 cap across the operational
+day from exact prior selected token evidence. It does NOT insert into
+notification_outbox, reserve live quota, send, or authorize delivery. Historical
+previews lacking exact token evidence fail closed, not zero. Mixed cards use
+the stored review expiry (normally 24h); legacy cards retain 180m. Result and
+preview are stored atomically with the member states. Mixed LIVE reserve remains
+explicitly prohibited pending separately approved live evidence verification,
+availability and delivery tests. Manual runs do not generate notification previews.
+
+WORKER_CRAWL_EIGHT_SLOTS_ENABLED defaults false. When true, use Tehran
+03/06/09/12/15/18/21/00 (next midnight closes previous operational day).
+The scheduler remains serial, no additional recovery job. At shared due times,
+03 Estimator and 06 Update Main register before crawl. Maintenance times are
+unchanged. Long jobs may delay or miss a due slot; no parallelism/catch-up is
+added. The existing scheduler requires runtime local time Tehran; eight-slot
+registration additionally refuses untracked or offset-mismatched runtime.
+Turn on at a clean operational-day boundary, after previous closing Run.
+Each Run records its schedule version; historical v1 rows remain readable,
+v2 can recover verified v1 members, mixed-version daily reporting is refused.
+Rollback: disable the new flags and stop/restart the scheduler only after
+operator approval; never delete existing ledgers, member states or outbox rows.
+The real scientific equality, full regression, PostgreSQL, network-free
+integration, and forward Shadow acceptance are still required before activation.

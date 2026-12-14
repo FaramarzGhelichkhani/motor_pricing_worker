@@ -1,0 +1,169 @@
+"""Synthetic Shadow dispatch: actual ledger, fake transport and prepared science.
+
+The real scientific recheck is a separate full-checkout integration gate.
+No provider key, network, production schema or Bale call.
+"""
+from datetime import timedelta
+import json
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+from sqlalchemy import select
+from core.crawl_schedule import SCHEDULE_VERSION
+from core.operational_models import cycle_runs as runs
+from opportunities import (continuation_dispatch as dispatch, continuation_cohort as cohort,
+    continuation_ledger as ledger, continuation_recovery as recovery, reranker as llm,
+    notification_outbox as outbox, notification_render as render)
+from opportunities.continuation_state import ContinuationUnavailable as Error
+import test_opportunity_continuation_ledger as base
+
+ENV = dict(WORKER_OPPORTUNITY_PREPARATION_ENABLED='true', OPPORTUNITY_ENABLED='true',
+           WORKER_ENRICHMENT_ENABLED='true', OPPORTUNITY_LLM_ENABLED='true',
+           OPPORTUNITY_LLM_PROVIDER_APPROVED='true', OPPORTUNITY_SHADOW_MODE='true',
+           WORKER_CRAWL_EIGHT_SLOTS_ENABLED='false')
+
+
+class DispatchContracts(TestCase):
+    def test_shared_caps_and_original_expiry(self):
+        first = base.NOW-timedelta(hours=4)
+        cards = [render.Candidate('legacy',first,'legacy'),
+                 render.Candidate('mixed',first,'mixed',first+timedelta(hours=24))]
+        selected,meta = outbox.select_opportunities(cards,[],0,base.NOW)
+        self.assertEqual([c.token for c in selected],['mixed'])
+        self.assertEqual(meta['expired_or_future'],1)
+        parts = render.opportunity_parts(selected,base.NOW.date(),'09:00',None,'fixture')
+        self.assertEqual(parts[0].expires_at,first+timedelta(hours=24))
+        many = [render.Candidate(str(i),base.NOW,'card') for i in range(30)]
+        self.assertEqual(len(outbox.select_opportunities(many,[],0,base.NOW)[0]),15)
+        prior = [str(i) for i in range(29)]
+        selected,meta = outbox.select_opportunities(many,prior,29,base.NOW)
+        self.assertEqual([c.token for c in selected],['29'])
+        self.assertEqual(meta['duplicate'],29)
+        with self.assertRaises(outbox.OutboxUnavailable):
+            outbox.select_opportunities(many,['x','x'],2,base.NOW)
+
+    def test_model_budget_conflict_does_not_promote_below_cap(self):
+        cfg = SimpleNamespace(model=base.PRIMARY,reserve_model=base.RESERVE,max_candidates=3)
+        rows = [dict(token=t) for t in 'abcd']
+        priced = {t:{'status':'SHORTLISTED'} for t in 'abcd'}
+        models = {'a':[base.PRIMARY],'b':[base.RESERVE],'c':[base.PRIMARY],'d':[base.PRIMARY]}
+        counts = {}
+        selected = cohort.submission_scope(rows,priced,counts,models,cfg)
+        self.assertEqual([c['token'] for c in selected],['a','c'])
+        self.assertEqual(priced['b']['status'],'MODEL_BUDGET_DEFERRED')
+        self.assertEqual(priced['d']['status'],'SHORTLIST_LIMIT')
+        self.assertEqual(counts['SHORTLIST'],2)
+
+    def test_deadline_and_no_extension(self):
+        now = base.NOW
+        m = dict(reference=base.reference(now),attempts=[{'requested_at':now.isoformat()}],
+                 origins={'a':{'first_seen_at':(now-timedelta(hours=24)).isoformat(),
+                               'expires_at':now.isoformat()}})
+        dispatch.dispatch_deadline(m,now)
+        with self.assertRaises(Error):
+            dispatch.dispatch_deadline(m,now+timedelta(seconds=1))
+
+
+class ShadowDispatchTests(TestCase):
+    setUp = base.LedgerTests.setUp
+    host = base.LedgerTests.host
+    member = base.LedgerTests.member
+    state = base.LedgerTests.state
+    marker = base.LedgerTests.marker
+
+    def setup_driver(self, *, changed=False):
+        self.now = base.NOW
+        self.config = llm.Config()
+        self.report = dict(version=cohort.VERSION,status='COMPLETE',mode='SHADOW',
+            evaluation_authorized=False,delivery_authorized=False,fallback_authorized=False,
+            shortlist=[{'token':'a'}])
+        self.origin = self.host(metrics={cohort.FIELD:self.report,
+                                          recovery.RECOVERY_FIELD:{'status':'COMPLETE'}})
+        self.binding = self.member(self.origin,'a',base.ready())
+        self.context = SimpleNamespace(run_id=self.origin[0],attempt_id=self.origin[1],
+            valid=True,trigger_type='MANUAL',schedule_version=SCHEDULE_VERSION)
+        self.request = dict(instruction=llm.PROMPT,candidates=[{'candidate_id':'c01'}])
+        self.frozen = base.reference()
+        def verify(db,context,config,expected=None):
+            if expected is not None and changed:
+                raise Error('FROZEN_REFERENCE_CHANGED')
+            row = dict(db.execute(select(runs).where(runs.c.run_id==context.run_id)).mappings().one())
+            db.rollback()
+            return row,self.report,SimpleNamespace(extras={}),self.request,{'c01':'a'}, {}, [self.binding], None
+        def lock(db,context,verified,expected=None):
+            return ledger._host(db,context.run_id,context.attempt_id),self.frozen
+        for p in (patch.dict('os.environ',ENV,clear=True),
+                  patch.object(dispatch,'now_utc',side_effect=lambda:self.now),
+                  patch.object(dispatch,'_verified',side_effect=verify),
+                  patch.object(dispatch,'_locked',side_effect=lock),
+                  patch.object(llm,'report_evidence',return_value={})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def sleep(self, seconds):
+        self.now += timedelta(seconds=seconds)
+
+    def invoke(self, transport):
+        return dispatch.run_shadow(self.db,self.context,config=self.config,transport=transport,sleep=self.sleep)
+
+    def test_real_ledger_five_attempts_no_replay(self):
+        self.setup_driver()
+        seen = []
+        def transport(request,model,config):
+            self.assertFalse(self.db.in_transaction())
+            current = self.marker(self.origin)
+            self.assertEqual(current['status'],'REQUEST_RESERVED')
+            self.assertEqual(current['model'],model)
+            self.assertEqual(request,self.request)
+            seen.append(model)
+            return llm.Reply('UNAVAILABLE')
+        result = self.invoke(transport)
+        self.assertEqual(result['status'],'FAILED',result)
+        self.assertEqual(seen,[base.PRIMARY]*3+[base.RESERVE]*2)
+        self.assertEqual(self.state('a').status,'RETRY_WAIT')
+        self.assertEqual(self.invoke(transport),result)
+        self.assertEqual(len(seen),5)
+
+    def test_unknown_transport_is_not_replayed(self):
+        self.setup_driver()
+        provider = Mock(side_effect=RuntimeError('synthetic unknown transport'))
+        result = self.invoke(provider)
+        self.assertEqual(result['status'],'FAILED',result)
+        self.assertEqual(self.state('a').status,'OUTCOME_UNKNOWN')
+        self.assertEqual(self.invoke(provider),result)
+        provider.assert_called_once()
+
+    def test_unknown_reservation_commit_never_dispatches(self):
+        self.setup_driver()
+        provider = Mock()
+        commit = self.db.commit
+        def lose_ack():
+            commit()
+            raise OSError('synthetic lost ACK')
+        with patch.object(self.db,'commit',side_effect=lose_ack):
+            self.assertEqual(self.invoke(provider)['status'],'BLOCKED')
+        self.assertEqual(self.marker(self.origin)['status'],'REQUEST_RESERVED')
+        self.assertEqual(self.invoke(provider)['reason'],'REQUEST_OUTCOME_UNKNOWN')
+        provider.assert_not_called()
+
+    def test_reference_change_after_valid_reply_blocks_acceptance(self):
+        self.setup_driver(changed=True)
+        response = json.dumps(base.success({'c01':'a'})['decision'],ensure_ascii=False)
+        provider = Mock(return_value=llm.Reply('OK',response,100,32000))
+        result = self.invoke(provider)
+        self.assertEqual(result['status'],'FAILED',result)
+        self.assertEqual(result['reason'],'INPUT_CHANGED_AFTER_REQUEST')
+        self.assertEqual(result['usage']['output_tokens'],32000)
+        self.assertIsNone(result['decision'])
+        provider.assert_called_once()
+
+    def test_valid_reply_is_terminal_and_manual_preview_skipped(self):
+        self.setup_driver()
+        response = json.dumps(base.success({'c01':'a'})['decision'],ensure_ascii=False)
+        provider = Mock(return_value=llm.Reply('OK',response,100,32000))
+        result = self.invoke(provider)
+        self.assertEqual(result['status'],'VALID',result)
+        self.assertEqual(result['notification_preview']['status'],'SKIPPED')
+        self.assertEqual(self.state('a').status,'DECIDED')
+        self.assertEqual(self.invoke(provider),result)
+        provider.assert_called_once()

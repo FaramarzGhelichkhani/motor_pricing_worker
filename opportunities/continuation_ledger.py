@@ -13,7 +13,7 @@ import math
 from uuid import UUID, uuid4
 from sqlalchemy import select, update, text
 from core.operational_models import cycle_runs as runs
-from core.crawl_schedule import JOB_NAME, SCHEDULE_VERSION, operational_day, validate_slot
+from core.crawl_schedule import JOB_NAME, SCHEDULE_VERSION, operational_day, validate_slot, active_version
 from . import provider_budget as budget, provider_policy as policy
 from .continuation_members import M, _advance, read_state, _stamp
 from .continuation_state import MemberState, ContinuationUnavailable as Error, CODE, eligible_for_review
@@ -65,7 +65,7 @@ def _host(db, run_id, attempt_id):
     row = _locked_run(db, run_id)
     proc = row['metrics'].get('processing') if isinstance(row['metrics'], dict) else None
     if (row['attempt_id'] != attempt_id or row['job_name'] != JOB_NAME
-            or row['schedule_version'] != SCHEDULE_VERSION or row['finished_at'] is None
+            or row['schedule_version'] != active_version() or row['finished_at'] is None
             or row['run_status'] not in ('SUCCESS', 'PARTIAL') or row['crawl_status'] != 'COMPLETE'
             or row['tracking_integrity'] != 'VALID' or row['evaluation_status'] != 'BLOCKED'
             or not isinstance(proc, dict) or proc.get('recovered') is not False
@@ -73,7 +73,7 @@ def _host(db, run_id, attempt_id):
         raise Error('EVALUATION_HOST_NOT_VERIFIED')
     slot = _stamp(db, row['scheduled_slot'])
     if row['trigger_type'] == 'SCHEDULED':
-        if slot is None or operational_day(validate_slot(slot)) != row['operational_day']:
+        if slot is None or operational_day(validate_slot(slot, row['schedule_version'])) != row['operational_day']:
             raise Error('EVALUATION_SLOT_INVALID')
     elif row['trigger_type'] != 'MANUAL' or slot is not None:
         raise Error('EVALUATION_SLOT_INVALID')

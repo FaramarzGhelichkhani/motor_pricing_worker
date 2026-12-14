@@ -8,8 +8,9 @@ from datetime import datetime, timezone
 import os
 from collections import defaultdict
 from uuid import UUID
-from sqlalchemy import select, update, func, insert
+from sqlalchemy import select, update, func, insert, text
 from core.operational_models import cycle_runs as runs
+from core.crawl_schedule import compatible_source_versions
 from .continuation_members import M, read_state, registration_values, _stamp
 from .continuation_state import OPEN, ContinuationUnavailable as Error, review_ttl_minutes
 from . import continuation_ledger as ledger
@@ -37,14 +38,14 @@ def batch_limit():
 
 
 def preflight(db):
-    """Explicit preparation-only test path. Stage 7 must authorize dispatch."""
+    """Opt-in Shadow preparation; provider dispatch requires separate approval."""
     required = ('WORKER_RUN_TRACKING_ENABLED', 'WORKER_PROCESSING_TRACKING_ENABLED',
                 'WORKER_FRESH_FIRST_ENABLED', 'DIVAR_HEALTH_MONITORING_ENABLED',
                 'WORKER_ENRICHMENT_ENABLED', 'OPPORTUNITY_ENABLED')
-    forbidden = ('OPPORTUNITY_LLM_ENABLED', 'OPPORTUNITY_SEND_ENABLED',
-                 'OPPORTUNITY_MATH_FALLBACK_ENABLED')
+    forbidden = ('OPPORTUNITY_SEND_ENABLED', 'OPPORTUNITY_MATH_FALLBACK_ENABLED')
     if (not enabled() or not all(enabled(k) for k in required)
             or any(enabled(k) for k in forbidden)
+            or (enabled('OPPORTUNITY_LLM_ENABLED') and not enabled('OPPORTUNITY_LLM_PROVIDER_APPROVED'))
             or not enabled('OPPORTUNITY_SHADOW_MODE', 'true')):
         raise Error('CONTINUATION_PREPARATION_CONFIGURATION_REQUIRED')
     review_ttl_minutes()
@@ -52,6 +53,12 @@ def preflight(db):
     # Fail before crawling if the separately approved migration is absent.
     try:
         db.execute(select(M).limit(0))
+        if db.get_bind().dialect.name == 'postgresql':
+            migrated = db.execute(text("SELECT 1 FROM pg_constraint WHERE "
+                "conrelid = 'public.worker_cycle_members'::regclass AND "
+                "conname = 'ck_worker_member_opportunity_state_v2' AND convalidated")).scalar_one_or_none()
+            if migrated != 1:
+                raise Error('CONTINUATION_MIGRATION_005_REQUIRED')
     finally:
         db.rollback()
 
@@ -81,7 +88,7 @@ def source_valid(row, host, actual_count):
     metrics = row['metrics']
     proc = metrics.get('processing') if isinstance(metrics, dict) else None
     return (row['job_name'] == host['job_name'] and row['trigger_type'] == host['trigger_type']
-            and row['schedule_version'] == host['schedule_version']
+            and row['schedule_version'] in compatible_source_versions(host['schedule_version'])
             and row['tracking_integrity'] == 'VALID' and row['crawl_status'] == 'COMPLETE'
             and row['run_status'] in ('SUCCESS', 'PARTIAL') and row['finished_at'] is not None
             and row['crawl_finished_at'] is not None and row['completion_reason'] == 'PAGE_LIMIT'
@@ -109,7 +116,7 @@ def selection(db, host, now, *, old_limit, exclude=()):
             M.c.run_id != host['run_id'], *due,
             runs.c.finished_at.is_not(None), runs.c.finished_at <= host['started_at'],
             runs.c.trigger_type == host['trigger_type'], runs.c.job_name == host['job_name'],
-            runs.c.schedule_version == host['schedule_version'])
+            runs.c.schedule_version.in_(compatible_source_versions(host['schedule_version'])))
         if exclude:
             query = query.where(M.c.token.not_in(tuple(exclude)))
         old = list(db.execute(query.order_by(M.c.opportunity_expires_at, M.c.token)

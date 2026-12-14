@@ -89,6 +89,7 @@ class Candidate:
     token: str
     first_seen_at: datetime
     card: str
+    review_expires_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -96,6 +97,17 @@ class Part:
     tokens: tuple
     text: str
     expires_at: datetime
+
+
+def candidate_expiry(candidate):
+    """Legacy delivery TTL or the immutable mixed-member review deadline."""
+    if candidate.review_expires_at is None:
+        return candidate.first_seen_at + TTL
+    from .continuation_state import MAX_TTL_MINUTES
+    expiry = aware(candidate.review_expires_at)
+    if not candidate.first_seen_at < expiry <= candidate.first_seen_at + timedelta(minutes=MAX_TTL_MINUTES):
+        raise ValueError('CANDIDATE_EXPIRY_INVALID')
+    return expiry
 
 
 def ranked_cards(opportunity, llm):
@@ -109,6 +121,10 @@ def ranked_cards(opportunity, llm):
             or len(ranks) != len(mapping) or len(set(mapping.values())) != len(mapping)
             or [r['rank'] for r in ranks] != list(range(1, len(ranks)+1))):
         raise ValueError('RANK_COVERAGE_INVALID')
+    mixed = llm.get('continuation_version') is not None
+    origins = llm.get('origins') if mixed else None
+    if mixed and (not isinstance(origins, dict) or set(origins) != set(mapping.values())):
+        raise ValueError('MIXED_ORIGINS_INVALID')
     result = []
     for r in ranks:
         cid = r['candidate_id']
@@ -154,7 +170,15 @@ def ranked_cards(opportunity, llm):
             market_line(llm, c['token']),
             *analysis,
         ])
-        result.append(Candidate(c['token'], first_seen, card))
+        expiry = None
+        if mixed:
+            origin = origins[c['token']]
+            if aware(origin['first_seen_at']) != first_seen:
+                raise ValueError('MIXED_ORIGINS_INVALID')
+            expiry = aware(origin['expires_at'])
+        candidate = Candidate(c['token'], first_seen, card, expiry)
+        candidate_expiry(candidate)
+        result.append(candidate)
     return result
 
 
@@ -188,5 +212,5 @@ def opportunity_parts(candidates, day, slot, quota_used, model, *, prompt_versio
     return [Part(tuple(c.token for c in group),
                  head + (f'\nبخش {i}/{len(groups)}' if len(groups) > 1 else '') + '\n'
                  + sep.join(c.card for c in group) + foot,
-                 min(c.first_seen_at + TTL for c in group))
+                 min(candidate_expiry(c) for c in group))
             for i, group in enumerate(groups, 1)]

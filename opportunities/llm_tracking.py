@@ -304,8 +304,10 @@ def run_shadow_reranking(db, context, *, config=None, transport=None):
         final['experiments'] = llm.experiments(row['metrics']['opportunity'], mapping, final, config.max_per_run)
         # Pure preview only: no outbox, quota reservation or network.
         try:
-            from .notification_shadow import opportunity_preview
-            final['notification_preview'] = opportunity_preview(current, final)
+            from .notification_shadow import mixed_opportunity_preview
+            with db.begin_nested():
+                final['notification_preview'] = mixed_opportunity_preview(
+                    db, current, current['metrics']['opportunity'], final, now=datetime.now(timezone.utc))
         except Exception:
             final['notification_preview'] = dict(status='UNAVAILABLE', delivery_authorized=False)
         _save(db, context, current, final)

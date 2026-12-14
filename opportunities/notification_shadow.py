@@ -36,15 +36,64 @@ def opportunity_preview(row, result, *, now=None):
     return dict(status='READY', mode='SHADOW', delivery_authorized=False,
                 ranked_count=len(cards), selected_count=len(selected),
                 expiry_or_limit_excluded=len(cards)-len(selected),
-                payloads=[p.text for p in parts])
+                selected_tokens=[c.token for c in selected], payloads=[p.text for p in parts])
+
+
+def mixed_opportunity_preview(db, row, opportunity, result, *, now):
+    """Simulate shared Outbox selection without creating a sendable event.
+
+    Caller owns the current evaluation transaction and global budget lock.
+    Older previews lacking exact token evidence cannot be treated as zero.
+    """
+    from .notification_outbox import select_opportunities, OutboxUnavailable
+    from .notification_reports import slot_rows
+    if (not _shadow() or result.get('status') != 'VALID'
+            or row['trigger_type'] != 'SCHEDULED'
+            or result.get('mode') != 'SHADOW'
+            or result.get('delivery_authorized') is not False):
+        return dict(status='SKIPPED', delivery_authorized=False)
+    rows = read_day_runs(db,row['operational_day'])
+    slot_rows(row['operational_day'], rows)
+    prior = []
+    for r in rows:
+        if r['run_id'] == row['run_id']:
+            continue
+        llm = r['metrics'].get('llm_reranking')
+        if llm is None:
+            continue
+        if not isinstance(llm, dict) or llm.get('mode') != 'SHADOW':
+            raise OutboxUnavailable('SHADOW_DAY_LEDGER_UNVERIFIED')
+        p = llm.get('notification_preview')
+        if p is None:
+            continue
+        if not isinstance(p,dict) or p.get('delivery_authorized') is not False:
+            raise OutboxUnavailable('SHADOW_DAY_LEDGER_UNVERIFIED')
+        if p.get('status') != 'READY':
+            continue
+        tokens, count = p.get('selected_tokens'), p.get('selected_count')
+        if (type(count) is not int or count < 0 or count > 15
+                or (count and not isinstance(tokens,list))
+                or (tokens is not None and (not isinstance(tokens,list) or len(tokens) != count))):
+            raise OutboxUnavailable('SHADOW_DAY_LEDGER_UNVERIFIED')
+        prior.extend(tokens or [])
+    cards = ranked_cards(opportunity,result)
+    selected, selection = select_opportunities(cards,prior,len(prior),now,
+                              max_per_run=result['max_per_run'],max_per_day=30)
+    slot = _db_stamp(row['scheduled_slot']).astimezone(TEHRAN).strftime('%H:%M')
+    parts = opportunity_parts(selected,row['operational_day'],slot,None,result['model'],
+                              prompt_version=result.get('prompt_version'))
+    return dict(status='READY',mode='SHADOW',delivery_authorized=False,
+        ranked_count=len(cards),selected_count=len(selected),selected_tokens=[c.token for c in selected],
+        simulated_day_used=len(prior)+len(selected),selection=selection,
+        expiry_or_limit_excluded=len(cards)-len(selected),payloads=[p.text for p in parts])
 
 
 def read_day_runs(db, day, *, lock=False):
     from core.operational_models import cycle_runs as runs
     stmt = select(runs).where(runs.c.operational_day==day, runs.c.job_name==JOB_NAME,
-        runs.c.trigger_type=='SCHEDULED').order_by(runs.c.scheduled_slot).limit(5)
+        runs.c.trigger_type=='SCHEDULED').order_by(runs.c.scheduled_slot).limit(9)
     rows = [dict(r) for r in db.execute(stmt.with_for_update() if lock else stmt).mappings()]
-    if len(rows)>4:
+    if len(rows)>8:
         raise ValueError('DAY_RUN_LIMIT')
     for row in rows:
         row['scheduled_slot'] = _db_stamp(row['scheduled_slot'])

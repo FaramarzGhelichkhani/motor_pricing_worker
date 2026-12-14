@@ -22,7 +22,7 @@ STATUSES = OPEN | FINAL | {'RESERVED'}
 # scientific evidence must never be reported as a negative business decision.
 REJECT_REASONS = frozenset({'WATCHLIST_NO_MATCH', 'EXPLICIT_NONTRANSFERABLE',
                             'SWAP_ONLY_EXPLICIT', 'ECONOMIC_FILTER_NOT_MET'})
-RETRY_REFERENCE_REASONS = frozenset({'NO_SURFACE', 'PIN_SCOPE_MISSING'})
+RETRY_REFERENCE_REASONS = frozenset({'NO_SURFACE', 'PIN_SCOPE_MISSING', 'MODEL_BUDGET_DEFERRED'})
 CODE = re.compile(r'[A-Z][A-Z0-9_]{0,95}')
 
 
@@ -74,8 +74,7 @@ class MemberState:
             raise ContinuationUnavailable('EVALUATION_ID_INVALID')
         if self.status in {'RESERVED', 'DECIDED', 'NOT_SELECTED', 'OUTCOME_UNKNOWN'} and self.evaluation_id is None:
             raise ContinuationUnavailable('EVALUATION_ID_REQUIRED')
-        if self.status == 'NOT_SHORTLISTED' and not (self.stage == 'DETECTOR' or
-                (self.stage == 'RANKING' and self.evaluation_id is not None)):
+        if self.status == 'NOT_SHORTLISTED' and self.stage not in ('DETECTOR', 'RANKING'):
             raise ContinuationUnavailable('MEMBER_STATE_INVALID')
 
 

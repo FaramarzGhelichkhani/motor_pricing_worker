@@ -16,7 +16,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from core.operational_models import cycle_runs as runs, cycle_members as members
 
-from core.crawl_schedule import JOB_NAME, SCHEDULE_VERSION, SLOTS, TEHRAN, operational_day, validate_slot
+from core.crawl_schedule import JOB_NAME, SCHEDULE_VERSION, SLOTS, TEHRAN, operational_day, validate_slot, active_version, SCHEDULES
 
 
 class TrackingAbort(RuntimeError):
@@ -97,12 +97,12 @@ def _stored_slot(db, slot):
 
 def _validate_run_row(db, row):
     slot = _stored_slot(db, row["scheduled_slot"])
-    if row["job_name"] != JOB_NAME or row["schedule_version"] != SCHEDULE_VERSION:
+    if row["job_name"] != JOB_NAME or row["schedule_version"] not in SCHEDULES:
         raise OwnershipLost("RUN_SCHEDULE_CONTRACT_MISMATCH")
     if row["trigger_type"] == "SCHEDULED":
         if slot is None:
             raise OwnershipLost("RUN_SLOT_MISSING")
-        validate_slot(slot)
+        validate_slot(slot, row['schedule_version'])
         if operational_day(slot) != row["operational_day"]:
             raise OwnershipLost("RUN_OPERATIONAL_DAY_MISMATCH")
     elif row["trigger_type"] != "MANUAL" or slot is not None:
@@ -171,21 +171,22 @@ def _resolve_registration(db, context, expected_day):
 
 def create_run(db, scheduled_slot=None):
     """Register before spawn; no fallback, takeover or second insert on uncertainty."""
+    version = active_version()
     trigger = "MANUAL" if scheduled_slot is None else "SCHEDULED"
     if scheduled_slot is not None:
-        validate_slot(scheduled_slot)
+        validate_slot(scheduled_slot, version)
         day = operational_day(scheduled_slot)
         scheduled_slot = scheduled_slot.astimezone(timezone.utc)
     else:
         day = datetime.now(ZoneInfo(TEHRAN)).date()
-    context = RunContext(uuid4(), uuid4(), scheduled_slot, trigger)
+    context = RunContext(uuid4(), uuid4(), scheduled_slot, trigger, schedule_version=version)
     try:
         _bounded(db)
         stmt = _dialect_insert(db, runs).values(
             run_id=context.run_id, attempt_id=context.attempt_id,
             job_name=JOB_NAME, trigger_type=trigger,
             scheduled_slot=scheduled_slot, operational_day=day,
-            schedule_version=SCHEDULE_VERSION, tracking_integrity="VALID",
+            schedule_version=version, tracking_integrity="VALID",
             run_status="RUNNING", crawl_status="NOT_STARTED",
             processing_status="NOT_VERIFIED", evaluation_status="BLOCKED",
         ).on_conflict_do_nothing(index_elements=["job_name", "scheduled_slot"]).returning(runs.c.run_id)
