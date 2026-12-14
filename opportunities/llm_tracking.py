@@ -12,7 +12,8 @@ FIELD = 'llm_reranking'
 BUDGET_LOCK = 730046
 MAX_DAY_ROWS = 128
 PACIFIC = ZoneInfo('America/Los_Angeles')
-QUOTA_ERRORS = ('REQUEST_DAILY_QUOTA', 'REQUEST_MINUTE_QUOTA')
+from .provider_policy import MAX_ATTEMPTS, POLICY_VERSION, next_model, retry_delay, valid_attempt_order
+from .provider_diagnostics import diagnostic_code
 
 
 def _blocked(reason):
@@ -113,10 +114,10 @@ def _begin_write(db):
         db.execute(text('SELECT pg_advisory_xact_lock(:namespace, 0)'), {'namespace': BUDGET_LOCK})
 
 
-def _quota(db, config, now, size):
+def _quota(db, config, now, size, *, pending_completion=None):
     """Count our durable reservations; Google is authoritative for external use.
 
-    No quota API calls, sleeps or extra service. Unknown attempts count in full.
+    No quota API calls or extra service. Unknown attempts count in full.
     The input byte bound is an approximation, not an actual provider tokenizer.
     """
     from core.operational_models import cycle_runs as runs
@@ -132,7 +133,7 @@ def _quota(db, config, now, size):
         runs.c.started_at >= min(midnight, minute)-timedelta(minutes=180)).limit(MAX_DAY_ROWS+1)).all()
     if len(records) > MAX_DAY_ROWS:
         raise llm.RerankUnavailable('QUOTA_SCAN_LIMIT')
-    counts = {model: dict(day=0, minute=0, bytes=0, daily_block=False, minute_block=False)
+    counts = {model: dict(day=0, minute=0, bytes=0, daily_block=False, minute_block=False, token_block=False)
               for model in (config.model, config.reserve_model)}
     for root, kind, value in records:
         if root != 'object':
@@ -140,20 +141,35 @@ def _quota(db, config, now, size):
         if kind is None and value is None:
             continue
         if (kind != 'object' or not isinstance(value, dict) or value.get('version') != llm.VERSION
-                or type(value.get('attempts')) is not list or len(value['attempts']) > 2):
+                or type(value.get('attempts')) is not list or len(value['attempts']) > MAX_ATTEMPTS):
             raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
         status = value.get('status')
         if (status not in ('VALID', 'FAILED', 'REQUEST_RESERVED', 'SKIPPED_EMPTY', 'SKIPPED_LIMIT')
                 or bool(value['attempts']) == status.startswith('SKIPPED')):
             raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
-        seen = set()
-        for attempt in value['attempts']:
+        models = [a.get('model') if isinstance(a, dict) else None for a in value['attempts']]
+        if models and not valid_attempt_order(models, counts):
+            raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
+        if value.get('access_policy') == POLICY_VERSION:
+            primary, reserve = value.get('primary_model'), value.get('reserve_model')
+            if (not isinstance(primary, str) or not isinstance(reserve, str)
+                    or primary == reserve or primary not in counts or reserve not in counts
+                    or (models and models[0] == reserve and len(models) != 1)):
+                raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
+        for index, attempt in enumerate(value['attempts']):
+            if pending_completion is not None and value.get('request_id') == pending_completion[0] and index == len(models)-1:
+                replacement = pending_completion[1]
+                if (not isinstance(attempt, dict) or attempt.get('status') != 'RESERVED'
+                        or any(attempt.get(k) != replacement.get(k) for k in ('model','requested_at','input_bytes'))):
+                    raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
+                attempt = replacement
             if not isinstance(attempt, dict):
                 raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
             model, bound = attempt.get('model'), attempt.get('input_bytes')
-            if model not in counts or model in seen or type(bound) is not int or not 1 <= bound <= 120000:
+            if model not in counts or type(bound) is not int or not 1 <= bound <= 120000:
                 raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
-            seen.add(model)
+            if index < len(models)-1 and attempt.get('status') in ('RESERVED','OK'):
+                raise llm.RerankUnavailable('QUOTA_LEDGER_UNVERIFIED')
             stamp = m.aware(attempt['requested_at'])
             finish = m.aware(attempt.get('finished_at', attempt['requested_at']))
             if not stamp <= finish <= now:
@@ -172,9 +188,11 @@ def _quota(db, config, now, size):
                 counter['daily_block'] = True
             if attempt.get('status') == 'REQUEST_MINUTE_QUOTA' and finish >= minute:
                 counter['minute_block'] = True
+            if attempt.get('status') == 'TOKEN_QUOTA_EXCEEDED' and finish >= minute:
+                counter['token_block'] = True
     return {model: ('RPD' if c['daily_block'] or c['day'] >= config.rpd else
                     'RPM' if c['minute_block'] or c['minute'] >= config.rpm else
-                    'TPM' if c['bytes']+size > config.tpm else None)
+                    'TPM' if c['token_block'] or c['bytes']+size > config.tpm else None)
             for model, c in counts.items()}
 
 
@@ -213,7 +231,7 @@ def _locked_recheck(db, context, fresh, snapshot):
 
 
 def run_shadow_reranking(db, context, *, config=None, transport=None):
-    """One batch, max two durable attempts; failover ONLY on request quota."""
+    """One batch, at most three primary attempts and one reserve attempt."""
     if not op._enabled('OPPORTUNITY_LLM_ENABLED'):
         return _blocked('LLM_DISABLED')
     if (not op._enabled('OPPORTUNITY_ENABLED') or not op._enabled('OPPORTUNITY_SHADOW_MODE', 'true')
@@ -241,13 +259,14 @@ def run_shadow_reranking(db, context, *, config=None, transport=None):
             _fresh_deadlines(current)
             size = llm.request_size(request)
             quota = _quota(db, config, now, size)
-            if quota[model] in ('RPD', 'RPM'):
+            if quota[model] == 'RPD':
                 model = config.reserve_model
             if quota[model] is not None:
                 db.rollback()
                 return _blocked('MODEL_QUOTA_EXHAUSTED')
             attempts.append(_reservation(model, now, size))
         marker = dict(_blocked(None), status=skip or 'REQUEST_RESERVED', request_id=uuid4().hex,
+                      access_policy=POLICY_VERSION, primary_model=config.model, reserve_model=config.reserve_model,
                       model=model, attempts=attempts, requested_at=now.isoformat(),
                       prompt_version=llm.PROMPT_VERSION, schema_version=llm.SCHEMA_VERSION,
                       input_sha256=d.digest(request), candidate_set_sha256=d.digest(mapping), candidate_ids=mapping,
@@ -261,6 +280,7 @@ def run_shadow_reranking(db, context, *, config=None, transport=None):
         _save(db, context, current, marker)
         if skip:
             return marker
+        retry_stop = None
         while True:
             if db.in_transaction():
                 raise llm.RerankUnavailable('OPEN_TRANSACTION_BEFORE_TRANSPORT')
@@ -284,27 +304,57 @@ def run_shadow_reranking(db, context, *, config=None, transport=None):
                              finished_at=datetime.now(timezone.utc).isoformat(),
                              usage_status=outcome['usage_status'], usage=outcome['usage'],
                              latency_seconds=round(elapsed, 6))
+            completed['diagnostic_code'] = diagnostic_code(outcome['reason'] or 'OK')
+            # Only fixed categories and numeric HTTP status are persisted;
+            # arbitrary provider messages/headers remain outside the ledger.
+            info = getattr(reply, 'diagnostics', None)
+            if isinstance(info, dict):
+                code = info.get('http_status')
+                if type(code) is int and 100 <= code <= 599:
+                    completed['http_status'] = code
             attempts = marker['attempts'][:-1]+[completed]
-            if model != config.model or outcome['reason'] not in QUOTA_ERRORS:
+            target = next_model(model, config.model, config.reserve_model, outcome['reason'], len(attempts))
+            if target is None:
                 break
-            # Definite quota rejection only. Check ownership/freshness again,
-            # and durably reserve the second attempt before contacting it.
-            try:
-                fresh, fresh_snapshot = _recheck(db, context, config, marker, snapshot)
-                _begin_write(db)
-                current = _locked_recheck(db, context, fresh, fresh_snapshot)
-                now = datetime.now(timezone.utc)
-                quota = _quota(db, config, now, size)
-                if quota[config.reserve_model] is not None:
+            if target == model:
+                time.sleep(retry_delay(outcome['reason'], len(attempts)))
+            # Recheck immutable inputs, TTL and quota before EACH new attempt.
+            # The completed prior attempt and new reservation are committed
+            # together; crash or ambiguous commit never resumes an old batch.
+            ready = False
+            for check in range(2):
+                try:
+                    fresh, fresh_snapshot = _recheck(db, context, config, marker, snapshot)
+                    _begin_write(db)
+                    current = _locked_recheck(db, context, fresh, fresh_snapshot)
+                    now = datetime.now(timezone.utc)
+                    quota = _quota(db, config, now, size,
+                                   pending_completion=(marker['request_id'], completed))
+                    if target == config.model and quota[target] == 'RPD':
+                        target = config.reserve_model
+                    if quota[target] is None:
+                        ready = True
+                        break
+                    blocked = quota[target]
                     db.rollback()
+                    if check == 0 and blocked in ('RPM','TPM'):
+                        # No transaction or lock held during bounded wait.
+                        time.sleep(61)
+                        continue
+                    retry_stop = 'RETRY_BUDGET_' + blocked
                     break
-            except Exception:
-                db.rollback()
+                except Exception:
+                    db.rollback()
+                    retry_stop = 'RETRY_EVIDENCE_OR_QUOTA_UNVERIFIED'
+                    break
+            if not ready:
                 break
-            model = config.reserve_model
+            model = target
             marker = dict(marker, model=model, attempts=attempts+[_reservation(model, now, size)])
             _save(db, context, current, marker)  # unknown commit => never dispatch
         final = dict(marker, **outcome, attempts=attempts, finished_at=datetime.now(timezone.utc).isoformat())
+        if retry_stop is not None:
+            final['access_retry_stopped_reason'] = retry_stop
         fresh = fresh_snapshot = None
         if outcome['status'] == 'VALID':
             try:

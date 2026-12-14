@@ -30,11 +30,15 @@ no key rotation, paid model, Decision API, Vertex, tool or extra token-count
 request. The provider-approval flag is an operator assertion; the API cannot
 prove billing is disabled. No live call is authorized by this development.
 The two approved models have RPD=20, RPM=5, TPM=250000 each per user's dashboard.
-They use one bounded batch per Run; a second attempt is permitted only on
-explicit model-specific Free Tier request-count quota rejection. If local RPD
-or RPM is already exhausted, use reserve directly. Generic 429, TPM, unknown
-transport result, Timeout, refusal, truncation or bad rank never trigger
-failover. No sleeps, Redis, new tables or SDK upgrades. SDK 2.4.0 options:
+They use one bounded batch per Run with at most three primary attempts and
+one reserve attempt. Daily request quota (local or verified structured provider
+rejection) selects reserve directly. Other access failures retry the primary
+up to three attempts, then reserve once. A successful response, refusal,
+truncation or validator failure terminates the batch; no retry on invalid
+analysis. Local RPM/TPM always gate dispatch; an initial blocked minute budget
+does not bypass the three-attempt rule. Between attempts wait 2/4 seconds
+(or 61 seconds for rate limits), and at most one extra 61-second wait for
+a rolling budget. No DB lock is held during waits. No Redis, new tables or SDK upgrades. SDK 2.4.0 options:
 attempts=1, redirects disabled, request timeout 60s, max_output_tokens=16000.
 Local UTF-8 byte limit 120000 including schema/margin is an approximation,
 not exact tokenizer or provider usage. The local minute counter uses the
@@ -98,11 +102,14 @@ BEGIN IMMEDIATE in tests. Read at most 128 recent Run ledger rows, accounting
 for the 180-minute Run TTL around Pacific midnight; malformed/legacy ledgers
 fail closed. Count every reservation including UNKNOWN, no refund. Pacific
 day and rolling minute differ from Tehran operational day. Persist per-model
-attempt, timestamp, input byte bound and unknown usage BEFORE dispatch; second
-reservation includes the confirmed first quota error. No DB transaction spans
+attempt, timestamp, input byte bound and unknown usage BEFORE dispatch; each
+new reservation includes the completed previous attempt. No DB transaction spans
 the API. Commit ambiguity or crash after reservation => no replay; final
 result reused as historical record. Existing v2 markers remain historical:
-no replay or retroactive validation with the follow-up fixes. Recheck exact
+no replay or retroactive validation with the follow-up fixes. Quota reader accepts
+historical 1+1 and new 3+1 ordered reservations; every attempt counts. Rolling
+back to the old reader with recent >2-attempt ledgers will fail closed.
+See PROVIDER_ACCESS_POLICY.md for the current access policy. Recheck exact
 Phase 5 inputs, pin,
 Reference, Watchlist, canonical snapshot and deadlines before reservation,
 failover and accepting valid output; no price locks held across transport.

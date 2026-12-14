@@ -3,45 +3,12 @@ import json
 import os
 
 from . import reranker as llm
+from .provider_diagnostics import classify_api_error, safe_error
 
 
 def quota_error(exc, model):
-    """Only structured, model-specific free-tier request-count rejection."""
-    if getattr(exc, 'code', None) != 429:
-        return 'UNAVAILABLE' if getattr(exc, 'code', None) in (500, 502, 503, 504) else 'TRANSPORT_UNKNOWN'
-    body = getattr(exc, 'details', None)
-    if not isinstance(body, dict):
-        return 'RATE_LIMIT'
-    error = body.get('error', body)
-    if not isinstance(error, dict) or error.get('status') != 'RESOURCE_EXHAUSTED':
-        return 'RATE_LIMIT'
-    details = error.get('details', [])
-    if not isinstance(details, list):
-        return 'RATE_LIMIT'
-    ids = set()
-    for detail in details:
-        if not isinstance(detail, dict) or detail.get('@type') not in (
-                'type.googleapis.com/google.rpc.QuotaFailure', 'QuotaFailure'):
-            continue
-        violations = detail.get('violations', [])
-        if not isinstance(violations, list):
-            continue
-        for v in violations:
-            if not isinstance(v, dict):
-                continue
-            dimensions = v.get('quotaDimensions', {})
-            if (not isinstance(dimensions, dict) or dimensions.get('model') not in (model, 'models/'+model)
-                    or v.get('quotaMetric') not in ('generate_content_free_tier_requests',
-                        'generativelanguage.googleapis.com/generate_content_free_tier_requests')):
-                continue
-            qid = v.get('quotaId')
-            if isinstance(qid, str):
-                ids.add(qid)
-    if 'GenerateRequestsPerDayPerProjectPerModel-FreeTier' in ids:
-        return 'REQUEST_DAILY_QUOTA'
-    if 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier' in ids:
-        return 'REQUEST_MINUTE_QUOTA'
-    return 'RATE_LIMIT'
+    """Structured quota evidence and distinct provider access errors."""
+    return classify_api_error(exc, model)
 
 
 def _usage(response):
@@ -56,6 +23,13 @@ def _usage(response):
 
 def make_transport(api_key):
     """Same Developer API project, no key rotation. SDK retry explicitly off."""
+    def failure(exc, status, model):
+        try:
+            diagnostics = safe_error(exc, secret=api_key, model=model, status=status)
+        except Exception:
+            diagnostics = None
+        return llm.Reply(status, diagnostics=diagnostics)
+
     def transport(request, model, config):
         from google import genai
         from google.genai import types, errors
@@ -88,12 +62,20 @@ def make_transport(api_key):
                 if finish != 'STOP':
                     return llm.Reply('TRUNCATED' if finish == 'MAX_TOKENS' else 'REFUSED', None, *usage)
                 return llm.Reply('OK', response.text, *usage)
-        except (TimeoutError, httpx.TimeoutException):
-            return llm.Reply('TIMEOUT')
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            return failure(exc, 'TIMEOUT', model)
         except errors.APIError as exc:
-            return llm.Reply(quota_error(exc, model))
-        except Exception:
-            return llm.Reply('TRANSPORT_UNKNOWN')
+            try:
+                status = quota_error(exc, model)
+            except Exception:
+                status = 'TRANSPORT_UNKNOWN'
+            return failure(exc, status, model)
+        except httpx.ProxyError as exc:
+            return failure(exc, 'PROXY_ERROR', model)
+        except httpx.NetworkError as exc:
+            return failure(exc, 'CONNECTION_ERROR', model)
+        except Exception as exc:
+            return failure(exc, 'TRANSPORT_UNKNOWN', model)
     return transport
 
 

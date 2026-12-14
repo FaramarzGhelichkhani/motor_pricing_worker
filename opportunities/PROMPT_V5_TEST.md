@@ -32,14 +32,14 @@ terminal prints the path and progress; send the entire file for review.
 No overwrite, no real data, no actual Bale delivery. All attempted cases retain
 their response, validation, math/rerank, usage, ID diagnostics and preview in the
 same file, including failures. At the end it appends a machine-readable summary.
-There are six planned primary calls; up to twelve attempts are theoretically
-possible under the existing quota-only reserve policy. The suite stops further
-live cases after a quota, transport ambiguity, timeout, provider unavailable
-or missing final report, even if a quota fallback succeeds. It does not replay
-a failed request. Other validation failures are recorded and the remaining
-independent cases can run. Check available real provider quota before starting.
-The per-model RPM guard is conservative within this invocation; neither it nor
-the isolated ledger can see processor, production or other project usage.
+There are six planned primary calls; up to 24 attempts under the current
+primary-three-v1 access policy (18 primary and six reserve). See
+PROVIDER_ACCESS_POLICY.md. The suite stops after a terminal access failure,
+a daily quota rejection even if reserve succeeds, or a missing final report.
+Successful recovery from other access failures and non-access validation
+failures can continue to the remaining independent cases. A 61-second gap
+between live children protects the rolling local budgets. Neither the suite
+nor the isolated ledger can see processor, production or other project usage.
 
 ## Comparison
 

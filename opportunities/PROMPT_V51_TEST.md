@@ -16,9 +16,11 @@ The first command is offline, the second explicitly requests real Gemini from
 an approved non-billed project using the existing loopback proxy. Both select
 V5.1 by default in final mode. Two independent cases: Mixed (5), Stress (30).
 One exclusive UTF-8 log per invocation in logs/prompt_v5.1_<mode>_<timestamp>.log.
-The old all-six suite and V4/V5 CLI selections are retained. Up to two attempts
-per case only under the existing quota-only policy; no automatic replay.
-The suite still stops on unavailable/ambiguous outcome, timeout or quota.
+The old all-six suite and V4/V5 CLI selections are retained. Up to three primary
+attempts plus one reserve attempt per case under the new access policy; no
+automatic replay of a crashed/ambiguous batch. The suite stops after a terminal
+access failure or a daily quota rejection (even if reserve succeeds).
+It waits one rolling minute between independent live children.
 
 The notification renders each candidate's previously recorded market_context
 by token, with same-year/exact 30-day count and median (million toman);
@@ -27,12 +29,14 @@ No additional market query. Both shadow preview and outbox pass the recorded
 prompt_version, never the active code constant. All LLM narratives and system
 warnings remain intact; existing UTF-16 whole-card packing and gates remain.
 
-Diagnostics are test-only: model, SDK version, proxy, request hash and size,
+Test diagnostics include model, SDK version, proxy, request hash and size,
 settings, time, duration, HTTP status, known structured status/reason, known
 generic message, and allowlisted response request ID if exposed by the SDK.
 Arbitrary provider messages/metadata, raw exceptions, credentials and headers
-are not dumped. Unknown usage remains null. Diagnostics do not alter transport,
-validation, ledger or failover. Full report contains all attempt sections.
+are not dumped. Unknown usage remains null. Full report contains all attempt
+sections. The adapter now classifies distinct access failures, and the ledger
+stores fixed diagnostic categories and numeric HTTP status where available.
+See PROVIDER_ACCESS_POLICY.md for the bounded retry/failover rules.
 
 Acceptance: valid full rank coverage, no unsupported exclusive claim about
 document effects or speed of inspection, preserve the important engine and

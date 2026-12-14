@@ -3,7 +3,8 @@
 Default: all six offline V5. --suite final defaults to V5.1 Mixed and Stress.
 Opt in to real Gemini with --live --confirm-free-tier.
 One UTF-8 log contains raw requests/responses, validation, previews and summary.
-No real listings, database, Bale, automatic replays or new scientific settings.
+No real listings, production database, Bale or new scientific settings.
+Each child uses the bounded access retry policy; no restart/replay of old batches.
 """
 import argparse
 from datetime import datetime, timezone
@@ -43,6 +44,9 @@ STOP_CODES = {
     'REQUEST_DAILY_QUOTA', 'REQUEST_MINUTE_QUOTA', 'RATE_LIMIT',
     'MODEL_QUOTA_EXHAUSTED', 'QUOTA_DAY_CHANGED_BEFORE_DISPATCH',
     'TIMEOUT', 'TRANSPORT_UNKNOWN', 'UNAVAILABLE', 'REQUEST_OUTCOME_UNKNOWN',
+    'HIGH_DEMAND', 'FORBIDDEN', 'INVALID_API_KEY', 'UNAUTHENTICATED', 'BAD_REQUEST',
+    'MODEL_NOT_FOUND', 'INTERNAL_SERVER_ERROR', 'BAD_GATEWAY', 'GATEWAY_TIMEOUT',
+    'CONNECTION_ERROR', 'PROXY_ERROR', 'TOKEN_QUOTA_EXCEEDED',
     'PROVIDER_NOT_APPROVED', 'PROVIDER_CONFIGURATION_INVALID',
 }
 
@@ -76,6 +80,7 @@ def summarize(case, order, expected, code, log, seconds, *, live):
         'prompt_version': result.get('prompt_version'), 'schema_version': result.get('schema_version'),
         'model': result.get('model'), 'usage': result.get('usage'),
         'attempts': attempts, 'provider_attempts_recorded': len(attempts) if live else 0,
+        'access_retry_stopped_reason': result.get('access_retry_stopped_reason'),
         'elapsed_seconds_including_setup': round(seconds, 3),
         'request_sha256': request.get('request_sha256'),
         'data_sha256': request.get('data_sha256'),
@@ -85,14 +90,21 @@ def summarize(case, order, expected, code, log, seconds, *, live):
         'historical_v4_model_match': (result.get('model') == 'gemini-4-hydrogen') if live and result.get('model') else None,
         'ranked_count': len(ranks),
         'ranked': ranks,
-        'high_risk_in_top15': sum(r['risk_level'] == 'HIGH' for r in ranks[:15]),
+        'high_risk_in_top15': sum(r['risk_level'] == 'HIGH' for r in ranks[:15]) if ranks else None,
         'internal_id_diagnostics': ids,
         'v5_reference_request_sha256': request.get('v5_reference_request_sha256'),
     }
 
 
 def stop_reason(summary):
-    codes = [summary.get('reason')] + [a.get('status') for a in summary.get('attempts', [])]
+    codes = [summary.get('reason')]
+    # Separate temporary ledgers cannot share a known daily quota rejection.
+    # Successful recovery from non-daily access failures can continue.
+    if summary.get('status') == 'VALID':
+        codes += [a.get('status') for a in summary.get('attempts', [])
+                  if a.get('status') == 'REQUEST_DAILY_QUOTA']
+    else:
+        codes += [a.get('status') for a in summary.get('attempts', [])]
     for code in codes:
         if code in STOP_CODES:
             return code
@@ -104,14 +116,13 @@ def stop_reason(summary):
 
 
 def required_wait(completions, now):
-    """Conservative RPM guard across disposable ledgers, per-model max 5.
+    """Clear rolling RPM and TPM exposure before a new disposable ledger.
 
-    Each child can contact each approved model at most once. Its completion
-    is later than either contact. Five prior children ending within 60s
-    therefore require waiting before starting another. External use unknown.
+    A child can reserve three primary attempts and one reserve attempt.
+    Wait one full minute from the previous child's completion; actual
+    shared/external provider usage is still unknown.
     """
-    recent = sorted(t for t in completions if now - t < 61)
-    return max(0.0, 61 - (now - recent[-5])) if len(recent) >= 5 else 0.0
+    return max(0.0, 61 - (now - max(completions))) if completions else 0.0
 
 
 def command(case, order, prompt, proxy, live):
@@ -135,7 +146,7 @@ def main():
     cases = suite_cases(args.suite)
     args.prompt_version = args.prompt_version or ('v5.1' if args.suite == 'final' else 'v5')
     if args.live and not args.confirm_free_tier:
-        parser.error(f'--live requires --confirm-free-tier ({len(cases)} planned calls, up to {2*len(cases)} under existing failover)')
+        parser.error(f'--live requires --confirm-free-tier ({len(cases)} planned calls, up to {4*len(cases)} under bounded access retry policy)')
     key = ''
     if args.live:
         from dotenv import dotenv_values
@@ -164,13 +175,13 @@ def main():
         event(f'Prompt suite: {args.prompt_version} | {mode} | {args.suite} | {len(cases)} independent synthetic cases')
         event('Live calls are real quota; no external quota visibility. No Bale delivery or production DB.')
         if args.live:
-            event(f'{len(cases)} planned primary calls, at most {2*len(cases)} attempts under existing quota-only failover; no replay.')
+            event(f'{len(cases)} planned primary calls, at most {4*len(cases)} attempts under bounded access retry policy; no batch replay.')
         try:
             for index, (case, order, expected) in enumerate(cases, 1):
                 if args.live:
                     wait = required_wait(completions, time.monotonic())
                     if wait > 0:
-                        event(f'RPM guard: spacing independent calls by {wait:.1f} seconds.')
+                        event(f'RPM/TPM guard: spacing independent batches by {wait:.1f} seconds.')
                         time.sleep(wait)
                 event(f'\n===== CASE {index}/{len(cases)}: {case} / {order} =====')
                 start = time.monotonic()
@@ -203,9 +214,16 @@ def main():
                 event(f"{case}/{order}: {'PASS' if item['test_pass'] else 'FAIL'} "
                       f"({item['status']}, {item['ranked_count']}/{expected} ranked)")
                 if args.live:
+                    for number, attempt in enumerate(item['attempts'], 1):
+                        event(f"  Attempt {number}: {attempt.get('model', 'UNKNOWN')} | "
+                              f"{attempt.get('diagnostic_code', attempt.get('status', 'UNKNOWN'))} | "
+                              f"HTTP {attempt.get('http_status', '-')} | "
+                              f"{attempt.get('latency_seconds', '-')}s")
+                    if item['access_retry_stopped_reason']:
+                        event(f"  Retry guard: {item['access_retry_stopped_reason']}")
                     stopped = stop_reason(item)
                     if stopped:
-                        event(f'Stopping further live cases: {stopped}; no automatic retry.')
+                        event(f'Stopping further live cases: {stopped}; no further batch replay.')
                         break
         except KeyboardInterrupt:
             stopped = 'USER_INTERRUPTED'

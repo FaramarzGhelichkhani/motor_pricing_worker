@@ -121,7 +121,8 @@ def main():
     from opportunities import market as market, runner as opportunity, reranker as llm
     from opportunities.notification_render import ranked_cards, opportunity_parts
     from opportunities import reranking_prompt_v5 as v5, reranking_prompt_v51 as v51
-    from scripts.opportunity_prompt_diagnostics import safe_error, sdk_version
+    from scripts.opportunity_prompt_diagnostics import sdk_version
+    from opportunities.provider_diagnostics import diagnostic_code
     from opportunities.reranking_prompt import PROMPT as V4_PROMPT
     from opportunities.bale import MAX_TEXT, text_units
     from tasks import extraction_health as health, processing_tracking as pt
@@ -210,43 +211,27 @@ def main():
                 **{k: v for k, v in request.items() if k != 'instruction'}})
             # Do not open the network generally: only the verified loopback
             # proxy can be reached from Python; the real adapter fixes the API URL.
-            old_trace = sys.gettrace()
-            errors = []
             started_at = datetime.now(timezone.utc).isoformat()
             started = clock.monotonic()
             version = sdk_version()
-            def trace(frame, event, arg):
-                if frame.f_globals.get('__name__') == ga.__name__ and frame.f_code.co_name == 'transport':
-                    if event == 'exception':
-                        exc_type, exc, _ = arg
-                        # Diagnostics must not change the transport outcome.
-                        try:
-                            entry = safe_error(exc, secret=key)
-                            if entry not in errors and len(errors) < 8:
-                                errors.append(entry)
-                        except Exception:
-                            pass
-                    return trace
-                return None
-
             socket.socket.connect = guarded_connect
             socket.socket.connect_ex = guarded_connect_ex
             socket.create_connection = original_create
             socket.getaddrinfo = guarded_resolve
             try:
-                sys.settrace(trace)
                 reply = transport(request, model, config)
             finally:
-                sys.settrace(old_trace)
                 socket.socket.connect = socket.socket.connect_ex = deny
                 socket.create_connection = socket.getaddrinfo = deny
+            errors = [reply.diagnostics] if reply.diagnostics else []
             show_json('PROVIDER DIAGNOSTICS', dict(
                 model=model, prompt_version=llm.PROMPT_VERSION, sdk_version=version,
                 requested_at=started_at, elapsed_seconds=round(clock.monotonic()-started, 3),
                 timeout_seconds=config.timeout_seconds, output_token_limit=config.output_tokens,
                 input_byte_limit=config.input_byte_limit, proxy=proxy_url,
                 request_sha256=detector.digest(request), request_bytes=llm.request_size(request),
-                provider_status=reply.status, input_tokens=reply.input_tokens,
+                provider_status=reply.status, diagnostic_code=diagnostic_code(reply.status),
+                input_tokens=reply.input_tokens,
                 output_tokens=reply.output_tokens, errors=errors))
             inspect_reply(reply)
             return reply
@@ -405,7 +390,7 @@ def main():
         print('Mode:', 'REAL GEMINI' if args.live else 'SIMULATED (no network)')
         print('Case:', args.case, '| Order:', args.order, '| Prompt:', llm.PROMPT_VERSION, '| Schema:', llm.SCHEMA_VERSION)
         if args.live:
-            print('Proxy:', proxy_url, '| Real provider quota; at most two attempts under existing policy.')
+            print('Proxy:', proxy_url, '| Real provider quota; at most three primary and one reserve attempt.')
         result = unittest.TextTestRunner(verbosity=2).run(
             unittest.TestSuite([PromptSmoke('test_smoke')]))
     return 0 if result.wasSuccessful() else 1

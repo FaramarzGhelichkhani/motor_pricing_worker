@@ -26,6 +26,26 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(adapter.quota_error(exc, llm.PRIMARY), 'RATE_LIMIT')
         self.assertEqual(adapter.quota_error(error(daily, code=503), llm.PRIMARY), 'UNAVAILABLE')
 
+    def test_distinct_provider_errors(self):
+        from opportunities.provider_diagnostics import safe_error
+        for code, message, expected in (
+                (503, 'This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.', 'HIGH_DEMAND'),
+                (503, 'unrecognized failure', 'UNAVAILABLE'),
+                (403, 'The caller does not have permission.', 'FORBIDDEN'),
+                (400, 'API key not valid. Please pass a valid API key.', 'INVALID_API_KEY'),
+                (500, 'Internal error encountered.', 'INTERNAL_SERVER_ERROR'),
+                (502, '', 'BAD_GATEWAY'), (504, '', 'GATEWAY_TIMEOUT')):
+            exc = SimpleNamespace(code=code, details={'error': {'message':message}})
+            self.assertEqual(adapter.quota_error(exc, llm.PRIMARY), expected)
+            info = safe_error(exc, model=llm.PRIMARY)
+            self.assertEqual(info['http_status'], code)
+            self.assertEqual(info['diagnostic_code'], 'SERVICE_UNAVAILABLE' if expected == 'UNAVAILABLE' else expected)
+        token = error('GenerateContentInputTokensPerModelPerMinute-FreeTier',
+                      metric='generate_content_free_tier_input_token_count')
+        self.assertEqual(adapter.quota_error(token, llm.PRIMARY), 'TOKEN_QUOTA_EXCEEDED')
+        self.assertEqual(adapter.quota_error(error('GenerateContentInputTokensPerModelPerMinute-FreeTier',
+            model=llm.RESERVE, metric='generate_content_free_tier_input_token_count'), llm.PRIMARY), 'RATE_LIMIT')
+
     def test_single_generate_with_schema_and_no_retry_or_tools(self):
         req, _ = llm.build_request(*fixture(), CONFIG)
         google, genai = ModuleType('google'), ModuleType('google.genai')

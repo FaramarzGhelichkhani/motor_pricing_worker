@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from . import detector as d
+from .provider_policy import ACCESS_FAILURES
 from .reranking_prompt import (PROMPT, MIN_SCORE, MAX_SCORE, MIN_RANK,
     OPPORTUNITY_REASON_LIMIT, RANKING_REASON_LIMIT, MAX_WARNINGS, WARNING_LIMIT, MAX_RESPONSE_BYTES)
 
@@ -70,6 +71,7 @@ class Reply:
     body: str | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    diagnostics: dict | None = None
 
 
 class RankedCandidate(BaseModel):
@@ -254,9 +256,7 @@ def assess(reply, request, config):
                   usage_status='KNOWN' if known else 'UNKNOWN',
                   usage={k: v if type(v) is int and v >= 0 else None for k, v in usage.items()})
     if not isinstance(reply, Reply) or reply.status != 'OK':
-        result['reason'] = reply.status if isinstance(reply, Reply) and reply.status in (
-            'REQUEST_DAILY_QUOTA', 'REQUEST_MINUTE_QUOTA', 'RATE_LIMIT', 'TIMEOUT',
-            'REFUSED', 'TRUNCATED', 'UNAVAILABLE', 'TRANSPORT_UNKNOWN') else 'TRANSPORT_UNKNOWN'
+        result['reason'] = reply.status if isinstance(reply, Reply) and reply.status in (ACCESS_FAILURES | {'REFUSED', 'TRUNCATED'}) else 'TRANSPORT_UNKNOWN'
     elif (type(usage['input_tokens']) is int and usage['input_tokens'] > config.tpm
           or type(usage['output_tokens']) is int and usage['output_tokens'] > config.output_tokens):
         result['reason'] = 'PROVIDER_TOKEN_OVERRUN'

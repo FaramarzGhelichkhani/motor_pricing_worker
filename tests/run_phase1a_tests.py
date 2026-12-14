@@ -93,6 +93,8 @@ def main():
         "scripts/check_opportunity_prompt.py", "scripts/run_opportunity_prompt_suite.py",
         "opportunities/reranking_prompt_v5.py", "opportunities/reranking_prompt_v51.py",
         "scripts/opportunity_prompt_diagnostics.py", "tests/test_opportunity_prompt_suite.py",
+        "opportunities/provider_policy.py", "opportunities/provider_diagnostics.py",
+        "tests/test_opportunity_provider_policy.py",
         "tests/test_llm_reranker.py", "tests/test_llm_tracking.py", "tests/test_llm_adapter.py",
         "opportunities/bale.py", "opportunities/notification_render.py", "opportunities/notification_reports.py",
         "opportunities/notification_outbox.py", "opportunities/notification_shadow.py",

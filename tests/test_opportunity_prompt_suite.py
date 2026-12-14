@@ -35,6 +35,7 @@ class PromptSuiteTests(unittest.TestCase):
         err.response = SimpleNamespace(headers={'x-request-id': 'req-abc123',
                                                  'authorization': secret})
         value = safe_error(err, secret=secret)
+        self.assertEqual(value['diagnostic_code'], 'HIGH_DEMAND')
         self.assertEqual(value['http_status'], 503)
         self.assertEqual(value['provider_status'], 'UNAVAILABLE')
         self.assertEqual(value['provider_request_id'], 'req-abc123')
@@ -75,10 +76,12 @@ class PromptSuiteTests(unittest.TestCase):
         self.assertEqual(suite.stop_reason(dict(status='VALID', attempts=[
             dict(status='REQUEST_DAILY_QUOTA'), dict(status='OK')])), 'REQUEST_DAILY_QUOTA')
         self.assertIsNone(suite.stop_reason(dict(status='FAILED', reason='RESPONSE_TEXT_LIMIT')))
+        self.assertIsNone(suite.stop_reason(dict(status='VALID', attempts=[dict(status='HIGH_DEMAND'),dict(status='OK')])))
 
     def test_rpm_spacing_and_missing_sections(self):
-        self.assertEqual(suite.required_wait([0, 1, 2, 3], 10), 0)
-        self.assertEqual(suite.required_wait([0, 1, 2, 3, 4], 10), 51)
-        self.assertEqual(suite.required_wait([0, 1, 2, 3, 4], 61), 0)
+        self.assertEqual(suite.required_wait([], 10), 0)
+        self.assertEqual(suite.required_wait([0, 1, 2, 3], 10), 54)
+        self.assertEqual(suite.required_wait([0, 1, 2, 3, 4], 10), 55)
+        self.assertEqual(suite.required_wait([0, 1, 2, 3, 4], 65), 0)
         self.assertIsNone(suite.section('=== X ===\n{bad', 'X'))
         self.assertIsNone(suite.section('no marker', 'X'))

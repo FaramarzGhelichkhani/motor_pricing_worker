@@ -172,12 +172,78 @@ class LLMTrackingCases:
         self.assertEqual(self.invoke(ctx, provider), result)
         self.assertEqual(provider.call_count, 2)
 
-    def test_generic_rate_limit_never_fails_over(self):
+    def test_three_access_failures_then_one_reserve(self):
+        ctx = self.prepare()
+        seen = []
+        def adapter(req, model, cfg):
+            self.assertFalse(self.db.in_transaction())
+            marker = self.read(ctx)[0]['metrics'][tr.FIELD]
+            self.assertEqual(len(marker['attempts']), len(seen)+1)
+            self.assertEqual(marker['attempts'][-1]['status'], 'RESERVED')
+            seen.append((model, req))
+            if model == llm.PRIMARY:
+                return llm.Reply(('HIGH_DEMAND','FORBIDDEN','CONNECTION_ERROR')[len(seen)-1])
+            return llm.Reply('OK', response(req))
+        provider = Mock(side_effect=adapter)
+        with patch.object(tr.time, 'sleep'), patch.object(m,'read_comparable_market', wraps=m.read_comparable_market) as market:
+            result = self.invoke(ctx, provider)
+        market.assert_called_once()
+        self.assertEqual(result['status'], 'VALID', result)
+        self.assertEqual([model for model, _ in seen], [llm.PRIMARY]*3+[llm.RESERVE])
+        self.assertTrue(all(req == seen[0][1] for _, req in seen))
+        self.assertEqual([a['status'] for a in result['attempts']], ['HIGH_DEMAND','FORBIDDEN','CONNECTION_ERROR','OK'])
+        self.assertEqual(self.invoke(ctx, provider), result)
+        self.assertEqual(provider.call_count,4)
+        self.assertFalse(result['delivery_authorized'])
+        self.assertEqual(tr._quota(self.db, replace(CONFIG,rpd=3), datetime.now(timezone.utc),100)[llm.PRIMARY], 'RPD')
+        self.db.rollback()
+
+    def test_generic_rate_limit_has_bounded_attempts(self):
         ctx = self.prepare()
         provider = Mock(return_value=llm.Reply('RATE_LIMIT'))
-        result = self.invoke(ctx, provider)
+        with patch.object(tr.time, 'sleep'):
+            result = self.invoke(ctx, provider)
         self.assertEqual(result['status'], 'FAILED', result)
         self.assertEqual(result['reason'], 'RATE_LIMIT')
+        self.assertEqual([call.args[1] for call in provider.call_args_list], [llm.PRIMARY]*3+[llm.RESERVE])
+        self.assertIsNone(result['decision'])
+
+    def test_success_on_second_primary_no_reserve(self):
+        ctx = self.prepare()
+        seen = []
+        def adapter(req, model, cfg):
+            seen.append(model)
+            return llm.Reply('UNAVAILABLE') if len(seen) == 1 else llm.Reply('OK', response(req))
+        provider = Mock(side_effect=adapter)
+        with patch.object(tr.time, 'sleep'):
+            result = self.invoke(ctx, provider)
+        self.assertEqual(result['status'], 'VALID', result)
+        self.assertEqual(seen, [llm.PRIMARY]*2)
+
+    def test_local_daily_limit_during_retry_selects_reserve(self):
+        ctx = self.prepare()
+        def adapter(req, model, cfg):
+            return llm.Reply('UNAVAILABLE') if model == llm.PRIMARY else llm.Reply('OK', response(req))
+        provider = Mock(side_effect=adapter)
+        with patch.object(tr.time, 'sleep'):
+            result = self.invoke(ctx, provider, replace(CONFIG, rpd=1))
+        self.assertEqual(result['status'], 'VALID', result)
+        self.assertEqual([call.args[1] for call in provider.call_args_list], [llm.PRIMARY,llm.RESERVE])
+
+    def test_minute_budget_not_bypassed_before_three_attempts(self):
+        ctx = self.prepare()
+        provider = Mock(return_value=llm.Reply('REQUEST_MINUTE_QUOTA'))
+        with patch.object(tr.time, 'sleep'):
+            result = self.invoke(ctx, provider)
+        self.assertEqual(result['status'], 'FAILED', result)
+        self.assertEqual(result['access_retry_stopped_reason'], 'RETRY_BUDGET_RPM')
+        provider.assert_called_once()
+
+    def test_invalid_model_output_is_not_access_failure(self):
+        ctx = self.prepare()
+        provider = Mock(return_value=llm.Reply('TRUNCATED'))
+        result = self.invoke(ctx, provider)
+        self.assertEqual(result['reason'], 'TRUNCATED')
         provider.assert_called_once()
 
     def test_reserve_ack_loss_no_second_dispatch(self):
@@ -190,7 +256,7 @@ class LLMTrackingCases:
             original()
             if n == 2:
                 raise OSError('synthetic second reservation ACK loss')
-        provider = Mock(return_value=llm.Reply('REQUEST_MINUTE_QUOTA'))
+        provider = Mock(return_value=llm.Reply('REQUEST_DAILY_QUOTA'))
         with patch.object(self.db, 'commit', side_effect=commit):
             self.assertEqual(self.invoke(ctx, provider)['status'], 'BLOCKED')
         provider.assert_called_once()
@@ -300,10 +366,11 @@ class LLMTrackingCases:
         self.assertEqual(self.invoke(ctx, provider)['reason'], 'REQUEST_OUTCOME_UNKNOWN')
         provider.assert_called_once()
 
-    def test_timeout_is_charged_and_no_fallback(self):
+    def test_timeout_is_charged_and_bounded(self):
         ctx = self.prepare()
         provider = Mock(side_effect=TimeoutError('private exception'))
-        result = self.invoke(ctx, provider)
+        with patch.object(tr.time, 'sleep'):
+            result = self.invoke(ctx, provider)
         self.assertEqual(result['status'], 'FAILED', result)
         self.assertEqual(result['reason'], 'TIMEOUT')
         self.assertEqual(result['attempts'][0]['status'], 'TIMEOUT')
@@ -311,7 +378,7 @@ class LLMTrackingCases:
         self.assertNotIn('private exception', json.dumps(result))
         self.assertEqual(result['fallback_ids'], [])
         self.assertEqual(self.invoke(ctx, provider), result)
-        provider.assert_called_once()
+        self.assertEqual(provider.call_count, 4)
 
     def test_canonical_changed_before_request(self):
         ctx = self.prepare()
