@@ -83,6 +83,11 @@ class PureNotificationTests(unittest.TestCase):
     def test_full_valid_narratives_and_all_warnings_survive_multipart(self):
         _, row = fixture('full', 15)
         m = row['metrics']
+        m['llm_reranking']['prompt_version'] = 'fa-opportunity-ranking-v5.1'
+        m['llm_reranking']['market_context'] = {c['token']: dict(
+            same_year_samples_30d=50000, same_year_median_toman=9_223_372_036_854_775_807,
+            exact_samples_30d=49999, exact_median_toman=9_223_372_036_854_775_807)
+            for c in m['opportunity']['shortlist']}
         reasons = []
         # Astral characters exercise UTF-16, not just Python code points.
         for i, rank in enumerate(m['llm_reranking']['decision']['ranked_candidates']):
@@ -103,9 +108,12 @@ class PureNotificationTests(unittest.TestCase):
             c['risk_codes'] = ['SEVERE_ENGINE_REPAIR_REVIEW', 'SEVERE_ACCIDENT_REVIEW',
                                'MISSING_DOCUMENTS_REVIEW']
         cards = ranked_cards(m['opportunity'], m['llm_reranking'])
-        parts = opportunity_parts(cards, DAY, '20:30', 15, 'fixture-model')
+        parts = opportunity_parts(cards, DAY, '20:30', 15, 'gemini-4-hydrogen',
+                                  prompt_version=m['llm_reranking']['prompt_version'])
         self.assertGreater(len(parts), 1)
         self.assertLessEqual(len(parts), 15)
+        self.assertTrue(all('نسخه تحلیل: fa-opportunity-ranking-v5.1' in p.text for p in parts))
+        self.assertTrue(all('هم‌سال 50000/9223372036854.775807' in c.card for c in cards))
         self.assertEqual([t for p in parts for t in p.tokens], [c.token for c in cards])
         self.assertTrue(all(text_units(p.text) <= MAX_TEXT for p in parts))
         for card, (reason, ranking, warnings) in zip(cards, reasons):
@@ -122,6 +130,27 @@ class PureNotificationTests(unittest.TestCase):
             self.assertEqual(sum(card.card in p.text for p in parts), 1)
         self.assertTrue(all(p.expires_at == NOW-timedelta(minutes=1)+timedelta(minutes=180)
                             for p in parts))
+
+    def test_market_uses_token_specific_stored_context_and_recorded_version(self):
+        _, row = fixture('market', 3, shadow=True)
+        m = row['metrics']
+        result = m['llm_reranking']
+        result['prompt_version'] = 'fa-opportunity-ranking-v5.1'
+        result['market_context'] = {
+            'market00': dict(same_year_samples_30d=8, same_year_median_toman=180_000_000.5,
+                             exact_samples_30d=3, exact_median_toman=179_000_000),
+            'market01': dict(same_year_samples_30d=0, same_year_median_toman=None,
+                             exact_samples_30d=0, exact_median_toman=None),
+        }
+        cards = ranked_cards(m['opportunity'], result)
+        self.assertIn('هم‌سال 8/180.0000005 | دقیق 3/179', cards[0].card)
+        self.assertIn('هم‌سال 0/نامشخص | دقیق 0/نامشخص', cards[1].card)
+        self.assertIn('هم‌سال نامشخص/نامشخص | دقیق نامشخص/نامشخص', cards[2].card)
+        preview = opportunity_preview(row, result, now=NOW)
+        self.assertTrue(all('نسخه تحلیل: fa-opportunity-ranking-v5.1' in p for p in preview['payloads']))
+        result.pop('prompt_version')
+        preview = opportunity_preview(row, result, now=NOW)
+        self.assertTrue(all('نسخه تحلیل: نامشخص' in p for p in preview['payloads']))
 
     def test_full_narratives_remain_sanitized(self):
         _, row = fixture('safe', 1)

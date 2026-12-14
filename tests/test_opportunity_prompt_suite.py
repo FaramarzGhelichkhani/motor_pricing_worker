@@ -14,6 +14,40 @@ class PromptSuiteTests(unittest.TestCase):
             self.assertNotIn('--live', offline)
             self.assertEqual(live, offline + ['--live', '--confirm-free-tier'])
 
+    def test_final_suite_two_cases(self):
+        self.assertEqual(suite.suite_cases('final'), (('mixed', 'normal', 5), ('stress', 'normal', 30)))
+        self.assertEqual(suite.suite_cases('all'), suite.CASES)
+        for case, order, _ in suite.FINAL_CASES:
+            cmd = suite.command(case, order, 'v5.1', 'http://127.0.0.1:10808', False)
+            self.assertEqual(cmd[cmd.index('--prompt-version')+1], 'v5.1')
+            self.assertNotIn('--live', cmd)
+
+    def test_safe_provider_diagnostics_do_not_dump_secrets(self):
+        from types import SimpleNamespace
+        from scripts.opportunity_prompt_diagnostics import safe_error
+        secret = 'fixture-private-key'
+        err = RuntimeError(secret)
+        err.code = 503
+        err.details = {'error': {'status': 'UNAVAILABLE', 'message': 'The model is overloaded. Please try again later.',
+                                 'details': [{'@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                                              'reason': 'SERVICE_UNAVAILABLE',
+                                              'metadata': {'apiKey': secret}}]}}
+        err.response = SimpleNamespace(headers={'x-request-id': 'req-abc123',
+                                                 'authorization': secret})
+        value = safe_error(err, secret=secret)
+        self.assertEqual(value['http_status'], 503)
+        self.assertEqual(value['provider_status'], 'UNAVAILABLE')
+        self.assertEqual(value['provider_request_id'], 'req-abc123')
+        self.assertEqual(value['provider_message'], 'The model is overloaded. Please try again later.')
+        self.assertNotIn(secret, json.dumps(value))
+        err.details['error']['message'] = 'Unexpected private text: ' + secret
+        err.response.headers['x-request-id'] = secret
+        value = safe_error(err, secret=secret)
+        self.assertIsNone(value['provider_message'])
+        self.assertTrue(value['provider_message_omitted'])
+        self.assertIsNone(value['provider_request_id'])
+        self.assertNotIn(secret, json.dumps(value))
+
     def test_summary_uses_historical_hash_and_preserves_attempts(self):
         key = suite.V4_HASHES[('tradeoff', 'normal')]
         request = dict(v4_reference_request_sha256=key, data_sha256='different-prompt-same-data')

@@ -31,7 +31,8 @@ def opportunity_preview(row, result, *, now=None):
     cards = ranked_cards(row['metrics']['opportunity'],result)
     selected = [c for c in cards if c.first_seen_at <= now <= c.first_seen_at+TTL][:result['max_per_run']]
     slot = _db_stamp(row['scheduled_slot']).astimezone(TEHRAN).strftime('%H:%M')
-    parts = opportunity_parts(selected,row['operational_day'],slot,None,result['model'])
+    parts = opportunity_parts(selected,row['operational_day'],slot,None,result['model'],
+                              prompt_version=result.get('prompt_version'))
     return dict(status='READY', mode='SHADOW', delivery_authorized=False,
                 ranked_count=len(cards), selected_count=len(selected),
                 expiry_or_limit_excluded=len(cards)-len(selected),

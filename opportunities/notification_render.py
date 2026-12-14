@@ -59,6 +59,31 @@ def million(value):
     return format(Decimal(value) / Decimal(1_000_000), 'f').rstrip('0').rstrip('.') if value % 1_000_000 else str(value // 1_000_000)
 
 
+def _market_pair(observed, count_key, median_key):
+    """Stored comparable-ad statistics, not a new estimate or a new query."""
+    count = observed.get(count_key)
+    median = observed.get(median_key)
+    # Counts and source prices originate from bounded DB rows and integer
+    # toman prices (median may be a half-integer). Reject malformed evidence.
+    count = count if type(count) is int and 0 <= count <= 2**31-1 else None
+    price = 'نامشخص'
+    if count is not None and count > 0 and type(median) in (int, float) and 1 <= median <= 2**63-1:
+        value = Decimal(str(median)) / Decimal(1_000_000)
+        price = format(value, 'f')
+        if '.' in price:
+            price = price.rstrip('0').rstrip('.')
+    return f"{count if count is not None else 'نامشخص'}/{price}"
+
+
+def market_line(llm, token):
+    context = llm.get('market_context')
+    observed = context.get(token) if isinstance(context, dict) else None
+    observed = observed if isinstance(observed, dict) else {}
+    year = _market_pair(observed, 'same_year_samples_30d', 'same_year_median_toman')
+    exact = _market_pair(observed, 'exact_samples_30d', 'exact_median_toman')
+    return f'بازار ۳۰روزه (تعداد/میانه): هم‌سال {year} | دقیق {exact}'
+
+
 @dataclass(frozen=True)
 class Candidate:
     token: str
@@ -126,13 +151,14 @@ def ranked_cards(opportunity, llm):
             f" *اختلاف قیمت: {million(mid-price)} میلیون تومان* ",
             f"تخفیف میانه: {100*(mid-price)/mid:.1f}٪ | تخفیف کف: {100*(low-price)/low:.1f}٪",
             f"خطا: {mape} | اعتبار: {safe(e.get('reliability_tier'), 8)} | ریسک: {risk}",
+            market_line(llm, c['token']),
             *analysis,
         ])
         result.append(Candidate(c['token'], first_seen, card))
     return result
 
 
-def opportunity_parts(candidates, day, slot, quota_used, model):
+def opportunity_parts(candidates, day, slot, quota_used, model, *, prompt_version=None):
     """Greedy pack whole cards; reserve room for final part numbering."""
     if not candidates:
         return []
@@ -142,7 +168,8 @@ def opportunity_parts(candidates, day, slot, quota_used, model):
             f'{len(candidates)} فرصت خرید')
     quota_text = 'Shadow؛ سهمیه رزرو نشده' if quota_used is None else f'سهمیه رزروشده: {quota_used} از ۳۰'
     foot = (f'\nتمام قیمت‌ها به میلیون تومان | {quota_text}'
-            f'\nمدل تحلیل: {safe(model, 50)}\nسلامت، مدارک و فعال بودن آگهی نیازمند بررسی است.')
+            f'\nمدل تحلیل: {safe(model, 50)} | نسخه تحلیل: {safe(prompt_version, 50)}'
+            f'\nسلامت، مدارک و فعال بودن آگهی نیازمند بررسی است.')
     sep = '\n────────────────\n'
     groups = []
     for c in candidates:

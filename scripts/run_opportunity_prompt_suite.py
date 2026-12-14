@@ -1,6 +1,7 @@
 """Run all six previously exercised fixtures in independent isolated processes.
 
-Default: offline V5. Opt in to real Gemini with --live --confirm-free-tier.
+Default: all six offline V5. --suite final defaults to V5.1 Mixed and Stress.
+Opt in to real Gemini with --live --confirm-free-tier.
 One UTF-8 log contains raw requests/responses, validation, previews and summary.
 No real listings, database, Bale, automatic replays or new scientific settings.
 """
@@ -23,6 +24,13 @@ CASES = (
     ('mixed', 'reverse', 5),
     ('stress', 'normal', 30),
 )
+FINAL_CASES = (('mixed', 'normal', 5), ('stress', 'normal', 30))
+
+
+def suite_cases(name):
+    return FINAL_CASES if name == 'final' else CASES
+
+
 # Historical owner-supplied V4 request hashes, not rerun by this script.
 # The old single test used a temporary earlier prompt; stress log was partial.
 V4_HASHES = {
@@ -79,6 +87,7 @@ def summarize(case, order, expected, code, log, seconds, *, live):
         'ranked': ranks,
         'high_risk_in_top15': sum(r['risk_level'] == 'HIGH' for r in ranks[:15]),
         'internal_id_diagnostics': ids,
+        'v5_reference_request_sha256': request.get('v5_reference_request_sha256'),
     }
 
 
@@ -115,15 +124,18 @@ def command(case, order, prompt, proxy, live):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--prompt-version', choices=('v4', 'v5'), default='v5')
+    parser.add_argument('--suite', choices=('all', 'final'), default='all')
+    parser.add_argument('--prompt-version', choices=('v4', 'v5', 'v5.1'))
     parser.add_argument('--live', action='store_true')
     parser.add_argument('--confirm-free-tier', action='store_true',
                         help='Confirm approved non-billed project and enough remaining quota for the suite')
     parser.add_argument('--proxy', default='http://127.0.0.1:10808')
     parser.add_argument('--output', type=Path, help='New UTF-8 log path (never overwrite)')
     args = parser.parse_args()
+    cases = suite_cases(args.suite)
+    args.prompt_version = args.prompt_version or ('v5.1' if args.suite == 'final' else 'v5')
     if args.live and not args.confirm_free_tier:
-        parser.error('--live requires --confirm-free-tier (6 planned calls, up to 12 under existing failover)')
+        parser.error(f'--live requires --confirm-free-tier ({len(cases)} planned calls, up to {2*len(cases)} under existing failover)')
     key = ''
     if args.live:
         from dotenv import dotenv_values
@@ -149,18 +161,18 @@ def main():
             print(value, flush=True)
 
         print('Report:', path, flush=True)
-        event(f'Prompt suite: {args.prompt_version} | {mode} | six independent synthetic cases')
+        event(f'Prompt suite: {args.prompt_version} | {mode} | {args.suite} | {len(cases)} independent synthetic cases')
         event('Live calls are real quota; no external quota visibility. No Bale delivery or production DB.')
         if args.live:
-            event('6 planned primary calls, at most 12 attempts under existing quota-only failover; no replay.')
+            event(f'{len(cases)} planned primary calls, at most {2*len(cases)} attempts under existing quota-only failover; no replay.')
         try:
-            for index, (case, order, expected) in enumerate(CASES, 1):
+            for index, (case, order, expected) in enumerate(cases, 1):
                 if args.live:
                     wait = required_wait(completions, time.monotonic())
                     if wait > 0:
                         event(f'RPM guard: spacing independent calls by {wait:.1f} seconds.')
                         time.sleep(wait)
-                event(f'\n===== CASE {index}/{len(CASES)}: {case} / {order} =====')
+                event(f'\n===== CASE {index}/{len(cases)}: {case} / {order} =====')
                 start = time.monotonic()
                 lines = []
                 cmd = command(case, order, args.prompt_version, args.proxy, args.live)
@@ -208,19 +220,19 @@ def main():
             if a and b and a['order_independent_data_sha256'] and b['order_independent_data_sha256']:
                 order_match = a['order_independent_data_sha256'] == b['order_independent_data_sha256']
             summary = {
-                'prompt': args.prompt_version, 'mode': mode, 'planned': len(CASES),
+                'prompt': args.prompt_version, 'mode': mode, 'suite': args.suite, 'planned': len(cases),
                 'completed': len(summaries), 'passed': sum(s['test_pass'] for s in summaries),
                 'provider_attempts_recorded': sum(s['provider_attempts_recorded'] for s in summaries),
                 'stopped_reason': stopped,
                 'mixed_order_independent_data_match': order_match,
-                'not_run': [{'case': c, 'order': o} for c, o, _ in CASES if (c, o) not in by_case],
+                'not_run': [{'case': c, 'order': o} for c, o, _ in cases if (c, o) not in by_case],
                 'cases': summaries,
             }
             write('\n=== SUITE SUMMARY ===\n' + json.dumps(summary, ensure_ascii=False, indent=2) + '\n')
-            event(f"Completed {summary['completed']}/{len(CASES)}; PASS {summary['passed']}/{len(CASES)}.")
+            event(f"Completed {summary['completed']}/{len(cases)}; PASS {summary['passed']}/{len(cases)}.")
             event('VALID is structural, not proof of better ranking. Compare reasons with historical V4.')
     print('Saved report:', path, flush=True)
-    return 0 if len(summaries) == len(CASES) and all(s['test_pass'] for s in summaries) and not stopped else 1
+    return 0 if len(summaries) == len(cases) and all(s['test_pass'] for s in summaries) and not stopped else 1
 
 
 if __name__ == '__main__':

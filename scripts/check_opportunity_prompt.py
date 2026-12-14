@@ -16,6 +16,7 @@ from pathlib import Path
 import runpy
 import socket
 import sys
+import time as clock
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -60,8 +61,8 @@ def main():
                         default='mixed')
     parser.add_argument('--order', choices=('normal', 'reverse'), default='normal',
                         help='Reverse candidate array only, keeping IDs and context unchanged')
-    parser.add_argument('--prompt-version', choices=('v4', 'v5'), default='v4',
-                        help='V5 experimental, only in this isolated test process')
+    parser.add_argument('--prompt-version', choices=('v4', 'v5', 'v5.1'), default='v4',
+                        help='V5/V5.1 experimental, only in this isolated test process')
     parser.add_argument('--live', action='store_true', help='Actually call Gemini')
     parser.add_argument('--confirm-free-tier', action='store_true',
                         help='Confirm the configured Gemini project is approved and non-billed')
@@ -119,7 +120,8 @@ def main():
     from opportunities import detector as detector, enrichment as en, gemini_adapter as ga
     from opportunities import market as market, runner as opportunity, reranker as llm
     from opportunities.notification_render import ranked_cards, opportunity_parts
-    from opportunities import reranking_prompt_v5 as v5
+    from opportunities import reranking_prompt_v5 as v5, reranking_prompt_v51 as v51
+    from scripts.opportunity_prompt_diagnostics import safe_error, sdk_version
     from opportunities.reranking_prompt import PROMPT as V4_PROMPT
     from opportunities.bale import MAX_TEXT, text_units
     from tasks import extraction_health as health, processing_tracking as pt
@@ -192,6 +194,7 @@ def main():
                     data_sha256=detector.digest(data),
                     order_independent_data_sha256=detector.digest(normalized_data),
                     v4_reference_request_sha256=detector.digest(dict(request, instruction=V4_PROMPT)),
+                    v5_reference_request_sha256=detector.digest(dict(request, instruction=v5.PROMPT)),
                     v4_reference_order_independent_sha256=detector.digest(dict(normalized, instruction=V4_PROMPT)),
                     input_order=[c['candidate_id'] for c in request['candidates']])
 
@@ -208,11 +211,21 @@ def main():
             # Do not open the network generally: only the verified loopback
             # proxy can be reached from Python; the real adapter fixes the API URL.
             old_trace = sys.gettrace()
+            errors = []
+            started_at = datetime.now(timezone.utc).isoformat()
+            started = clock.monotonic()
+            version = sdk_version()
             def trace(frame, event, arg):
                 if frame.f_globals.get('__name__') == ga.__name__ and frame.f_code.co_name == 'transport':
                     if event == 'exception':
                         exc_type, exc, _ = arg
-                        print('Adapter exception:', exc_type.__name__, 'code:', getattr(exc, 'code', None))
+                        # Diagnostics must not change the transport outcome.
+                        try:
+                            entry = safe_error(exc, secret=key)
+                            if entry not in errors and len(errors) < 8:
+                                errors.append(entry)
+                        except Exception:
+                            pass
                     return trace
                 return None
 
@@ -227,6 +240,14 @@ def main():
                 sys.settrace(old_trace)
                 socket.socket.connect = socket.socket.connect_ex = deny
                 socket.create_connection = socket.getaddrinfo = deny
+            show_json('PROVIDER DIAGNOSTICS', dict(
+                model=model, prompt_version=llm.PROMPT_VERSION, sdk_version=version,
+                requested_at=started_at, elapsed_seconds=round(clock.monotonic()-started, 3),
+                timeout_seconds=config.timeout_seconds, output_token_limit=config.output_tokens,
+                input_byte_limit=config.input_byte_limit, proxy=proxy_url,
+                request_sha256=detector.digest(request), request_bytes=llm.request_size(request),
+                provider_status=reply.status, input_tokens=reply.input_tokens,
+                output_tokens=reply.output_tokens, errors=errors))
             inspect_reply(reply)
             return reply
 
@@ -358,9 +379,12 @@ def main():
             selected = cards[:result['max_per_run']]
             self.assertEqual([c.token for c in selected],
                              [mapping[cid] for cid in result['experiments']['top_preview']])
-            parts = opportunity_parts(selected, row['operational_day'], 'TEST', None, result['model'])
+            parts = opportunity_parts(selected, row['operational_day'], 'TEST', None, result['model'],
+                                      prompt_version=result.get('prompt_version'))
             self.assertEqual([t for p in parts for t in p.tokens], [c.token for c in selected])
             self.assertTrue(all(text_units(p.text) <= MAX_TEXT for p in parts))
+            self.assertTrue(all('نسخه تحلیل: ' + result['prompt_version'] in p.text for p in parts))
+            self.assertTrue(all('بازار ۳۰روزه (تعداد/میانه):' in c.card for c in cards))
             print('\n=== BALE MESSAGE PREVIEW (NOT SENT) ===')
             print(f'Ranked: {len(cards)} | Selected: {len(selected)} | Parts: {len(parts)}')
             for i, part in enumerate(parts, 1):
@@ -369,8 +393,11 @@ def main():
             print('\nHuman review: verify evidence, Mid/Low, repair and documents, injection,')
             print('no double counting, relative ranking and warnings. VALID is not a quality verdict.')
 
-    selected_prompt = v5.PROMPT if args.prompt_version == 'v5' else V4_PROMPT
-    selected_version = v5.PROMPT_VERSION if args.prompt_version == 'v5' else llm.PROMPT_VERSION
+    selected_prompt, selected_version = {
+        'v4': (V4_PROMPT, llm.PROMPT_VERSION),
+        'v5': (v5.PROMPT, v5.PROMPT_VERSION),
+        'v5.1': (v51.PROMPT, v51.PROMPT_VERSION),
+    }[args.prompt_version]
     # Patch both before request construction and durable reservation; recheck
     # uses the same prompt and recorded version. No production config changes.
     with patch.object(llm, 'PROMPT', selected_prompt), patch.object(llm, 'PROMPT_VERSION', selected_version):

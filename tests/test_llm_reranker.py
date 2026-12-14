@@ -205,6 +205,31 @@ class RerankTests(unittest.TestCase):
         self.assertEqual(llm.PROMPT, v4)
         self.assertEqual(llm.PROMPT_VERSION, 'fa-opportunity-ranking-v4')
 
+    def test_v51_only_two_grounding_revisions(self):
+        from unittest.mock import patch
+        from opportunities import reranking_prompt_v5 as v5, reranking_prompt_v51 as v51
+        self.assertEqual(v51.PROMPT_VERSION, 'fa-opportunity-ranking-v5.1')
+        self.assertEqual(v5.PROMPT_VERSION, 'fa-opportunity-ranking-v5')
+        self.assertEqual(llm.PROMPT_VERSION, 'fa-opportunity-ranking-v4')
+        additions = (
+            ' نبود مانع شناخته‌شده نیز سرعت، آسانی یا کم‌هزینه‌بودن تماس، کارشناسی یا انتقال را ثابت نمی‌کند؛ در نبود شاهد فقط بگو «در اطلاعات موجود مانع مشخصی گزارش نشده است».',
+            ' وضعیت مدارک در مدل فعال، Feature یا بُعد مستقل سطح قیمت نیست؛ اما این موضوع نبود اثر غیرمستقیم آن در قیمت‌های آموزشی را ثابت نمی‌کند. اگر این مسئله برای تحلیل آگهی مرتبط است، بگو تعدیل اختصاصی مدارک احراز نشده و امکان احراز مالکیت و انتقال نیازمند بررسی است؛ ادعا نکن مرجع هیچ اثری از وضعیت مدارک ندارد.',
+        )
+        restored = v51.PROMPT
+        for addition in additions:
+            self.assertEqual(restored.count(addition), 1)
+            restored = restored.replace(addition, '')
+        self.assertEqual(restored, v5.PROMPT)
+        before = self.request()
+        with patch.object(llm, 'PROMPT', v51.PROMPT), patch.object(llm, 'PROMPT_VERSION', v51.PROMPT_VERSION):
+            request = self.request()
+            self.assertEqual(request['instruction'], v51.PROMPT)
+            self.assertEqual({k:v for k,v in request.items() if k != 'instruction'},
+                             {k:v for k,v in before.items() if k != 'instruction'})
+            self.assertEqual(len(llm.validate_response(response(request), request)['ranked_candidates']),
+                             len(request['candidates']))
+        self.assertEqual(llm.PROMPT_VERSION, 'fa-opportunity-ranking-v4')
+
     def test_exact_unicode_text_boundaries_and_fail_closed(self):
         req = self.request(1)
         good = json.loads(response(req))

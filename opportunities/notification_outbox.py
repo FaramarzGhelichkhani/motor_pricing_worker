@@ -194,7 +194,8 @@ class Outbox:
                              run_limit_excluded=max(0,len(available)-run_cap),
                              quota_excluded=min(len(available),run_cap)-len(selected))
             slot = aware(run['scheduled_slot']).astimezone(TEHRAN).strftime('%H:%M')
-            parts = opportunity_parts(selected, day, slot, used+len(selected), llm['model'])
+            parts = opportunity_parts(selected, day, slot, used+len(selected), llm['model'],
+                                      prompt_version=llm.get('prompt_version'))
             if parts:
                 result = self._add(day, 'OPPORTUNITY', context.run_id,
                     [(p.tokens,p.text,p.expires_at) for p in parts], now, run_id=context.run_id, selection=selection)
