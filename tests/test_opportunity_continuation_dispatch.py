@@ -56,6 +56,33 @@ class DispatchContracts(TestCase):
         with self.assertRaises(outbox.OutboxUnavailable):
             outbox.select_opportunities(many,['x','x'],2,base.NOW)
 
+    def test_independent_cards_preserve_each_review_deadline(self):
+        first = base.NOW-timedelta(hours=1)
+        cards = [render.Candidate('old',first,'old card',base.NOW),
+                 render.Candidate('new',first,'new card',base.NOW+timedelta(hours=1))]
+        parts = render.opportunity_parts(cards,base.NOW.date(),'09:00',2,'fixture',independent=True)
+        self.assertEqual([p.tokens for p in parts],[('old',),('new',)])
+        self.assertEqual([p.expires_at for p in parts],[base.NOW,base.NOW+timedelta(hours=1)])
+
+    def test_expired_unsubmitted_member_does_not_break_reserved_subset_recheck(self):
+        from uuid import uuid4
+        import pandas as pd
+        from opportunities.continuation_state import transition
+        now=base.NOW
+        run_id=uuid4()
+        old=base.ready(now-timedelta(days=1),now)
+        new=base.ready(now-timedelta(hours=1),now)
+        frame=pd.DataFrame({'token':['old','new']})
+        snapshot=SimpleNamespace(frame=frame,states={'old':old,'new':new},
+            origins={'old':str(run_id),'new':str(run_id)},stopped={})
+        report=dict(science_tokens=['old','new'],shortlist=[{'token':'old'},{'token':'new'}],
+            input_contract=cohort.input_contract(frame),origins=snapshot.origins,
+            member_revisions={'old':old.revision,'new':new.revision})
+        later=now+timedelta(seconds=1)
+        dispatch._verify_states(snapshot,report,{'run_id':run_id},None,later)
+        snapshot.states['new']=transition(new,'RESERVE',later,evaluation_id=run_id)
+        dispatch._verify_states(snapshot,report,{'run_id':run_id},{'candidate_ids':{'c01':'new'}},later)
+
     def test_model_budget_conflict_does_not_promote_below_cap(self):
         cfg = SimpleNamespace(model=base.PRIMARY,reserve_model=base.RESERVE,max_candidates=3)
         rows = [dict(token=t) for t in 'abcd']
@@ -76,6 +103,18 @@ class DispatchContracts(TestCase):
         dispatch.dispatch_deadline(m,now)
         with self.assertRaises(Error):
             dispatch.dispatch_deadline(m,now+timedelta(seconds=1))
+
+
+    def test_reserved_batch_one_expired_member_does_not_block_live_members(self):
+        now = base.NOW
+        m = dict(reference=base.reference(now),attempts=[{'requested_at':now.isoformat()}],
+                 origins={'old':{'first_seen_at':(now-timedelta(hours=24)).isoformat(),
+                                 'expires_at':now.isoformat()},
+                          'new':{'first_seen_at':(now-timedelta(hours=1)).isoformat(),
+                                 'expires_at':(now+timedelta(minutes=1)).isoformat()}})
+        dispatch.dispatch_deadline(m,now+timedelta(seconds=1))
+        with self.assertRaises(Error):
+            dispatch.dispatch_deadline(m,now+timedelta(minutes=2))
 
 
 class ShadowDispatchTests(TestCase):

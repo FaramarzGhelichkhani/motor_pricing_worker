@@ -231,6 +231,63 @@ class LiveCases:
                 live.tick(self.db,clock=lambda:NOW+timedelta(minutes=1))
             self.assertEqual(client.send_message.call_count,1)
 
+    def test_closure_waits_for_failed_reservation_until_next_tick(self):
+        # A terminal midnight run and a previously valid opportunity.
+        # The temporary reserve failure must not permanently close the day.
+        now=expected_slots(DAY)['00:00']+timedelta(minutes=15)
+        with patch.dict(os.environ,OPP,clear=True):
+            context,row,snap=sealed_fixture()
+            self.db.execute(insert(runs).values(**row))
+            _,last=fixture('closing',n=0,slot='00:00',shadow=True)
+            last.update(scheduled_slot=last['scheduled_slot'].astimezone(timezone.utc),
+                        started_at=now-timedelta(minutes=2),crawl_finished_at=now-timedelta(minutes=1),
+                        process_finished_at=now,finished_at=now)
+            self.db.execute(insert(runs).values(**last))
+            self.db.commit()
+            client=self.fake_transport()
+            with patch.object(Outbox,'reserve',side_effect=RuntimeError('temporary reservation failure')):
+                live.tick(self.db,clock=lambda:now)
+            self.assertFalse(any(r['event_type']=='DAY_CLOSED' for r in self.rows()))
+            client.send_message.assert_not_called()
+            with patch.object(cohort,'load_snapshot',return_value=snap):
+                live.tick(self.db,clock=lambda:now+timedelta(minutes=1))
+            rows=self.rows()
+            self.assertTrue(any(r['event_type']=='OPPORTUNITY' and r['status']=='SENT' for r in rows))
+            self.assertTrue(any(r['event_type']=='DAY_CLOSED' for r in rows))
+            self.assertTrue(any(r['event_type']=='DAILY_REPORT' and r['status']=='SENT' for r in rows))
+
+    def test_closure_deadline_reports_unreserved_sealed_result(self):
+        now=expected_slots(DAY)['00:00']+live.CLOSING_GRACE
+        with patch.dict(os.environ,OPP,clear=True):
+            _,row,_=sealed_fixture()
+            self.db.execute(insert(runs).values(**row))
+            self.db.commit()
+            self.fake_transport()
+            live.tick(self.db,clock=lambda:now)
+            rows=self.rows()
+            self.assertTrue(any(r['event_type']=='DAY_CLOSED' for r in rows))
+            text='\n'.join(r['payload'] for r in rows if r['event_type']=='DAILY_REPORT')
+            self.assertIn('نتیجه معتبر ارسال‌پذیر بدون رزرو: 1 نوبت',text)
+
+    def test_independent_expired_card_does_not_cancel_next_card(self):
+        with patch.dict(os.environ,OPP,clear=True):
+            context,row,_=sealed_fixture()
+            self.db.execute(insert(runs).values(**row))
+            self.db.commit()
+            box=Outbox(self.db,DEST,clock=lambda:NOW)
+            box._begin(DAY)
+            box._add(DAY,'OPPORTUNITY',context.run_id,[
+                (('expired',),'expired card',NOW-timedelta(seconds=1)),
+                (('fresh',),'fresh card',NOW+timedelta(minutes=1))],
+                NOW,run_id=context.run_id,selection={'independent_parts':True})
+            self.db.commit()
+            transport=Mock(return_value=DeliveryResult('SENT',message_id='123'))
+            self.assertEqual(box.dispatch_one(DAY,transport,enabled=live.send_enabled,
+                        verify_opportunity=lambda *a:True,cancel_unverified=True),'SENT')
+            self.assertEqual({r['candidate_tokens'][0]:r['status'] for r in self.rows()},
+                             {'expired':'EXPIRED','fresh':'SENT'})
+            transport.assert_called_once_with(DEST,'fresh card')
+
     def test_mixed_result_poll_dispatch_without_replay(self):
         with patch.dict(os.environ,dict(OPP,DAILY_REPORT_SEND_ENABLED='false'),clear=True):
             context,row,snap=sealed_fixture()

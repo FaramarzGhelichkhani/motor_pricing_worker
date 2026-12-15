@@ -1,5 +1,14 @@
 # Changelog
 
+## Isolate optional opportunity failures and closing-day delivery
+
+- Propagate an unconfirmed rollback directly from continuation preparation without attempting to roll back/invalidate the same session twice. Preserve the existing hard stop and the original regression test.
+
+- Optional continuation preflight failure disables continuation membership/preparation for that child only, without preventing canonical crawling and fresh processing. Skip the optional generic backlog when its protected membership schema/configuration cannot be verified; rollback and canonical ownership failures remain hard stops.
+- Expire only individual shortlisted members before preparation/reservation. Keep an already reserved Gemini request immutable and allow completion/retry while at least one member remains within its review window; never deliver expired cards. No additional quota or replacement candidates.
+- New mixed Bale reservations use independent one-card parts; expiry or terminal failure of one cannot cancel another. Existing legacy multipart events and daily reports retain their ordering.
+- Before the existing 01:30 Tehran closure deadline, wait for unreserved sealed opportunities even after a temporary reservation failure. If the deadline is reached, disclose unreserved sealed results in the final report. Retain the deadline, caps and serial isolated child scheduler; no new ENV or migration.
+
 ## Separate crawl coverage from opportunity member evidence
 
 - A naturally closed partial crawl (including unresolved HTTP details or an early normal list/pagination end) retains its PARTIAL status and complete failure metrics, but can evaluate its durably registered, individually verified members. No old partial replay or interrupted-owner authorization.

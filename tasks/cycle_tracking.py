@@ -23,6 +23,10 @@ class TrackingAbort(RuntimeError):
     """Stop tracked crawl without entering the page/network retry handler."""
 
 
+class RollbackUnconfirmed(TrackingAbort):
+    """Rollback failed; the session has already been invalidated or discarded."""
+
+
 class DuplicateSlot(TrackingAbort):
     pass
 
@@ -55,6 +59,8 @@ class RunContext:
     trigger_type: str
     valid: bool = True
     schedule_version: str = SCHEDULE_VERSION
+    # Explicit child-local mode after preflight; direct callers keep ENV default.
+    continuation_enabled: bool | None = None
 
 
 def _sqlstate(exc):
@@ -82,7 +88,7 @@ def _rollback_or_abort(db, code):
             db.invalidate()
         except Exception:
             pass
-        raise TrackingAbort(code) from None
+        raise RollbackUnconfirmed(code) from None
 
 
 def _stored_slot(db, slot):
@@ -369,7 +375,9 @@ def _resolve_commit(db, context, raw_table, returned, stmt):
 
 def save_tracked_batch(db, context, raw_table, stmt):
     """One transaction: lock owner, INSERT Raw RETURNING, insert Membership."""
-    opportunity_enabled = os.getenv("OPPORTUNITY_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+    opportunity_enabled = getattr(context, "continuation_enabled", None)
+    if opportunity_enabled is None:
+        opportunity_enabled = os.getenv("OPPORTUNITY_ENABLED", "false").strip().lower() in ("1", "true", "yes")
     if not context.valid:
         if opportunity_enabled:
             raise TrackingAbort("CONTINUATION_REQUIRES_VALID_MEMBERSHIP")

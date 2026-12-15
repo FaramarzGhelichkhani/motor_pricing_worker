@@ -60,7 +60,10 @@ def _prepared(db, context, expected=None):
 
 def _verify_states(snapshot, report, row, expected, now):
     tokens = report['science_tokens']
-    submitted = {c['token'] for c in report['shortlist']}
+    original = {c['token'] for c in report['shortlist']}
+    submitted = original if expected is None else set(expected['candidate_ids'].values())
+    if not submitted.issubset(original):
+        raise Error('PREPARATION_CANDIDATES_CHANGED')
     if (list(snapshot.frame['token']) != tokens or set(snapshot.states) != set(tokens)
             or snapshot.stopped or cohort.input_contract(snapshot.frame) != report['input_contract']
             or not submitted.issubset(tokens)):
@@ -75,8 +78,6 @@ def _verify_states(snapshot, report, row, expected, now):
                 or (reserved and state.evaluation_id != row['run_id'])
                 or (not reserved and state.reason != 'SHORTLISTED')):
             raise Error('PREPARATION_MEMBER_NOT_READY')
-        if t in submitted and expected is None and not state.first_seen_at <= now <= state.expires_at:
-            raise Error('PREPARATION_SHORTLIST_EXPIRED')
 
 
 def _verified(db, context, config, expected=None):
@@ -132,7 +133,11 @@ def _verified(db, context, config, expected=None):
             db.rollback()
     else:
         market = expected['market_context']
-    request,mapping = llm.build_request(report,snapshot.frame,snapshot.extras,market,config)
+    # A reservation may contain a strict subset of the original shortlist.
+    # Retry/reply rechecks must reconstruct that exact immutable subset.
+    scoped = report if expected is None else dict(report, shortlist=[
+        c for c in report['shortlist'] if c['token'] in set(expected['candidate_ids'].values())])
+    request,mapping = llm.build_request(scoped,snapshot.frame,snapshot.extras,market,config)
     if expected is not None and (ref.digest(request) != expected['input_sha256']
             or mapping != expected['candidate_ids'] or ref.digest(report) != expected['preparation_sha256']):
         raise Error('EVALUATION_REQUEST_CHANGED')
@@ -160,8 +165,8 @@ def dispatch_deadline(marker, now):
     ref.validate_metadata(marker['reference'],now)
     if (now.astimezone(budget.PACIFIC).date() !=
             ref.stamp(marker['attempts'][-1]['requested_at']).astimezone(budget.PACIFIC).date()
-            or any(not ref.stamp(o['first_seen_at']) <= now <= ref.stamp(o['expires_at'])
-                   for o in marker['origins'].values())):
+            or any(ref.stamp(o['first_seen_at']) > now for o in marker['origins'].values())
+            or not any(now <= ref.stamp(o['expires_at']) for o in marker['origins'].values())):
         raise Error('DISPATCH_DEADLINE_EXPIRED')
 
 
@@ -193,8 +198,18 @@ def run_shadow(db,context,*,config,transport,sleep=time.sleep):
         _,report,_,request,mapping,market,bindings,_ = verified
         ledger.begin_write(db)
         current,frozen = _locked(db,context,verified)
+        reserve_at = now_utc()
+        active = [b for b in bindings if b.state.first_seen_at <= reserve_at <= b.state.expires_at]
+        if not active:
+            db.rollback()
+            return dict(status='SKIPPED_EMPTY',reason='SHORTLIST_EXPIRED',delivery_authorized=False)
+        if len(active) != len(bindings):
+            tokens = {b.token for b in active}
+            scoped = dict(report, shortlist=[c for c in report['shortlist'] if c['token'] in tokens])
+            request,mapping = llm.build_request(scoped,verified[2].frame,verified[2].extras,market,config)
+            bindings = active
         marker = ledger.reserve(db,context.run_id,context.attempt_id,bindings,
-                    request,mapping,frozen,config,now_utc(),extra_attempts=ledger.APPROVED_EXTRA_ATTEMPTS)
+                    request,mapping,frozen,config,reserve_at,extra_attempts=ledger.APPROVED_EXTRA_ATTEMPTS)
         marker.update(preparation_sha256=ref.digest(report),market_context=market,
                       report_evidence=llm.report_evidence(report,verified[2].extras,mapping))
         # Optional delivery metadata must never prevent Gemini evaluation.

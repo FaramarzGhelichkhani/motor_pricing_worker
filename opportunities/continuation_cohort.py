@@ -311,8 +311,16 @@ def prepare(db, context, old_tokens, *, now=None):
     finish = datetime.now(timezone.utc)
     if report['reference'] is not None:
         validate_metadata(report['reference'],finish)
-    if any(finish > snapshot.states[c['token']].expires_at for c in report['shortlist']):
-        raise Error('PREPARATION_SHORTLIST_EXPIRED')
+    # Expiry affects that member only; do not promote lower-ranked candidates.
+    expired = {c['token'] for c in report['shortlist']
+               if finish > snapshot.states[c['token']].expires_at}
+    if expired:
+        report['shortlist'] = [c for c in report['shortlist'] if c['token'] not in expired]
+        for rank, candidate in enumerate(report['shortlist'], 1):
+            candidate['rank'] = rank
+        for token in expired:
+            report['members'][token] = {'reason':'REVIEW_EXPIRED'}
+        report['counts']['SHORTLIST'] = len(report['shortlist'])
     ready = set(snapshot.frame['token'])
     final = {}
     for t,state in snapshot.states.items():
@@ -339,7 +347,7 @@ def prepare(db, context, old_tokens, *, now=None):
 
 def prepare_cycle(db, context, processor, *, batch_size, pause=None, stats=None):
     """Isolate ordinary opportunity failures after confirmed canonical finalization."""
-    from tasks.cycle_tracking import TrackingAbort
+    from tasks.cycle_tracking import TrackingAbort, RollbackUnconfirmed
     from tasks.processing_selection import verify_backlog_owner
     backlog_exclude = set()
     if stats is not None:
@@ -368,6 +376,10 @@ def prepare_cycle(db, context, processor, *, batch_size, pause=None, stats=None)
             backlog_exclude.update(attempted)
         report = prepare(db,context,old)
         return report, backlog_exclude
+    except RollbackUnconfirmed:
+        # The rollback helper already attempted to invalidate the session.
+        # Never retry cleanup or authorize fresh preparation/backlog.
+        raise
     except (TrackingAbort, recovery.UnsafePass):
         recovery.rollback_pass(db)
         raise  # uncertain commit, ownership, replay or proof: stop the child

@@ -163,6 +163,11 @@ def daily_text(day, rows, outbox_rows, *, shadow, late_previous=None):
             selection.update(e.get('selection_metadata') or {})
         if e['event_type'] != 'DAY_CLOSED':
             messages[e['status']] += 1
+    reserved_runs = {e.get('run_id') for e in outbox_rows if e['event_type']=='OPPORTUNITY'}
+    unreserved = sum(r.get('run_id') not in reserved_runs
+                     and lookup(r,'metrics','llm_reranking','status')=='VALID'
+                     and isinstance(lookup(r,'metrics','llm_reranking','delivery_ready'),dict)
+                     for r in slots.values())
     attempts = [a for m in metrics for a in (lookup(m, 'llm_reranking', 'attempts') or [])]
     models = Counter(a.get('model', 'UNKNOWN') for a in attempts)
     usage = {k: total([a.get('usage', {}) for a in attempts], k) for k in ('input_tokens', 'output_tokens')}
@@ -213,6 +218,8 @@ def daily_text(day, rows, outbox_rows, *, shadow, late_previous=None):
               f'Peak RSS فرایند: {number(max(rss)/1048576 if rss else None)} MiB',
               f'پیام‌های SENT/UNKNOWN/FAILED: {messages["SENT"]}/{messages["UNKNOWN"]}/{messages["FAILED"]}',
               'تاریخ Snapshot قیمت‌های shortlist / Reference:']
+    if not shadow and unreserved:
+        lines.append(f'نتیجه معتبر ارسال‌پذیر بدون رزرو: {unreserved} نوبت')
     for slot in schedule_slots:
         m = _report_metrics(slots.get(slot, {}))
         opportunity = lookup(m, 'opportunity')

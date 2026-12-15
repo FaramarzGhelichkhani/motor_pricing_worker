@@ -90,7 +90,7 @@ class RecoveryDBTests(unittest.TestCase):
             r.recover_pending(self.db,context,processor,batch_size=1,max_batches=1)
         self.assertEqual(len(calls),1)
 
-    def _single_flag_cycle(self, enabled, *, recovery_failure=False, detail_failure=False):
+    def _single_flag_cycle(self, enabled, *, recovery_failure=False, detail_failure=False, preflight_failure=False):
         # Real tracked insert, canonical finalization and backlog selection.
         # Only HTTP, AI processing and the optional preparation/dispatch are fake.
         from core.models import CrawlerState
@@ -134,12 +134,14 @@ class RecoveryDBTests(unittest.TestCase):
                            {'return_value':({'status':'COMPLETE'},set())})
         select_options = ({'side_effect':RuntimeError('synthetic recovery query failure')} if recovery_failure else
                           {'wraps':r.selection})
+        preflight_options = ({'side_effect':RuntimeError('synthetic optional schema failure')} if preflight_failure
+                             else {'wraps':r.preflight})
         with patch.dict(os.environ, flags):
             ctx = tracking.create_run(self.db)
             with patch('core.config.TARGET_PAGE',1), patch('core.database.get_db',return_value=iter([self.db])), \
                     patch('pipeline._00_crawler.get_crawler_session',return_value=http), patch('main.time.sleep'), \
                     patch('tasks.process_batch.run_processing_cycle',return_value=0) as processor, \
-                    patch.object(r,'preflight',wraps=r.preflight) as preflight, \
+                    patch.object(r,'preflight',**preflight_options) as preflight, \
                     patch.object(r,'selection',**select_options), \
                     patch.object(c,'prepare_cycle',**prepare_options) as prepare, \
                     patch.object(c,'prepare',return_value={'status':'COMPLETE'}) as fresh_prepare, \
@@ -147,8 +149,9 @@ class RecoveryDBTests(unittest.TestCase):
                     patch.object(legacy,'run_shadow_opportunity') as old_path:
                 main.job_crawl_and_process((ctx.run_id,ctx.attempt_id))
             self.assertEqual(preflight.call_count,int(enabled))
-            self.assertEqual(prepare.call_count,int(enabled))
-            self.assertEqual(rank.call_count,int(enabled))
+            active = enabled and not preflight_failure
+            self.assertEqual(prepare.call_count,int(active))
+            self.assertEqual(rank.call_count,int(active))
             self.assertEqual(fresh_prepare.call_count,int(enabled and recovery_failure))
             if recovery_failure:
                 self.assertEqual(fresh_prepare.call_args.args[2],())
@@ -166,12 +169,15 @@ class RecoveryDBTests(unittest.TestCase):
                 self.assertEqual(row['metrics']['detail_transient_unresolved'],1)
                 self.assertEqual(row['metrics']['inserted_tokens'],1)
             member = self.db.execute(select(M).where(M.c.token=='fresh')).mappings().one()
-            self.assertEqual(member['opportunity_stage'],'PROCESSING' if enabled else None)
-            self.assertEqual(member['opportunity_status'],'PENDING' if enabled else None)
+            self.assertEqual(member['opportunity_stage'],'PROCESSING' if active else None)
+            self.assertEqual(member['opportunity_status'],'PENDING' if active else None)
             self.db.rollback()
 
     def test_recovery_query_failure_does_not_stop_generic_backlog(self):
         self._single_flag_cycle(True,recovery_failure=True)
+
+    def test_optional_preflight_failure_does_not_stop_crawl_or_fresh_processing(self):
+        self._single_flag_cycle(True,preflight_failure=True)
 
     def test_detail_429_does_not_skip_opportunity_preparation_or_ranking(self):
         self._single_flag_cycle(True,detail_failure=True)

@@ -112,7 +112,7 @@ def sealed_result(row, dest):
                 and final['delivery_intent']==dict(version=VERSION,destination=dest,attempt_id=str(row['attempt_id']))
                 and ready['version']==VERSION and 1<=len(tokens)<=30 and len(set(tokens))==len(tokens)
                 and set(ready['proofs'])==set(tokens)==set(final['origins'])
-                and set(tokens)=={c['token'] for c in report['shortlist']}
+                and set(tokens).issubset({c['token'] for c in report['shortlist']})
                 and final['preparation_sha256']==digest(report)
                 and ready['result_sha256']==digest(dict(result={k:v for k,v in final.items() if k!='delivery_ready'},
                                                       proofs=ready['proofs'])))
@@ -214,19 +214,22 @@ def _drain(box, day, transport, *, limit=MAX_DISPATCH, critical_only=False):
     return used
 
 
-def _reserve_day(box, day):
-    if not send_enabled('OPPORTUNITY'):
-        return
-    # Poll only eligible, not-yet-reserved identities, never transfer all
-    # science/LLM JSON for every run every minute.
+def _unreserved_runs(day):
+    # Shared predicate for reservation and closing. No full metrics transfer.
     reserved = exists(select(outbox.c.id).where(outbox.c.operational_day==day,
         outbox.c.event_type=='OPPORTUNITY',outbox.c.run_id==runs.c.run_id))
     closed = exists(select(outbox.c.id).where(outbox.c.operational_day==day,
         outbox.c.event_type=='DAY_CLOSED'))
-    ids = box.db.execute(select(runs.c.run_id,runs.c.attempt_id).where(
+    return select(runs.c.run_id,runs.c.attempt_id).where(
         runs.c.operational_day==day,runs.c.job_name==JOB_NAME,runs.c.trigger_type=='SCHEDULED',
         runs.c.metrics['llm_reranking']['delivery_ready']['version'].as_string()==VERSION,
-        ~reserved,~closed).order_by(runs.c.scheduled_slot).limit(9)).all()
+        ~reserved,~closed)
+
+
+def _reserve_day(box, day):
+    if not send_enabled('OPPORTUNITY'):
+        return
+    ids = box.db.execute(_unreserved_runs(day).order_by(runs.c.scheduled_slot).limit(9)).all()
     box.db.rollback()
     if len(ids)>8:
         raise OutboxUnavailable('DAY_RUN_LIMIT')
@@ -268,10 +271,19 @@ def _close_previous(box, day):
         late = sum(row['finished_at'] is not None and _db_stamp(row['finished_at'])>_db_stamp(closed_at)
                    for row in read_day_runs(box.db,prior))
     box.db.rollback()
+    def may_close(db,d,now):
+        if d != day or not (requested('DAILY_REPORT') or requested('OPPORTUNITY')):
+            return False
+        # Under the day lock: a failed reservation must not masquerade as
+        # an empty Outbox. Retry on the next serial tick until the deadline.
+        if now < deadline and send_enabled('OPPORTUNITY'):
+            if db.execute(_unreserved_runs(d).limit(1)).first():
+                print('DAILY REPORT: waiting for opportunity reservation',flush=True)
+                return False
+        return True
     box.close_day(day,deadline=deadline,report_ttl=REPORT_TTL,
         report_enabled=requested('DAILY_REPORT'),read_runs=lambda db,d:read_day_runs(db,d,lock=True),
-        authorized=lambda db,d,now:d==day and (requested('DAILY_REPORT') or requested('OPPORTUNITY')),
-        late_previous=late)
+        authorized=may_close,late_previous=late)
 
 
 def tick(db, *, clock=None):

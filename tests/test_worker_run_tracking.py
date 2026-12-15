@@ -1130,6 +1130,21 @@ class SchedulerTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             self.assertFalse(main.run_tracking_enabled())
 
+    def test_heavy_jobs_remain_serial_subprocesses(self):
+        with patch.dict(os.environ, {"WORKER_SCHEDULER_ENABLED":"true",
+                                     "WORKER_RUN_TRACKING_ENABLED":"false",
+                                     "ESTIMATOR_ENABLED":"true"}), patch("main.subprocess.run") as spawn:
+            for name in ("crawl_and_process","notifications","update_main","zero_prices",
+                         "factory_prices","dollar_price","estimator"):
+                main.run_scheduled_job(name)
+        self.assertEqual(spawn.call_count,7)
+        for invocation in spawn.call_args_list:
+            self.assertTrue(invocation.kwargs["check"])
+            self.assertEqual(invocation.kwargs["env"]["OMP_NUM_THREADS"],"1")
+            self.assertEqual(invocation.args[0][:2],[main.sys.executable,"-u"])
+        self.assertEqual(spawn.call_args_list[1].args[0][-2:],["--run-job","notifications"])
+        self.assertEqual(spawn.call_args_list[-1].args[0][-3:],["-m","tasks.estimator_runner","--publish"])
+
     def test_spawn_failure(self):
         context = Mock()
         with patch.dict(os.environ, {"WORKER_RUN_TRACKING_ENABLED": "true", "WORKER_SCHEDULER_ENABLED": "true"}), \

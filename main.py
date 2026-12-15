@@ -28,18 +28,31 @@ def job_crawl_and_process(tracking_ids=None):
     monitor = None
     post_stats = None
     opportunity_enabled = os.getenv("OPPORTUNITY_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+    opportunity_unavailable = False
     try:
-        if opportunity_enabled:
-            from opportunities.continuation_recovery import preflight
-            if tracking_ids is None:
-                raise RuntimeError("CONTINUATION_REQUIRES_TRACKED_RUN")
-            preflight(db)
+        if opportunity_enabled and tracking_ids is None:
+            opportunity_enabled = False
+            opportunity_unavailable = True
+            print("CONTINUATION: tracking unavailable; crawl continues", flush=True)
         # 1. اجرای کرالر
         print("start to crawl")
         if tracking_ids is not None:
             from tasks.cycle_tracking import (start_crawl, mark_crawl_complete, mark_crawl_failed,
                                               verify_processing_owner, TrackingAbort, OwnershipLost)
             context = start_crawl(db, *tracking_ids)
+            if opportunity_enabled:
+                try:
+                    from opportunities.continuation_recovery import preflight
+                    preflight(db)
+                except Exception:
+                    # Optional configuration/schema failure, before any Raw
+                    # writes. A failed rollback is still a hard DB failure.
+                    from tasks.cycle_tracking import _rollback_or_abort
+                    _rollback_or_abort(db, "CONTINUATION_PREFLIGHT_ROLLBACK_UNKNOWN")
+                    opportunity_enabled = False
+                    opportunity_unavailable = True
+                    print("CONTINUATION: preflight unavailable; crawl continues", flush=True)
+            context.continuation_enabled = opportunity_enabled
             if health_monitoring_enabled():
                 if processing_tracking_enabled():
                     from tasks.extraction_health import HealthMonitor, observe
@@ -169,7 +182,8 @@ def job_crawl_and_process(tracking_ids=None):
                     critical_final(context)
                 except Exception:
                     print('BALE: final health alert unavailable',flush=True)
-            post_stats = dict(opportunity_status='NOT_RUN' if opportunity_enabled else 'DISABLED',
+            post_stats = dict(opportunity_status=('UNAVAILABLE' if opportunity_unavailable else
+                              'NOT_RUN' if opportunity_enabled else 'DISABLED'),
                               backlog_status='NOT_RUN')
             post_start = (time.perf_counter(),time.process_time())
             if opportunity_enabled:
@@ -215,7 +229,12 @@ def job_crawl_and_process(tracking_ids=None):
                 else:
                     post_stats['opportunity_status'] = 'SOURCE_UNVERIFIED'
                     print("CONTINUATION PREPARATION: source run unverified", flush=True)
-        if fresh_first:
+        if fresh_first and opportunity_unavailable:
+            # Migration may be missing, so do not query continuation columns
+            # or consume potentially protected historical members blindly.
+            post_stats['backlog_status'] = 'UNAVAILABLE'
+            print("BACKLOG: skipped optional pass after preflight failure", flush=True)
+        if fresh_first and not opportunity_unavailable:
             # Failure here cannot re-finalize or alter the completed source Run.
             try:
                 from tasks.processing_selection import process_selected, verify_backlog_owner

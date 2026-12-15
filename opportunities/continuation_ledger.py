@@ -399,7 +399,7 @@ def _complete(db, run_id, attempt_id, expected, outcome, request, reference, con
             target = policy.next_model(current, config.model, config.reserve_model, outcome['reason'], n)
             # Unknown external outcomes are only retried under the existing
             # within-request access policy. Across evaluations they are final.
-            if target and all(now <= s.expires_at for _,s in states.values()):
+            if target and any(now <= s.expires_at for _,s in states.values()):
                 available = budget.quota(db, config, now, last['input_bytes'],
                     pending_completion=(marker['request_id'], completed))
                 if target == config.model and (available[target] == 'RPD' or not _can_add(marker['origins'], attempts, target, config)):

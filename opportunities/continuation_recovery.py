@@ -80,7 +80,7 @@ def preflight(db):
         raise Error('CONTINUATION_PREPARATION_CONFIGURATION_REQUIRED')
     review_ttl_minutes()
     batch_limit()
-    # Fail before crawling if the separately approved migration is absent.
+    # Disable optional preparation for this child if the approved migration is absent.
     try:
         db.execute(select(M).limit(0))
         if db.get_bind().dialect.name == 'postgresql':

@@ -182,7 +182,7 @@ def ranked_cards(opportunity, llm):
     return result
 
 
-def opportunity_parts(candidates, day, slot, quota_used, model, *, prompt_version=None):
+def opportunity_parts(candidates, day, slot, quota_used, model, *, prompt_version=None, independent=False):
     """Greedy pack whole cards; reserve room for final part numbering."""
     if not candidates:
         return []
@@ -197,7 +197,7 @@ def opportunity_parts(candidates, day, slot, quota_used, model, *, prompt_versio
     sep = '\n────────────────\n'
     groups = []
     for c in candidates:
-        if not groups:
+        if not groups or independent:
             groups.append([])
         group = groups[-1]
         proposed = sep.join(x.card for x in group+[c])

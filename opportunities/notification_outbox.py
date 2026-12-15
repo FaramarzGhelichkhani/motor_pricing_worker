@@ -223,7 +223,9 @@ class Outbox:
                 max_per_run=min(max_per_run,llm['max_per_run']), max_per_day=max_per_day)
             slot = aware(run['scheduled_slot']).astimezone(TEHRAN).strftime('%H:%M')
             parts = opportunity_parts(selected, day, slot, used+len(selected), llm['model'],
-                                      prompt_version=llm.get('prompt_version'))
+                                      prompt_version=llm.get('prompt_version'), independent=mixed)
+            if mixed:
+                selection['independent_parts'] = True
             if parts:
                 result = self._add(day, 'OPPORTUNITY', context.run_id,
                     [(p.tokens,p.text,p.expires_at) for p in parts], now, run_id=context.run_id, selection=selection)
@@ -287,6 +289,15 @@ class Outbox:
             if ([r['part_number'] for r in parts] != list(range(1, len(parts)+1))
                     or any(r['total_parts'] != len(parts) for r in parts)):
                 raise OutboxUnavailable('DAY_LEDGER_UNVERIFIED')
+            # New mixed opportunity reservations contain one complete card
+            # per part. Preserve order when due, but no dependency on another
+            # card's expiry, refusal or unknown result. Reports and legacy
+            # multipart reservations keep their original sequencing.
+            if (parts[0]['event_type']=='OPPORTUNITY'
+                    and parts[0]['selection_metadata'].get('independent_parts') is True
+                    and all(p['opportunity_count']==1 for p in parts)):
+                eligible.extend(p for p in parts if p['status'] in ACTIVE)
+                continue
             predecessors_sent = True
             failed_predecessor = False
             for r in parts:
