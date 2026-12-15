@@ -2,7 +2,7 @@
 import os
 import unittest
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from types import SimpleNamespace
 from uuid import uuid4
 if os.getenv('PHASE1A_ISOLATED_TEST') != '1':
@@ -89,6 +89,67 @@ class RecoveryDBTests(unittest.TestCase):
         with self.assertRaises(Error):
             r.recover_pending(self.db,context,processor,batch_size=1,max_batches=1)
         self.assertEqual(len(calls),1)
+
+    def _single_flag_cycle(self, enabled):
+        # Real tracked insert, canonical finalization and backlog selection.
+        # Only HTTP, AI processing and the optional preparation/dispatch are fake.
+        from core.models import CrawlerState
+        from tasks import cycle_tracking as tracking
+        from opportunities import continuation_dispatch as dispatch, runner as legacy
+        from test_divar_extractor_regression import fixture
+        import main
+        RawListing.__table__.create(self.engine)
+        ProcessedListing.__table__.create(self.engine)
+        CrawlerState.__table__.create(self.engine)
+        old_time = datetime.now(timezone.utc)-timedelta(hours=3)
+        old = self.source(old_time,1,partial=True)
+        self.add(old,'old-open',old_time)
+        self.db.execute(insert(RawListing).values(token='old-open',raw_json='{}',
+                                                 is_processed=0,crawled_at=old_time))
+        self.db.commit()
+        flags = dict(OPPORTUNITY_ENABLED='true' if enabled else 'false',
+                     WORKER_OPPORTUNITY_PREPARATION_ENABLED='false' if enabled else 'true',
+                     WORKER_RUN_TRACKING_ENABLED='true', WORKER_PROCESSING_TRACKING_ENABLED='true',
+                     WORKER_FRESH_FIRST_ENABLED='true', DIVAR_HEALTH_MONITORING_ENABLED='true',
+                     WORKER_ENRICHMENT_ENABLED='true', OPPORTUNITY_LLM_ENABLED='true',
+                     OPPORTUNITY_LLM_PROVIDER_APPROVED='true', OPPORTUNITY_SHADOW_MODE='true',
+                     OPPORTUNITY_SEND_ENABLED='false', OPPORTUNITY_MATH_FALLBACK_ENABLED='false',
+                     WORKER_CRAWL_EIGHT_SLOTS_ENABLED='false', WORKER_CURRENT_MAX_BATCHES='1',
+                     WORKER_BACKLOG_MAX_BATCHES='1', DAILY_REPORT_ENABLED='false')
+        http = Mock()
+        http.post.return_value.json.return_value = {
+            'list_widgets':[{'widget_type':'POST_ROW','data':{'token':'fresh'}}],
+            'pagination':{'data':{'page':2}}}
+        http.get.return_value.status_code = 200
+        http.get.return_value.json.return_value = fixture()
+        with patch.dict(os.environ, flags):
+            ctx = tracking.create_run(self.db)
+            with patch('core.config.TARGET_PAGE',1), patch('core.database.get_db',return_value=iter([self.db])), \
+                    patch('pipeline._00_crawler.get_crawler_session',return_value=http), patch('main.time.sleep'), \
+                    patch('tasks.process_batch.run_processing_cycle',return_value=0) as processor, \
+                    patch.object(r,'preflight',wraps=r.preflight) as preflight, \
+                    patch.object(c,'prepare_cycle',return_value=({'status':'COMPLETE'},set())) as prepare, \
+                    patch.object(dispatch,'run_configured_shadow',return_value={'status':'VALID'}) as rank, \
+                    patch.object(legacy,'run_shadow_opportunity') as old_path:
+                main.job_crawl_and_process((ctx.run_id,ctx.attempt_id))
+            self.assertEqual(preflight.call_count,int(enabled))
+            self.assertEqual(prepare.call_count,int(enabled))
+            self.assertEqual(rank.call_count,int(enabled))
+            old_path.assert_not_called()
+            self.assertEqual([tuple(call.kwargs['tokens']) for call in processor.call_args_list],
+                             [('fresh',)] if enabled else [('fresh',),('old-open',)])
+            self.assertEqual((http.post.call_count,http.get.call_count),(1,1))
+            self.assertEqual(self.row(ctx.run_id)['run_status'],'PARTIAL')
+            member = self.db.execute(select(M).where(M.c.token=='fresh')).mappings().one()
+            self.assertEqual(member['opportunity_stage'],'PROCESSING' if enabled else None)
+            self.assertEqual(member['opportunity_status'],'PENDING' if enabled else None)
+            self.db.rollback()
+
+    def test_master_enabled_uses_continuation_and_protects_open_members(self):
+        self._single_flag_cycle(True)
+
+    def test_master_disabled_keeps_generic_backlog_and_ignores_removed_flag(self):
+        self._single_flag_cycle(False)
 
     def test_backlog_excludes_open_review_members_only_in_new_mode(self):
         from tasks.processing_selection import pending_tokens

@@ -1,5 +1,11 @@
 # Changelog
 
+## Single opportunity master switch
+
+- Use `OPPORTUNITY_ENABLED` for tracked membership, recovery, mixed preparation and dispatch. Remove the separate Preparation flag and automatic legacy branch; preserve other preflight and provider gates, TTL and backlog behavior.
+- Keep legacy direct fixtures isolated; add switch, preflight, registration and backlog regression cases. No migration or new ENV.
+
+
 Notable changes are recorded here. This entry describes the code merged from
 `feature/phase-7-bale-reporting` at `17f4a89e11b049e6cfcee827676a7a19966a357e`.
 It does not indicate that migrations have been applied or live notifications

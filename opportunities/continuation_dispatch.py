@@ -26,7 +26,7 @@ def blocked(reason):
 
 
 def _configuration_allowed():
-    return (recovery.enabled() and recovery.enabled('OPPORTUNITY_ENABLED')
+    return (recovery.enabled()
             and recovery.enabled('WORKER_ENRICHMENT_ENABLED')
             and recovery.enabled('OPPORTUNITY_LLM_ENABLED')
             and recovery.enabled('OPPORTUNITY_LLM_PROVIDER_APPROVED')

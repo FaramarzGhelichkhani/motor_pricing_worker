@@ -202,8 +202,7 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
             pg._apply_sql(self.engine,script)
 
     def test_actual_migrations_and_constraints(self):
-        flags=dict(WORKER_OPPORTUNITY_PREPARATION_ENABLED='true',
-            WORKER_RUN_TRACKING_ENABLED='true',WORKER_PROCESSING_TRACKING_ENABLED='true',
+        flags=dict(WORKER_RUN_TRACKING_ENABLED='true',WORKER_PROCESSING_TRACKING_ENABLED='true',
             WORKER_FRESH_FIRST_ENABLED='true',DIVAR_HEALTH_MONITORING_ENABLED='true',
             WORKER_ENRICHMENT_ENABLED='true',OPPORTUNITY_ENABLED='true',
             OPPORTUNITY_SHADOW_MODE='true',OPPORTUNITY_LLM_ENABLED='false',
@@ -340,7 +339,6 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
         from test_opportunity_market import create_market_tables, fixture, seed
         from test_opportunity_detector import KEY
         self.enterContext(patch.dict(os.environ,{
-            'WORKER_OPPORTUNITY_PREPARATION_ENABLED':'true',
             'WORKER_ENRICHMENT_ENABLED':'true','OPPORTUNITY_ENABLED':'true',
             'OPPORTUNITY_LLM_ENABLED':'true','OPPORTUNITY_LLM_PROVIDER_APPROVED':'true',
             'OPPORTUNITY_SHADOW_MODE':'true','OPPORTUNITY_SEND_ENABLED':'false',

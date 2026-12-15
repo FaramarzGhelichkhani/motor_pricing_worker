@@ -14,7 +14,7 @@ from .continuation_members import M, read_state, registration_values, _stamp
 from .continuation_state import OPEN, ContinuationUnavailable as Error, review_ttl_minutes
 from . import continuation_ledger as ledger
 
-FLAG = 'WORKER_OPPORTUNITY_PREPARATION_ENABLED'
+FLAG = 'OPPORTUNITY_ENABLED'
 EVIDENCE = 'continuation_member_health'
 RECOVERY_FIELD = 'continuation_recovery'
 HEALTH_OK = {'NORMAL', 'WARNING', 'INSUFFICIENT_DATA'}
@@ -40,7 +40,7 @@ def preflight(db):
     """Opt-in Shadow preparation; provider dispatch requires separate approval."""
     required = ('WORKER_RUN_TRACKING_ENABLED', 'WORKER_PROCESSING_TRACKING_ENABLED',
                 'WORKER_FRESH_FIRST_ENABLED', 'DIVAR_HEALTH_MONITORING_ENABLED',
-                'WORKER_ENRICHMENT_ENABLED', 'OPPORTUNITY_ENABLED')
+                'WORKER_ENRICHMENT_ENABLED')
     forbidden = ('OPPORTUNITY_SEND_ENABLED', 'OPPORTUNITY_MATH_FALLBACK_ENABLED')
     if (not enabled() or not all(enabled(k) for k in required)
             or any(enabled(k) for k in forbidden)

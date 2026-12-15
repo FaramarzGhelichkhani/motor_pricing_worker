@@ -23,7 +23,12 @@ from test_opportunity_market import create_market_tables, fixture, seed
 
 
 class OpportunityCases:
-    new_run = base.ProcessingCases.new_run
+    def new_run(self, *args, **kwargs):
+        # Direct legacy unit-test fixture only: create a plain tracked cohort
+        # without requiring continuation migrations. The Scheduler never uses it.
+        with patch.dict(os.environ, {'OPPORTUNITY_ENABLED': 'false'}):
+            return base.ProcessingCases.new_run(self, *args, **kwargs)
+
     outcome = base.ProcessingCases.outcome
     read = base.ProcessingCases.read
     finish = base.ProcessingCases.finish

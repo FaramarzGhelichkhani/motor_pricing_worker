@@ -1,3 +1,5 @@
+> **Current switch contract:** The historical `WORKER_OPPORTUNITY_PREPARATION_ENABLED` activation instructions below are superseded by `OPPORTUNITY_SIMPLIFICATION.md`. Only `OPPORTUNITY_ENABLED` now controls automatic continuation; no legacy automatic path remains.
+
 # Processing continuation — implementation status (stages 2–4 draft)
 
 > Historical phase record: the owner-approved simplification in [OPPORTUNITY_SIMPLIFICATION.md](OPPORTUNITY_SIMPLIFICATION.md) supersedes manual Release Pin, signed Receipt, source-commit and reference age requirements. Other accepted scientific, tracking, quota and Shadow constraints remain.

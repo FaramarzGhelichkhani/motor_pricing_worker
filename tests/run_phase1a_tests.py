@@ -42,7 +42,6 @@ def isolated_environment(inherited, postgres=False):
         "WORKER_PROCESSING_TRACKING_ENABLED": "false",
         "WORKER_FRESH_FIRST_ENABLED": "false",
         "WORKER_CRAWL_EIGHT_SLOTS_ENABLED": "false",
-        "WORKER_OPPORTUNITY_PREPARATION_ENABLED": "false",
         "DIVAR_HEALTH_MONITORING_ENABLED": "false",
         "WORKER_REFERENCE_EXPORT_ENABLED": "false",
         "WORKER_ENRICHMENT_ENABLED": "false",

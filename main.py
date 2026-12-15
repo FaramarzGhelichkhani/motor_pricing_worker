@@ -26,9 +26,9 @@ def job_crawl_and_process(tracking_ids=None):
     processing = None
     processing_active = False
     monitor = None
-    prepare_mode = os.getenv("WORKER_OPPORTUNITY_PREPARATION_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+    opportunity_enabled = os.getenv("OPPORTUNITY_ENABLED", "false").strip().lower() in ("1", "true", "yes")
     try:
-        if prepare_mode:
+        if opportunity_enabled:
             from opportunities.continuation_recovery import preflight
             if tracking_ids is None:
                 raise RuntimeError("CONTINUATION_REQUIRES_TRACKED_RUN")
@@ -156,8 +156,8 @@ def job_crawl_and_process(tracking_ids=None):
             processing_active = False  # never blindly replay an uncertain finalization
             outcome = finalize_run(db, context, processing, stop_reason)
             print(f"TRACKING: processing finalized run_status={outcome['run_status']}", flush=True)
-            if prepare_mode:
-                # Stages 5/6 preparation only: never also enter the legacy LLM path.
+            if opportunity_enabled:
+                # Continuation is the only automatically scheduled opportunity path.
                 if (context.valid and outcome['run_status'] in ('SUCCESS', 'PARTIAL')
                         and outcome['crawl_evidence_valid'] and outcome['member_count_verified']):
                     from opportunities.continuation_cohort import prepare_cycle
@@ -173,33 +173,6 @@ def job_crawl_and_process(tracking_ids=None):
                         print(f"CONTINUATION LLM SHADOW: status={ranked['status']}", flush=True)
                 else:
                     print("CONTINUATION PREPARATION: source run unverified", flush=True)
-            elif (outcome['run_status'] == 'SUCCESS' and
-                    os.getenv('OPPORTUNITY_ENABLED', 'false').strip().lower() in ('1', 'true', 'yes') and
-                    os.getenv('WORKER_ENRICHMENT_ENABLED', 'false').strip().lower() in ('1', 'true', 'yes')):
-                # Shadow-only; the canonical outcome has already committed.
-                try:
-                    from opportunities.enrichment import run_shadow_enrichment
-                    report = run_shadow_enrichment(db, context)
-                    print(f"ENRICHMENT SHADOW: status={report['status']}", flush=True)
-                    if (report['status'] == 'COMPLETE' and
-                            os.getenv('OPPORTUNITY_ENABLED', 'false').strip().lower() in ('1', 'true', 'yes')):
-                        from opportunities.runner import run_shadow_opportunity
-                        opportunity = run_shadow_opportunity(db, context)
-                        print(f"OPPORTUNITY SHADOW: status={opportunity['status']}", flush=True)
-                        if (opportunity['status'] == 'COMPLETE' and
-                                os.getenv('OPPORTUNITY_LLM_ENABLED', 'false').strip().lower() in ('1', 'true', 'yes')):
-                            from opportunities.gemini_adapter import run_configured_shadow
-                            result = run_configured_shadow(db, context)
-                            print(f"LLM SHADOW: status={result['status']}", flush=True)
-                except Exception:
-                    try:
-                        db.rollback()
-                    except Exception:
-                        try:
-                            db.invalidate()
-                        except Exception:
-                            pass
-                    print("ENRICHMENT SHADOW: unavailable; canonical outcome unchanged", flush=True)
         if fresh_first:
             # Failure here cannot re-finalize or alter the completed source Run.
             try:
@@ -207,7 +180,7 @@ def job_crawl_and_process(tracking_ids=None):
                 _, backlog_seen = process_selected(
                     db, run_processing_cycle, run_id=None, batch_size=BATCH_SIZE,
                     max_batches=int(os.getenv('WORKER_BACKLOG_MAX_BATCHES', '2')),
-                    exclude=attempted, exclude_open_opportunities=prepare_mode,
+                    exclude=attempted, exclude_open_opportunities=opportunity_enabled,
                     verify=lambda: verify_backlog_owner(db, context),
                     pause=lambda: time.sleep(5))
             except Exception:

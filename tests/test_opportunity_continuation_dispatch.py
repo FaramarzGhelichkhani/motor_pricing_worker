@@ -17,13 +17,27 @@ from opportunities import (continuation_dispatch as dispatch, continuation_cohor
 from opportunities.continuation_state import ContinuationUnavailable as Error
 import test_opportunity_continuation_ledger as base
 
-ENV = dict(WORKER_OPPORTUNITY_PREPARATION_ENABLED='true', OPPORTUNITY_ENABLED='true',
+ENV = dict(OPPORTUNITY_ENABLED='true',
            WORKER_ENRICHMENT_ENABLED='true', OPPORTUNITY_LLM_ENABLED='true',
            OPPORTUNITY_LLM_PROVIDER_APPROVED='true', OPPORTUNITY_SHADOW_MODE='true',
            WORKER_CRAWL_EIGHT_SLOTS_ENABLED='false')
 
 
 class DispatchContracts(TestCase):
+    def test_single_master_flag_and_independent_provider_gate(self):
+        with patch.dict('os.environ', ENV, clear=True):
+            self.assertTrue(dispatch._configuration_allowed())
+            # The removed flag cannot override the master switch.
+            with patch.dict('os.environ', {'WORKER_OPPORTUNITY_PREPARATION_ENABLED': 'false'}):
+                self.assertTrue(dispatch._configuration_allowed())
+            with patch.dict('os.environ', {'OPPORTUNITY_ENABLED': 'false',
+                                          'WORKER_OPPORTUNITY_PREPARATION_ENABLED': 'true'}):
+                self.assertFalse(dispatch._configuration_allowed())
+            with patch.dict('os.environ', {'OPPORTUNITY_LLM_ENABLED': 'false'}):
+                self.assertFalse(dispatch._configuration_allowed())
+            with patch.dict('os.environ', {'OPPORTUNITY_LLM_PROVIDER_APPROVED': 'false'}):
+                self.assertFalse(dispatch._configuration_allowed())
+
     def test_shared_caps_and_original_expiry(self):
         first = base.NOW-timedelta(hours=4)
         cards = [render.Candidate('legacy',first,'legacy'),

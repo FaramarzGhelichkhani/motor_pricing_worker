@@ -153,3 +153,26 @@ class PreparationTests(TestCase):
         for bad in ('-1','1001','no'):
             with patch.dict(os.environ,{'WORKER_RECOVERY_MAX_BATCHES':bad}),self.assertRaises(Error):
                 r.batch_limit()
+
+    def test_single_flag_preflight_keeps_existing_prerequisites(self):
+        flags = dict(OPPORTUNITY_ENABLED='true', WORKER_RUN_TRACKING_ENABLED='true',
+                     WORKER_PROCESSING_TRACKING_ENABLED='true', WORKER_FRESH_FIRST_ENABLED='true',
+                     DIVAR_HEALTH_MONITORING_ENABLED='true', WORKER_ENRICHMENT_ENABLED='true')
+        with patch.dict(os.environ, flags, clear=True):
+            self.assertTrue(r.enabled())
+            r.preflight(self.db)
+            self.assertFalse(self.db.in_transaction())
+            with patch.dict(os.environ, {'WORKER_OPPORTUNITY_PREPARATION_ENABLED':'false'}):
+                r.preflight(self.db)
+            with patch.dict(os.environ, {'OPPORTUNITY_ENABLED':'false',
+                                         'WORKER_OPPORTUNITY_PREPARATION_ENABLED':'true'}):
+                self.assertFalse(r.enabled())
+                with self.assertRaises(Error):
+                    r.preflight(self.db)
+            for key in ('WORKER_RUN_TRACKING_ENABLED', 'WORKER_PROCESSING_TRACKING_ENABLED',
+                        'WORKER_FRESH_FIRST_ENABLED', 'DIVAR_HEALTH_MONITORING_ENABLED',
+                        'WORKER_ENRICHMENT_ENABLED'):
+                with self.subTest(key=key), patch.dict(os.environ,{key:'false'}), self.assertRaises(Error):
+                    r.preflight(self.db)
+            with patch.dict(os.environ, {'OPPORTUNITY_LLM_ENABLED':'true'}), self.assertRaises(Error):
+                r.preflight(self.db)
