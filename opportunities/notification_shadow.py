@@ -4,7 +4,7 @@ import os
 
 from sqlalchemy import select, update, func
 from core.crawl_schedule import JOB_NAME, operational_day
-from .notification_render import ranked_cards, opportunity_parts, TTL, TEHRAN, aware
+from .notification_render import ranked_cards, opportunity_parts, TTL, TEHRAN, aware, math_only
 from .notification_reports import daily_text, critical_text
 
 
@@ -47,7 +47,7 @@ def mixed_opportunity_preview(db, row, opportunity, result, *, now):
     """
     from .notification_outbox import select_opportunities, OutboxUnavailable
     from .notification_reports import slot_rows
-    if (not _shadow() or result.get('status') != 'VALID'
+    if (not _shadow() or (result.get('status') != 'VALID' and not math_only(result))
             or row['trigger_type'] != 'SCHEDULED'
             or result.get('mode') != 'SHADOW'
             or result.get('delivery_authorized') is not False):
@@ -80,10 +80,12 @@ def mixed_opportunity_preview(db, row, opportunity, result, *, now):
     selected, selection = select_opportunities(cards,prior,len(prior),now,
                               max_per_run=result['max_per_run'],max_per_day=30)
     slot = _db_stamp(row['scheduled_slot']).astimezone(TEHRAN).strftime('%H:%M')
+    fallback = math_only(result)
     parts = opportunity_parts(selected,row['operational_day'],slot,None,result['model'],
-                              prompt_version=result.get('prompt_version'))
+                              prompt_version=result.get('prompt_version'),math_fallback=fallback)
     return dict(status='READY',mode='SHADOW',delivery_authorized=False,
-        ranked_count=len(cards),selected_count=len(selected),selected_tokens=[c.token for c in selected],
+        ranked_count=0 if fallback else len(cards),math_count=len(cards) if fallback else 0,
+        selected_count=len(selected),selected_tokens=[c.token for c in selected],
         simulated_day_used=len(prior)+len(selected),selection=selection,
         expiry_or_limit_excluded=len(cards)-len(selected),payloads=[p.text for p in parts])
 

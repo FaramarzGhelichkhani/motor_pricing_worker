@@ -82,7 +82,7 @@ def quota(db, config, now, size, *, pending_completion=None):
                 or type(value.get('attempts')) is not list or len(value['attempts']) > MAX_ATTEMPTS):
             raise QuotaUnavailable('QUOTA_LEDGER_UNVERIFIED')
         status = value.get('status')
-        if (status not in ('VALID', 'FAILED', 'REQUEST_RESERVED', 'SKIPPED_EMPTY', 'SKIPPED_LIMIT')
+        if (status not in ('VALID', 'FAILED', 'REQUEST_RESERVED', 'SKIPPED_EMPTY', 'SKIPPED_LIMIT', 'SKIPPED_PROVIDER')
                 or bool(value['attempts']) == status.startswith('SKIPPED')):
             raise QuotaUnavailable('QUOTA_LEDGER_UNVERIFIED')
         models = [a.get('model') if isinstance(a, dict) else None for a in value['attempts']]

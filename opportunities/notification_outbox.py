@@ -12,7 +12,7 @@ from uuid import uuid4
 from sqlalchemy import (Table, Column, MetaData, String, Text, Uuid, Date,
                         DateTime, Integer, JSON, select, insert, update, text)
 from sqlalchemy.dialects.postgresql import JSONB
-from .notification_render import aware, opportunity_parts, ranked_cards, TTL, TEHRAN, candidate_expiry
+from .notification_render import aware, opportunity_parts, ranked_cards, TTL, TEHRAN, candidate_expiry, math_only
 from .notification_reports import daily_text, expected_slots, slot_rows
 from .bale import DeliveryResult, MAX_TEXT, text_units
 
@@ -223,7 +223,7 @@ class Outbox:
                 max_per_run=min(max_per_run,llm['max_per_run']), max_per_day=max_per_day)
             slot = aware(run['scheduled_slot']).astimezone(TEHRAN).strftime('%H:%M')
             parts = opportunity_parts(selected, day, slot, used+len(selected), llm['model'],
-                                      prompt_version=llm.get('prompt_version'), independent=mixed)
+                                      prompt_version=llm.get('prompt_version'), independent=mixed, math_fallback=math_only(llm))
             if mixed:
                 selection['independent_parts'] = True
             if parts:

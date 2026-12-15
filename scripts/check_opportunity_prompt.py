@@ -247,7 +247,6 @@ def main():
                 'OPPORTUNITY_SEND_ENABLED': 'false',
                 'OPPORTUNITY_LOCAL_MARKET_ENABLED': 'false',
                 'OPPORTUNITY_LLM_ENABLED': 'true',
-                'OPPORTUNITY_MATH_FALLBACK_ENABLED': 'false',
                 'OPPORTUNITY_WATCHLIST': '[{"motorcycle_model_id":7,"is_copy":0,"model_variant":"DEFAULT","cities":["تهران"]}]',
             }))
             ctx = self.new_run(tuple(cases))

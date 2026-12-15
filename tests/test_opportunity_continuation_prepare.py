@@ -193,8 +193,6 @@ class PreparationTests(TestCase):
                     r.preflight(self.db)
             with patch.dict(os.environ, {'OPPORTUNITY_LLM_ENABLED':'true'}):
                 r.preflight(self.db)  # approval is required only for dispatch
-            with patch.dict(os.environ, {'OPPORTUNITY_MATH_FALLBACK_ENABLED':'true'}), self.assertRaises(Error):
-                r.preflight(self.db)
 
     def test_invalid_provider_config_preserves_math_limit(self):
         from opportunities import reranker as llm
@@ -211,6 +209,11 @@ class PreparationTests(TestCase):
             config, valid = c._ranking_config()
             self.assertFalse(valid)
             self.assertEqual(config.max_candidates, 30)
+            self.assertEqual(config.max_per_run, 0)
+        with patch.dict(os.environ, {'OPPORTUNITY_LLM_MODEL':'invalid','OPPORTUNITY_MAX_PER_RUN':'0'}, clear=True):
+            config, valid = c._ranking_config()
+            self.assertFalse(valid)
+            self.assertEqual(config.max_per_run, 0)
         with patch.dict(os.environ, {'OPPORTUNITY_MAX_CANDIDATES':'9'}, clear=True):
             config, valid = c._ranking_config()
             self.assertTrue(valid)

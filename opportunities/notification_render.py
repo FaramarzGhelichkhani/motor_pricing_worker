@@ -110,17 +110,49 @@ def candidate_expiry(candidate):
     return expiry
 
 
+def math_only(result):
+    return result.get('status') in ('FAILED','SKIPPED_PROVIDER') and bool(result.get('fallback_ids'))
+
+
+def delivery_tokens(result):
+    """The provider ledger and math fallback share one immutable result."""
+    if result.get('status') != 'VALID' and not math_only(result):
+        return ()
+    mapping = result['candidate_ids']
+    if not isinstance(mapping,dict):
+        raise ValueError('RANK_COVERAGE_INVALID')
+    ids = result['fallback_ids'] if math_only(result) else list(mapping)
+    if (not isinstance(ids,list)
+            or not 0 <= len(ids) <= len(mapping) <= 30
+            or len(set(ids)) != len(ids) or not set(ids).issubset(mapping)
+            or len(set(mapping.values())) != len(mapping)):
+        raise ValueError('RANK_COVERAGE_INVALID')
+    return tuple(mapping[cid] for cid in ids)
+
+
 def ranked_cards(opportunity, llm):
-    """Project authoritative economics and display evidence, full LLM rank order."""
-    if opportunity.get('status') != 'COMPLETE' or llm.get('status') != 'VALID':
+    """Project authoritative economics in validated AI or mathematical order."""
+    if opportunity.get('status') != 'COMPLETE':
+        return []
+    tokens = delivery_tokens(llm)
+    if not tokens and llm.get('status') != 'VALID':
         return []
     by_token = {c['token']: c for c in opportunity['shortlist']}
     mapping, evidence = llm['candidate_ids'], llm['report_evidence']
-    ranks = llm['decision']['ranked_candidates']
-    if (len(ranks) > 30 or set(mapping) != {r['candidate_id'] for r in ranks}
-            or len(ranks) != len(mapping) or len(set(mapping.values())) != len(mapping)
-            or [r['rank'] for r in ranks] != list(range(1, len(ranks)+1))):
-        raise ValueError('RANK_COVERAGE_INVALID')
+    fallback = math_only(llm)
+    if fallback:
+        expected = [c['token'] for c in opportunity['shortlist'] if c['token'] in tokens]
+        if (list(tokens) != expected or llm.get('decision') is not None
+                or any(by_token[t]['economics'].get('strict') is not True
+                       or not by_token[t]['economics'].get('paths') for t in tokens)):
+            raise ValueError('MATH_FALLBACK_INVALID')
+        ranks = [dict(candidate_id=cid,rank=i) for i,cid in enumerate(llm['fallback_ids'],1)]
+    else:
+        ranks = llm['decision']['ranked_candidates']
+        if (len(ranks) > 30 or set(mapping) != {r['candidate_id'] for r in ranks}
+                or len(ranks) != len(mapping)
+                or [r['rank'] for r in ranks] != list(range(1, len(ranks)+1))):
+            raise ValueError('RANK_COVERAGE_INVALID')
     mixed = llm.get('continuation_version') is not None
     origins = llm.get('origins') if mixed else None
     if mixed and (not isinstance(origins, dict) or set(origins) != set(mapping.values())):
@@ -143,23 +175,24 @@ def ranked_cards(opportunity, llm):
         label = f'[{name}]({url})' if url else name + ' (لینک نامشخص)'
         mape = e.get('estimated_mape_pct')
         mape = f'{mape:.1f}٪' if type(mape) in (float, int) and 0 <= mape < 1000 else 'نامشخص'
-        risk = RISK[r['risk_level']]
+        risk = 'ارزیابی نشده' if fallback else RISK[r['risk_level']]
         # The validated LLM contract already bounds every narrative. Preserve
         # all narratives without another length cap; only sanitize unsafe text.
         system_warnings = [WARN[x] for x in c.get('risk_codes', []) if x in WARN]
-        analysis = [
+        analysis = ['رتبه براساس اختلاف نسبی قیمت؛ بدون بررسی هوش مصنوعی'] if fallback else [
             f"دلیل فرصت: {safe(r['opportunity_reason'], None)}",
             f"دلیل رتبه: {safe(r['ranking_reason'], None)}",
         ]
         if system_warnings:
             analysis += ['هشدارهای سیستم:'] + [f'• {w}' for w in system_warnings]
-        if r['warnings']:
+        if not fallback and r['warnings']:
             analysis += ['هشدارهای تحلیل:'] + [f'• {safe(w, None)}' for w in r['warnings']]
         km = c.get('mileage')
         km = f'{km:,}' if type(km) is int and km >= 0 else 'نامشخص'
         first_seen = aware(c['first_seen_at'])
         observed = first_seen.astimezone(TEHRAN).strftime('%Y-%m-%d %H:%M:%S')
         card = '\n'.join([
+            f"{r['rank']:02d}. {label}" if fallback else
             f"{r['rank']:02d}. {label} | امتیاز نسبی پیگیری: {r['score']}/100",
             f"{'طرح' if k[3] else 'اصلی'} | {k[5]} | {km} کیلومتر | {safe(e.get('district'), 35)}",
             f"اولین مشاهده محلی (تهران): {observed}",
@@ -182,7 +215,7 @@ def ranked_cards(opportunity, llm):
     return result
 
 
-def opportunity_parts(candidates, day, slot, quota_used, model, *, prompt_version=None, independent=False):
+def opportunity_parts(candidates, day, slot, quota_used, model, *, prompt_version=None, independent=False, math_fallback=False):
     """Greedy pack whole cards; reserve room for final part numbering."""
     if not candidates:
         return []
@@ -191,8 +224,10 @@ def opportunity_parts(candidates, day, slot, quota_used, model, *, prompt_versio
     head = (f' *{TITLE}* \n{day.isoformat()} | نوبت {slot} | '
             f'{len(candidates)} فرصت خرید')
     quota_text = 'Shadow؛ سهمیه رزرو نشده' if quota_used is None else f'سهمیه رزروشده: {quota_used} از ۳۰'
+    analysis = ('نوع تحلیل: علمی و ریاضی؛ رتبه‌بندی هوش مصنوعی در دسترس نبود'
+                if math_fallback else f'مدل تحلیل: {safe(model, 50)} | نسخه تحلیل: {safe(prompt_version, 50)}')
     foot = (f'\nتمام قیمت‌ها به میلیون تومان | {quota_text}'
-            f'\nمدل تحلیل: {safe(model, 50)} | نسخه تحلیل: {safe(prompt_version, 50)}'
+            f'\n{analysis}'
             f'\nسلامت، مدارک و فعال بودن آگهی نیازمند بررسی است.')
     sep = '\n────────────────\n'
     groups = []

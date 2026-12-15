@@ -24,7 +24,7 @@ This approval covers code and commit, not live API activation or deployment.
 - OPPORTUNITY_LLM_FALLBACK_MODEL=gemini-3.8-flash
 - OPPORTUNITY_MAX_CANDIDATES=30 (1..30, subset of Phase 5's math shortlist)
 - OPPORTUNITY_MAX_PER_RUN=15 (0..15, Shadow preview only)
-- OPPORTUNITY_MATH_FALLBACK_ENABLED=false, OPPORTUNITY_SEND_ENABLED=false
+- OPPORTUNITY_SEND_ENABLED=false (historical direct Shadow fixture; scheduled mixed path uses automatic mathematical fallback)
 
 Processor's MODEL_NAME and credentials behavior are unchanged. The new
 adapter uses the existing GEMINI_API_KEY on the same Developer API project;

@@ -181,7 +181,13 @@ def _ranking_config():
             limit = 30
         if not 1 <= limit <= 30:
             limit = 30
-        return llm.Config(max_candidates=limit), False
+        try:
+            send_limit = int(os.getenv('OPPORTUNITY_MAX_PER_RUN', '15'))
+        except ValueError:
+            send_limit = 0
+        if not 0 <= send_limit <= 15:
+            send_limit = 0  # invalid delivery cap must not authorize delivery
+        return llm.Config(max_candidates=limit, max_per_run=send_limit), False
 
 
 def compute(db, host, snapshot, now):

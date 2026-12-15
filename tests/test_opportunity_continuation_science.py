@@ -117,7 +117,7 @@ class RecoveryDBTests(unittest.TestCase):
                      WORKER_FRESH_FIRST_ENABLED='true', DIVAR_HEALTH_MONITORING_ENABLED='true',
                      WORKER_ENRICHMENT_ENABLED='true', OPPORTUNITY_LLM_ENABLED='true',
                      OPPORTUNITY_LLM_PROVIDER_APPROVED='true', OPPORTUNITY_SHADOW_MODE='true',
-                     OPPORTUNITY_SEND_ENABLED='false', OPPORTUNITY_MATH_FALLBACK_ENABLED='false',
+                     OPPORTUNITY_SEND_ENABLED='false',
                      WORKER_CRAWL_EIGHT_SLOTS_ENABLED='false', WORKER_CURRENT_MAX_BATCHES='1',
                      WORKER_BACKLOG_MAX_BATCHES='1', DAILY_REPORT_ENABLED='false')
         http = Mock()

@@ -44,8 +44,10 @@ class DispatchContracts(TestCase):
         report = {'shortlist':[{'token':'a'}], 'ranking_configuration_status':'UNAVAILABLE'}
         with patch.dict('os.environ', ENV, clear=True), \
                 patch.object(dispatch, '_prepared', return_value=({}, report)), \
-                patch.object(dispatch, '_verified') as verify:
+                patch.object(dispatch, '_verified') as verify, \
+                patch.object(dispatch, '_math_without_request',return_value=dispatch.blocked('PROVIDER_CONFIGURATION_INVALID')) as fallback:
             result = dispatch.run_shadow(db, None, config=llm.Config(), transport=transport)
+        fallback.assert_called_once_with(db,None,'PROVIDER_CONFIGURATION_INVALID')
         self.assertEqual(result['reason'], 'PROVIDER_CONFIGURATION_INVALID')
         self.assertFalse(result['delivery_authorized'])
         verify.assert_not_called()
@@ -138,12 +140,13 @@ class ShadowDispatchTests(TestCase):
     state = base.LedgerTests.state
     marker = base.LedgerTests.marker
 
-    def setup_driver(self, *, changed=False):
+    def setup_driver(self, *, changed=False, strict=False):
         self.now = base.NOW
         self.config = llm.Config()
         self.report = dict(version=cohort.VERSION,status='COMPLETE',mode='SHADOW',
             evaluation_authorized=False,delivery_authorized=False,fallback_authorized=False,
-            shortlist=[{'token':'a'}])
+            shortlist=[{'token':'a','economics':{'strict':strict,'paths':['RELATIVE']}}],
+            evidence_hashes={'a':base.HASH})
         self.origin = self.host(metrics={cohort.FIELD:self.report,
                                           recovery.RECOVERY_FIELD:{'status':'COMPLETE'}})
         self.binding = self.member(self.origin,'a',base.ready())
@@ -174,7 +177,7 @@ class ShadowDispatchTests(TestCase):
         return dispatch.run_shadow(self.db,self.context,config=self.config,transport=transport,sleep=self.sleep)
 
     def test_real_ledger_five_attempts_no_replay(self):
-        self.setup_driver()
+        self.setup_driver(strict=True)
         seen = []
         def transport(request,model,config):
             self.assertFalse(self.db.in_transaction())
@@ -188,9 +191,44 @@ class ShadowDispatchTests(TestCase):
         result = self.invoke(transport)
         self.assertEqual(result['status'],'FAILED',result)
         self.assertEqual(seen,[base.PRIMARY]*3+[base.RESERVE]*2)
-        self.assertEqual(self.state('a').status,'RETRY_WAIT')
+        self.assertEqual(result['fallback_ids'],['c01'])
+        self.assertIsNone(result['decision'])
+        self.assertEqual(self.state('a').status,'DECIDED')
+        self.assertEqual(self.state('a').reason,'MATH_FALLBACK')
         self.assertEqual(self.invoke(transport),result)
         self.assertEqual(len(seen),5)
+
+    def test_no_provider_request_records_math_and_does_not_consume_quota(self):
+        from opportunities import provider_budget as budget
+        self.setup_driver(strict=True)
+        snapshot = SimpleNamespace(states={'a':self.binding.state},
+            origins={'a':str(self.origin[0])},extras={})
+        def science(db,context,config,expected=None,*,prepared=None):
+            row,report = prepared
+            return row,report,snapshot,self.frozen
+        with patch.dict('os.environ',{'OPPORTUNITY_LLM_ENABLED':'false'}), \
+                patch.object(dispatch,'_verified_science',side_effect=science), \
+                patch.object(dispatch,'run_shadow') as provider:
+            result = dispatch.run_configured_shadow(self.db,self.context)
+            self.assertEqual(result['status'],'SKIPPED_PROVIDER',result)
+            self.assertEqual(result['attempts'],[])
+            self.assertEqual(result['fallback_ids'],['c01'])
+            self.assertEqual(self.state('a').reason,'MATH_FALLBACK')
+            self.assertEqual(dispatch.run_configured_shadow(self.db,self.context),result)
+            provider.assert_not_called()
+        self.assertEqual(budget.quota(self.db,self.config,self.now,100),
+                         {self.config.model:None,self.config.reserve_model:None})
+        self.db.rollback()
+
+    def test_unknown_transport_can_fallback_without_replaying_provider(self):
+        self.setup_driver(strict=True)
+        provider = Mock(side_effect=RuntimeError('synthetic unknown transport'))
+        result = self.invoke(provider)
+        self.assertEqual(result['status'],'FAILED',result)
+        self.assertEqual(result['fallback_ids'],['c01'])
+        self.assertEqual(self.state('a').reason,'MATH_FALLBACK')
+        self.assertEqual(self.invoke(provider),result)
+        provider.assert_called_once()
 
     def test_unknown_transport_is_not_replayed(self):
         self.setup_driver()
@@ -215,23 +253,25 @@ class ShadowDispatchTests(TestCase):
         provider.assert_not_called()
 
     def test_reference_change_after_valid_reply_blocks_acceptance(self):
-        self.setup_driver(changed=True)
+        self.setup_driver(changed=True,strict=True)
         response = json.dumps(base.success({'c01':'a'})['decision'],ensure_ascii=False)
         provider = Mock(return_value=llm.Reply('OK',response,100,32000))
         result = self.invoke(provider)
         self.assertEqual(result['status'],'FAILED',result)
         self.assertEqual(result['reason'],'INPUT_CHANGED_AFTER_REQUEST')
+        self.assertEqual(result['fallback_ids'],[])
         self.assertEqual(result['usage']['output_tokens'],32000)
         self.assertIsNone(result['decision'])
         provider.assert_called_once()
 
     def test_valid_reply_is_terminal_and_manual_preview_skipped(self):
-        self.setup_driver()
+        self.setup_driver(strict=True)
         response = json.dumps(base.success({'c01':'a'})['decision'],ensure_ascii=False)
         provider = Mock(return_value=llm.Reply('OK',response,100,32000))
         result = self.invoke(provider)
         self.assertEqual(result['status'],'VALID',result)
         self.assertEqual(result['notification_preview']['status'],'SKIPPED')
+        self.assertEqual(result['fallback_ids'],[])
         self.assertEqual(self.state('a').status,'DECIDED')
         self.assertEqual(self.invoke(provider),result)
         provider.assert_called_once()

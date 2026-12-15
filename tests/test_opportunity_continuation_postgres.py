@@ -218,7 +218,7 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
             WORKER_FRESH_FIRST_ENABLED='true',DIVAR_HEALTH_MONITORING_ENABLED='true',
             WORKER_ENRICHMENT_ENABLED='true',OPPORTUNITY_ENABLED='true',
             OPPORTUNITY_SHADOW_MODE='true',OPPORTUNITY_LLM_ENABLED='false',
-            OPPORTUNITY_SEND_ENABLED='false',OPPORTUNITY_MATH_FALLBACK_ENABLED='false')
+            OPPORTUNITY_SEND_ENABLED='false')
         with patch.dict(os.environ,flags):
             recovery.preflight(self.db)
         h=self.host()
@@ -354,7 +354,7 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
             'WORKER_ENRICHMENT_ENABLED':'true','OPPORTUNITY_ENABLED':'true',
             'OPPORTUNITY_LLM_ENABLED':'true','OPPORTUNITY_LLM_PROVIDER_APPROVED':'true',
             'OPPORTUNITY_SHADOW_MODE':'true','OPPORTUNITY_SEND_ENABLED':'false',
-            'OPPORTUNITY_MATH_FALLBACK_ENABLED':'false','OPPORTUNITY_LOCAL_MARKET_ENABLED':'false',
+            'OPPORTUNITY_LOCAL_MARKET_ENABLED':'false',
             'OPPORTUNITY_WATCHLIST':'[{"motorcycle_model_id":7,"model_variant":"DEFAULT","cities":["تهران"]}]'}))
         sci.EnrichmentDBCases.setup_pin(self)
         create_market_tables(self.engine)

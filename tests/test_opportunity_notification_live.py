@@ -212,6 +212,33 @@ class LiveCases:
             self.assertEqual(self.rows()[0]['opportunity_count'],1)
             transport.assert_not_called()
 
+    def test_math_fallback_uses_same_outbox_without_model_or_score(self):
+        with patch.dict(os.environ,dict(OPP,OPPORTUNITY_LLM_ENABLED='false',
+                OPPORTUNITY_LLM_PROVIDER_APPROVED='false',DAILY_REPORT_SEND_ENABLED='false'),clear=True):
+            context,row,snap=sealed_fixture()
+            report=row['metrics'][cohort.FIELD]
+            report['shortlist'][0]['economics'].update(strict=True,paths=['RELATIVE'])
+            final=row['metrics']['llm_reranking']
+            final.pop('delivery_ready')
+            final.update(status='FAILED',decision=None,fallback_ids=['c01'],
+                         reason='UNAVAILABLE',preparation_sha256=digest(report))
+            snap.states['mixed00'].reason='MATH_FALLBACK'
+            live.seal_delivery(final,context,snap)
+            self.assertTrue(live.sealed_result(row,DEST))
+            self.db.execute(insert(runs).values(**row))
+            self.db.commit()
+            client=self.fake_transport()
+            with patch.object(cohort,'load_snapshot',return_value=snap):
+                live.tick(self.db,clock=lambda:NOW)
+                live.tick(self.db,clock=lambda:NOW+timedelta(minutes=1))
+            messages=[r for r in self.rows() if r['event_type']=='OPPORTUNITY']
+            self.assertEqual(len(messages),1)
+            self.assertEqual(messages[0]['status'],'SENT')
+            self.assertIn('علمی و ریاضی',messages[0]['payload'])
+            self.assertNotIn('fixture-model',messages[0]['payload'])
+            self.assertNotIn('امتیاز نسبی پیگیری',messages[0]['payload'])
+            client.send_message.assert_called_once()
+
     def test_reservation_ack_loss_never_dispatches_in_same_tick(self):
         with patch.dict(os.environ,dict(OPP,DAILY_REPORT_SEND_ENABLED='false'),clear=True):
             context,row,snap=sealed_fixture()

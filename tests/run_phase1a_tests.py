@@ -53,7 +53,6 @@ def isolated_environment(inherited, postgres=False):
         "OPPORTUNITY_LLM_PROVIDER_APPROVED": "false",
         "OPPORTUNITY_MAX_CANDIDATES": "30",
         "OPPORTUNITY_MAX_PER_RUN": "15",
-        "OPPORTUNITY_MATH_FALLBACK_ENABLED": "false",
         "BALE_ENABLED": "false",
         "DAILY_REPORT_ENABLED": "false",
         "DAILY_REPORT_SEND_ENABLED": "false",

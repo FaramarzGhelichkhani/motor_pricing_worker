@@ -150,7 +150,7 @@ def run_shadow_reranking(db, context, *, config=None, transport=None):
     if not op._enabled('OPPORTUNITY_LLM_ENABLED'):
         return _blocked('LLM_DISABLED')
     if (not op._enabled('OPPORTUNITY_ENABLED') or not op._enabled('OPPORTUNITY_SHADOW_MODE', 'true')
-            or op._enabled('OPPORTUNITY_SEND_ENABLED') or op._enabled('OPPORTUNITY_MATH_FALLBACK_ENABLED')):
+            or op._enabled('OPPORTUNITY_SEND_ENABLED')):
         return _blocked('SHADOW_CONFIGURATION_REQUIRED')
     if not isinstance(config, llm.Config) or not callable(transport):
         return _blocked('PROVIDER_NOT_APPROVED')

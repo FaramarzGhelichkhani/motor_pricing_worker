@@ -137,7 +137,8 @@ def daily_text(day, rows, outbox_rows, *, shadow, late_previous=None):
         severity = lookup(m, 'health', 'assessment', 'severity') or 'نامشخص'
         summaries.append(f'{slot}: {status} | جدید {number(m.get("inserted_tokens"))} | '
                          f'ریاضی {number(lookup(opp, "counts", "QUALIFIED"))} | '
-                         f'LLM {safe(llm.get("status") or lookup(m,"post_processing","ranking_status"), 24)} | {safe(severity, 24)}')
+                         f'LLM {safe(llm.get("status") or lookup(m,"post_processing","ranking_status"), 24)} | {safe(severity, 24)}'
+                         + (f' | جایگزین علمی و ریاضی {len(llm["fallback_ids"])}' if llm.get('fallback_ids') else ''))
         if (lookup(m,'post_processing','recovery_status') == 'UNAVAILABLE'
                 or lookup(m,'continuation_recovery','recovery_status') == 'UNAVAILABLE'
                 or lookup(m,'post_processing','backlog_status') == 'UNAVAILABLE'):
@@ -165,7 +166,6 @@ def daily_text(day, rows, outbox_rows, *, shadow, late_previous=None):
             messages[e['status']] += 1
     reserved_runs = {e.get('run_id') for e in outbox_rows if e['event_type']=='OPPORTUNITY'}
     unreserved = sum(r.get('run_id') not in reserved_runs
-                     and lookup(r,'metrics','llm_reranking','status')=='VALID'
                      and isinstance(lookup(r,'metrics','llm_reranking','delivery_ready'),dict)
                      for r in slots.values())
     attempts = [a for m in metrics for a in (lookup(m, 'llm_reranking', 'attempts') or [])]

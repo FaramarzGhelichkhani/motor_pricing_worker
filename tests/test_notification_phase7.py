@@ -80,6 +80,26 @@ class PureNotificationTests(unittest.TestCase):
         self.assertIn('اولین مشاهده محلی (تهران): 2026-12-13 19:29:00',parts[0].text)
         self.assertEqual(million(100_123_456),'100.123456')
 
+    def test_math_fallback_requires_strict_cells_and_preserves_math_order(self):
+        _,row=fixture('math',3)
+        opp,result=row['metrics']['opportunity'],row['metrics']['llm_reranking']
+        for c in opp['shortlist']:
+            c['economics'].update(strict=True,paths=['RELATIVE'])
+        result.update(status='FAILED',decision=None,fallback_ids=['c01','c03'])
+        cards=ranked_cards(opp,result)
+        self.assertEqual([c.token for c in cards],['math00','math02'])
+        self.assertNotIn('امتیاز نسبی پیگیری',cards[0].card)
+        text=opportunity_parts(cards,DAY,'20:30',2,'fixture-model',math_fallback=True)[0].text
+        self.assertIn('علمی و ریاضی',text)
+        self.assertNotIn('fixture-model',text)
+        result['fallback_ids']=['c03','c01']
+        with self.assertRaises(ValueError):
+            ranked_cards(opp,result)
+        result['fallback_ids']=['c01','c03']
+        opp['shortlist'][2]['economics']['strict']=False
+        with self.assertRaises(ValueError):
+            ranked_cards(opp,result)
+
     def test_full_valid_narratives_and_all_warnings_survive_multipart(self):
         _, row = fixture('full', 15)
         m = row['metrics']

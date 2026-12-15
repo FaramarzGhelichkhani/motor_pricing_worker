@@ -48,20 +48,24 @@ supersedes the manual pin/receipt/age and old preparation-flag clauses in the ea
   opportunity work. True requires the existing tracked/fresh-first/health/enrichment
   prerequisites and migrations 004/005; invalid configuration still fails preflight.
 - True initializes opportunity membership atomically with new Raw rows and runs
-  bounded Recovery and mixed preparation after canonical finalization. Dispatch
-  still requires the separate LLM enable/approval flags and existing Shadow gates.
-  Missing provider approval does not prevent scientific preparation. Invalid LLM
-  configuration records `ranking_configuration_status=UNAVAILABLE` while keeping
-  the mathematical shortlist (valid configured limit, otherwise 30). That
-  preparation cannot authorize Gemini or Bale; later evaluations still obey the
-  existing member TTL and attempt budgets. No automatic math-only delivery.
+  bounded Recovery and mixed preparation after canonical finalization. Gemini
+  dispatch still requires the existing LLM enable/approval flags. If it cannot
+  start, or ends without a valid result after permitted retries (up to 3 primary
+  and 2 reserve attempts), use the strictly reliable subset of the recorded
+  mathematical shortlist in its existing order. No lower-ranked promotion.
+  Scientific/health changes, uncertain database ownership/commit or expiry do
+  not authorize delivery. Invalid LLM settings preserve the mathematical
+  shortlist; an invalid delivery cap disables delivery. A zero cap remains zero.
+  The provider ledger retains actual attempts and FAILED or SKIPPED_PROVIDER;
+  fallback_ids identifies mathematical decisions. The same Outbox and Shadow
+  preview apply to both results; mathematical members become terminal DECIDED.
   Backlog excludes unexpired open and reserved opportunity members as before.
 - False does not create opportunity membership, run Recovery or evaluate opportunities.
   Canonical crawl/processing and configured backlog/reporting continue normally.
   Old pending Raw rows may be processed by generic backlog while off, without
   Recovery-specific evidence. Re-enabling is not a pause/resume guarantee: existing
   TTL, provenance and ownership rules apply, with no reset or backfill.
-- No automatic legacy same-run evaluation path or fallback. Legacy functions remain
+- No automatic legacy same-run evaluation path. Legacy functions remain
   for isolated tests and historical compatibility; the Prompt smoke fixture still
   exercises those direct functions, not the scheduled mixed path.
 - `WORKER_OPPORTUNITY_PREPARATION_ENABLED` is removed and ignored by runtime.
@@ -89,7 +93,7 @@ supersedes the manual pin/receipt/age and old preparation-flag clauses in the ea
 Live authorization is a separate, newly sealed result, not a rewrite of the
 scientific Shadow evaluation or canonical Run. At LLM reservation capture the
 explicit current delivery intent bound to the approved numeric destination and
-attempt. On VALID completion only, seal the immutable result and per-token
+attempt. On VALID completion or a newly verified mathematical fallback, seal the immutable result and per-token
 canonical evidence in that same commit. Historical Shadow results without that
 seal are never reserved. At reserve/claim verify the original owner, exact
 preparation, DECIDED member revision, first-seen/expiry and current canonical
@@ -112,9 +116,11 @@ For report-only use both DAILY_REPORT flags and BALE_ENABLED; leave opportunity
 Shadow on. For critical pilot use both health-alert flags and health monitoring
 and BALE_ENABLED. For live opportunities explicitly set SHADOW_MODE=false,
 OPPORTUNITY_SEND_ENABLED=true and BALE_ENABLED=true, in addition to the existing
-master, LLM and approval flags. Shadow or invalid delivery settings cannot turn
-a past result into a live one and do not interrupt scientific processing.
-Fallback remains prohibited. No schema change beyond existing migrations 003–005.
+master switch. LLM enable/approval controls only provider access. Shadow or
+invalid delivery settings cannot turn a past result into a live one. The
+automatic fallback uses the same delivery gates, 15/30 caps and deduplication.
+Bale identifies fallback as علمی و ریاضی, without model name, AI score or
+invented reasoning. No schema change beyond existing migrations 003–005.
 
 Serial notification maintenance child every minute only when at least one
 delivery capability is requested. Existing crawl/estimator/Update Main slots
@@ -152,6 +158,7 @@ Remove the following obsolete settings from the next reviewed deployment
 - `WORKER_ENRICHMENT_MIN_CUTOFF`
 - `WORKER_ENRICHMENT_MAX_AGE_MINUTES`
 - `WORKER_OPPORTUNITY_PREPARATION_ENABLED`
+- `OPPORTUNITY_MATH_FALLBACK_ENABLED` (removed; fallback is automatic)
 
 Two new independent default-off send flags (DAILY_REPORT_SEND_ENABLED and DIVAR_HEALTH_ALERT_SEND_ENABLED); existing BALE credentials/gates are activated by code only. No new DB schema. All other feature flags remain unchanged. Keep delivery
 disabled until a separate reviewed activation. Rollback uses the prior code and

@@ -73,9 +73,7 @@ def preflight(db):
     required = ('WORKER_RUN_TRACKING_ENABLED', 'WORKER_PROCESSING_TRACKING_ENABLED',
                 'WORKER_FRESH_FIRST_ENABLED', 'DIVAR_HEALTH_MONITORING_ENABLED',
                 'WORKER_ENRICHMENT_ENABLED')
-    forbidden = ('OPPORTUNITY_MATH_FALLBACK_ENABLED',)
-    if (not enabled() or not all(enabled(k) for k in required)
-            or any(enabled(k) for k in forbidden)):
+    if not enabled() or not all(enabled(k) for k in required):
         raise Error('CONTINUATION_PREPARATION_CONFIGURATION_REQUIRED')
     review_ttl_minutes()
     batch_limit()

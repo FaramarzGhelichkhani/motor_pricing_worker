@@ -329,20 +329,27 @@ def _reserved(db, run_id, attempt_id, expected):
     return row, marker, states
 
 
-def _finish(db, row, marker, states, completed, outcome, now, *, stopped=None):
+def _finish(db, row, marker, states, completed, outcome, now, *, stopped=None, fallback_ids=()):
     final = dict(marker, **outcome, attempts=marker['attempts'][:-1]+[completed], finished_at=now.isoformat())
     if stopped:
         final['access_retry_stopped_reason'] = stopped
+    # The provider outcome remains FAILED; mathematical decisions are not AI replies.
+    if fallback_ids and final['status'] == 'FAILED':
+        if len(set(fallback_ids)) != len(fallback_ids) or not set(fallback_ids).issubset(marker['candidate_ids']):
+            raise Error('FALLBACK_CANDIDATES_INVALID')
+        final['fallback_ids'] = list(fallback_ids)
+    fallback_tokens = {marker['candidate_ids'][cid] for cid in final.get('fallback_ids', ())}
     for token,(source,state) in states.items():
-        event = 'DECIDED' if final['status'] == 'VALID' else 'RANKING_FAILED'
-        kwargs = {} if event == 'DECIDED' else {'reason': final['reason']}
+        event = ('DECIDED' if final['status'] == 'VALID' else
+                 'MATH_DECIDED' if token in fallback_tokens else 'RANKING_FAILED')
+        kwargs = {'reason': final['reason']} if event == 'RANKING_FAILED' else {}
         _advance(db, source, token, state, event, now, evaluation_id=row['run_id'], **kwargs)
     _save(db, row, final, now)
     return deepcopy(final)
 
 
 def complete_reply(db, run_id, attempt_id, expected, reply, request, reference, config,
-                   finished_at, now, *, latency_seconds, retry=False):
+                   finished_at, now, *, latency_seconds, retry=False, fallback_ids=()):
     """Assess through the existing Validator, then atomically persist outcome.
 
     For a same-request retry, pass revalidated identical evidence after the
@@ -356,11 +363,12 @@ def complete_reply(db, run_id, attempt_id, expected, reply, request, reference, 
         raise Error('EVALUATION_REQUEST_CHANGED')
     outcome = llm.assess(reply, request, config)
     return _complete(db, run_id, attempt_id, expected, outcome, request, reference,
-                     config, finished_at, now, latency_seconds=latency_seconds, retry=retry)
+                     config, finished_at, now, latency_seconds=latency_seconds, retry=retry,
+                     fallback_ids=fallback_ids)
 
 
 def _complete(db, run_id, attempt_id, expected, outcome, request, reference, config,
-              finished_at, now, *, latency_seconds, retry=False):
+              finished_at, now, *, latency_seconds, retry=False, fallback_ids=()):
     _require_write(db)
     now, finished_at = stamp(now), stamp(finished_at)
     with db.begin_nested():
@@ -412,7 +420,22 @@ def _complete(db, run_id, attempt_id, expected, outcome, request, reference, con
                     _save(db, row, updated, now)
                     return deepcopy(updated)
         return _finish(db, row, marker, states, completed, outcome, now,
-                       stopped='RETRY_NOT_RESERVED' if retry and outcome['status']=='FAILED' else None)
+                       stopped='RETRY_NOT_RESERVED' if retry and outcome['status']=='FAILED' else None,
+                       fallback_ids=fallback_ids if evidence_ok else ())
+
+
+def finish_math(db, row, bindings, result, now):
+    """Record a verified math result without fabricating a provider reservation."""
+    _require_write(db)
+    if budget.FIELD in row['metrics'] or result['status'] != 'SKIPPED_PROVIDER':
+        raise Error('EVALUATION_ALREADY_RECORDED')
+    with db.begin_nested():
+        for binding in bindings:
+            if not eligible_for_review(binding.state, now):
+                raise Error('EVALUATION_MEMBER_NOT_READY')
+            _advance(db, binding.source_run_id, binding.token, binding.state,
+                     'MATH_DECIDED', now, evaluation_id=row['run_id'])
+        _save(db, row, result, now)
 
 
 def mark_unknown(db, run_id, attempt_id, expected, now, *, stopped_owner_confirmed=False):

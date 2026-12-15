@@ -29,8 +29,7 @@ def _configuration_allowed():
     return (recovery.enabled()
             and recovery.enabled('WORKER_ENRICHMENT_ENABLED')
             and recovery.enabled('OPPORTUNITY_LLM_ENABLED')
-            and recovery.enabled('OPPORTUNITY_LLM_PROVIDER_APPROVED')
-            and not recovery.enabled('OPPORTUNITY_MATH_FALLBACK_ENABLED'))
+            and recovery.enabled('OPPORTUNITY_LLM_PROVIDER_APPROVED'))
 
 
 def _prepared(db, context, expected=None):
@@ -80,9 +79,9 @@ def _verify_states(snapshot, report, row, expected, now):
             raise Error('PREPARATION_MEMBER_NOT_READY')
 
 
-def _verified(db, context, config, expected=None):
-    from . import enrichment as en, runner as op, market as m, detector as d, reranker as llm
-    row,report = _prepared(db,context,expected)
+def _verified_science(db, context, config, expected=None, *, prepared=None):
+    from . import enrichment as en, runner as op, market as m
+    row,report = prepared if prepared is not None else _prepared(db,context,expected)
     if report is None:
         raise Error('EVALUATION_ALREADY_RECORDED')
     tokens = report['science_tokens']
@@ -124,6 +123,13 @@ def _verified(db, context, config, expected=None):
         candidate = by_token.get(stored['token'])
         if not op.matches_recorded_candidate(candidate, stored):
             raise Error('SHORTLIST_CHANGED')
+    return row,report,snapshot,frozen
+
+
+def _verified(db, context, config, expected=None):
+    from . import market as m, reranker as llm
+    row,report,snapshot,frozen = _verified_science(db,context,config,expected)
+    selected = report['shortlist']
     if expected is None:
         m.begin_read(db)
         try:
@@ -179,6 +185,99 @@ def _preview(db,row,report,final,now):
         return dict(status='UNAVAILABLE',delivery_authorized=False)
 
 
+def _fallback_ids(report, mapping):
+    """Use mathematical shortlist order; only its strictly reliable cells."""
+    by_token = {token:cid for cid,token in mapping.items()}
+    return [by_token[c['token']] for c in report['shortlist']
+            if c['token'] in by_token and c.get('economics',{}).get('strict') is True
+            and c['economics'].get('paths')]
+
+
+def _capture_intent(result, context):
+    if recovery.enabled('OPPORTUNITY_SEND_ENABLED') and not recovery.enabled('OPPORTUNITY_SHADOW_MODE','true'):
+        try:
+            from .notification_live import delivery_intent
+            intent = delivery_intent(context)
+            if intent is not None:
+                result['delivery_intent'] = intent
+        except Exception:
+            print('BALE: delivery intent unavailable; evaluation continues',flush=True)
+
+
+def _notification(db, current, report, final, context, snapshot):
+    if final['status'] != 'VALID' and not final.get('fallback_ids'):
+        return
+    final['notification_preview'] = _preview(db,current,report,final,now_utc())
+    if snapshot is not None and final.get('delivery_intent') is not None:
+        try:
+            from .notification_live import seal_delivery
+            seal_delivery(final,context,snapshot)
+        except Exception:
+            final.pop('delivery_ready',None)
+            print('BALE: delivery evidence unavailable',flush=True)
+
+
+def _recheck(db, context, config, marker):
+    try:
+        verified = _verified(db,context,config,expected=marker)
+        ledger.begin_write(db)
+        current,checked = _locked(db,context,verified,expected=marker)
+        return current,checked,verified[2]
+    except Exception:
+        db.rollback()
+        ledger.begin_write(db)
+        return ledger._host(db,context.run_id,context.attempt_id),None,None
+
+
+def _math_without_request(db, context, reason):
+    """Same-run math result when no provider request could be reserved."""
+    from . import reranker as llm
+    if not recovery.enabled() or not recovery.enabled('WORKER_ENRICHMENT_ENABLED'):
+        return blocked('CONTINUATION_PROVIDER_NOT_APPROVED')
+    try:
+        row,report = _prepared(db,context)
+        if report is None:
+            prior = row['metrics'].get(budget.FIELD)
+            if isinstance(prior,dict) and prior.get('continuation_version') == ledger.VERSION and prior.get('status') in ('VALID','FAILED','SKIPPED_PROVIDER'):
+                return prior
+            return blocked('REQUEST_OUTCOME_UNKNOWN')
+        config,_ = cohort._ranking_config()
+        if not report.get('shortlist') or config.max_per_run == 0:
+            return dict(status='SKIPPED_EMPTY' if not report.get('shortlist') else 'SKIPPED_LIMIT',
+                        delivery_authorized=False)
+        row,report,snapshot,frozen = _verified_science(db,context,config,prepared=(row,report))
+        ledger.begin_write(db)
+        current,_ = _locked(db,context,(row,report,snapshot,None,None,None,None,frozen))
+        now = now_utc()
+        eligible = [c['token'] for c in report['shortlist']
+                    if snapshot.states[c['token']].first_seen_at <= now <= snapshot.states[c['token']].expires_at
+                    and c['economics']['strict'] is True and c['economics']['paths']]
+        if not eligible:
+            db.rollback()
+            return dict(status='SKIPPED_EMPTY',reason='NO_STRICT_MATH_CANDIDATES',delivery_authorized=False)
+        mapping = {f'c{i:02d}':token for i,token in enumerate(eligible,1)}
+        bindings = [ledger.Binding(UUID(snapshot.origins[t]),t,snapshot.states[t],
+                    report['evidence_hashes'][t]) for t in eligible]
+        final = dict(version=budget.LEDGER_VERSION,continuation_version=ledger.VERSION,
+            evaluation_id=str(row['run_id']),mode='SHADOW',status='SKIPPED_PROVIDER',reason=reason,
+            evaluation_authorized=False,delivery_authorized=False,fallback_authorized=False,
+            attempts=[],decision=None,model=None,max_per_run=config.max_per_run,
+            candidate_ids=mapping,fallback_ids=list(mapping),preparation_sha256=ref.digest(report),
+            origins={b.token:dict(source_run_id=str(b.source_run_id),
+                     first_seen_at=b.state.first_seen_at.isoformat(),expires_at=b.state.expires_at.isoformat(),
+                     member_revision=b.state.revision) for b in bindings},
+            report_evidence=llm.report_evidence(report,snapshot.extras,mapping),
+            market_context={},finished_at=now.isoformat())
+        _capture_intent(final,context)
+        _notification(db,current,report,final,context,snapshot)
+        ledger.finish_math(db,current,bindings,final,now)
+        db.commit()
+        return final
+    except Exception:
+        db.rollback()
+        return blocked('MATH_FALLBACK_NOT_CONFIRMED')
+
+
 def run_shadow(db,context,*,config,transport,sleep=time.sleep):
     """Dispatch only newly committed reservations in this invocation."""
     from . import reranker as llm
@@ -188,11 +287,11 @@ def run_shadow(db,context,*,config,transport,sleep=time.sleep):
         row,report = _prepared(db,context)
         if report is None:
             prior = row['metrics'].get(budget.FIELD)
-            if isinstance(prior,dict) and prior.get('continuation_version') == ledger.VERSION and prior.get('status') in ('VALID','FAILED'):
+            if isinstance(prior,dict) and prior.get('continuation_version') == ledger.VERSION and prior.get('status') in ('VALID','FAILED','SKIPPED_PROVIDER'):
                 return prior
             return blocked('REQUEST_OUTCOME_UNKNOWN')
         if report.get('ranking_configuration_status') == 'UNAVAILABLE':
-            return blocked('PROVIDER_CONFIGURATION_INVALID')
+            return _math_without_request(db,context,'PROVIDER_CONFIGURATION_INVALID')
         if not report.get('shortlist') or config.max_per_run == 0:
             return dict(status='SKIPPED_EMPTY' if not report.get('shortlist') else 'SKIPPED_LIMIT',
                         delivery_authorized=False)
@@ -214,15 +313,7 @@ def run_shadow(db,context,*,config,transport,sleep=time.sleep):
                     request,mapping,frozen,config,reserve_at,extra_attempts=ledger.APPROVED_EXTRA_ATTEMPTS)
         marker.update(preparation_sha256=ref.digest(report),market_context=market,
                       report_evidence=llm.report_evidence(report,verified[2].extras,mapping))
-        # Optional delivery metadata must never prevent Gemini evaluation.
-        if recovery.enabled('OPPORTUNITY_SEND_ENABLED') and not recovery.enabled('OPPORTUNITY_SHADOW_MODE','true'):
-            try:
-                from .notification_live import delivery_intent
-                intent = delivery_intent(context)
-                if intent is not None:
-                    marker['delivery_intent'] = intent
-            except Exception:
-                print('BALE: delivery intent unavailable; evaluation continues',flush=True)
+        _capture_intent(marker,context)
         ledger._save(db,ledger._host(db,context.run_id,context.attempt_id),marker,now_utc())
         db.commit()  # uncertain ACK -> no transport, no automatic replay
         for _ in range(policy.MAX_ATTEMPTS):
@@ -232,12 +323,16 @@ def run_shadow(db,context,*,config,transport,sleep=time.sleep):
                 dispatch_deadline(marker,now_utc())
             except Error:
                 # The durable reservation is charged but was not dispatched.
-                ledger.begin_write(db)
+                current,checked,snapshot = _recheck(db,context,config,marker)
                 outcome = dict(status='FAILED',reason='DISPATCH_DEADLINE_EXPIRED',decision=None,
                                usage_status='UNKNOWN',usage=dict(input_tokens=None,output_tokens=None))
                 end = now_utc()
                 final = ledger._complete(db,context.run_id,context.attempt_id,marker,outcome,
-                    request,None,config,end,end,latency_seconds=0,retry=False)
+                    request,checked,config,end,end,latency_seconds=0,retry=False,
+                    fallback_ids=_fallback_ids(report,mapping) if checked is not None else ())
+                _notification(db,current,report,final,context,snapshot)
+                if final.get('fallback_ids'):
+                    ledger._save(db,ledger._host(db,context.run_id,context.attempt_id),final,end)
                 db.commit()
                 return final
             from tasks.extraction_health import log_summary
@@ -260,36 +355,28 @@ def run_shadow(db,context,*,config,transport,sleep=time.sleep):
                 sleep(policy.retry_delay(reason,n))
             # Do not accept a valid decision or reserve a retry with changed
             # canonical/scientific evidence. Still record completed usage.
-            checked = None
-            try:
-                verified = _verified(db,context,config,expected=marker)
-                ledger.begin_write(db)
-                current,checked = _locked(db,context,verified,expected=marker)
-            except Exception:
-                db.rollback()
-                ledger.begin_write(db)
-                current = ledger._host(db,context.run_id,context.attempt_id)
-                retry = False
+            current,checked,snapshot = _recheck(db,context,config,marker)
             final = ledger.complete_reply(db,context.run_id,context.attempt_id,marker,
-                    reply,request,checked,config,finished,now_utc(),latency_seconds=elapsed,retry=retry)
+                    reply,request,checked,config,finished,now_utc(),latency_seconds=elapsed,
+                    retry=retry and checked is not None,
+                    fallback_ids=_fallback_ids(report,mapping) if checked is not None else ())
             if final['status'] != 'REQUEST_RESERVED':
-                if final['status'] == 'VALID':
-                    final['notification_preview'] = _preview(db,current,report,final,now_utc())
-                    # No queue/network under the scientific transaction. A new
-                    # notification authorization is sealed only on this valid reply.
-                    if checked is not None and final.get('delivery_intent') is not None:
-                        try:
-                            from .notification_live import seal_delivery
-                            seal_delivery(final, context, verified[2])
-                        except Exception:
-                            final.pop('delivery_ready',None)
-                            print('BALE: delivery evidence unavailable', flush=True)
+                if final['status'] == 'VALID' or final.get('fallback_ids'):
+                    _notification(db,current,report,final,context,snapshot)
                     ledger._save(db,ledger._host(db,context.run_id,context.attempt_id),final,now_utc())
                 db.commit()
                 return final
             db.commit()  # a subsequent reservation also requires confirmed ACK
             marker = final
         return blocked('REQUEST_OUTCOME_UNKNOWN')
+    except (llm.RerankUnavailable,budget.QuotaUnavailable) as exc:
+        db.rollback()
+        return _math_without_request(db,context,'PROVIDER_REQUEST_UNAVAILABLE')
+    except Error as exc:
+        db.rollback()
+        if str(exc) == 'EVALUATION_BUDGET_EXHAUSTED':
+            return _math_without_request(db,context,'EVALUATION_BUDGET_EXHAUSTED')
+        return blocked('CONTINUATION_EVALUATION_NOT_CONFIRMED')
     except Exception:
         db.rollback()
         # Never resume a rediscovered reservation or log provider payloads.
@@ -299,14 +386,15 @@ def run_shadow(db,context,*,config,transport,sleep=time.sleep):
 def run_configured_shadow(db,context):
     from . import reranker as llm
     if not _configuration_allowed():
-        return blocked('CONTINUATION_PROVIDER_NOT_APPROVED')
+        return _math_without_request(db,context,'CONTINUATION_PROVIDER_NOT_APPROVED')
     try:
         from core.config import GEMINI_API_KEY,MODEL_NAME
         from .gemini_adapter import make_transport
         config = llm.Config.from_env()
         if not GEMINI_API_KEY or MODEL_NAME in (config.model,config.reserve_model):
-            return blocked('PROVIDER_CONFIGURATION_INVALID')
-        return run_shadow(db,context,config=config,transport=make_transport(GEMINI_API_KEY))
+            return _math_without_request(db,context,'PROVIDER_CONFIGURATION_INVALID')
+        transport = make_transport(GEMINI_API_KEY)
     except Exception:
         db.rollback()
-        return blocked('PROVIDER_CONFIGURATION_INVALID')
+        return _math_without_request(db,context,'PROVIDER_CONFIGURATION_INVALID')
+    return run_shadow(db,context,config=config,transport=transport)

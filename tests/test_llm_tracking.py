@@ -32,7 +32,7 @@ class LLMTrackingCases:
 
     def prepare(self, tokens=('member',)):
         ctx = phase5.OpportunityCases.prepare(self, tokens)
-        self.enterContext(patch.dict(os.environ, {'OPPORTUNITY_LLM_ENABLED': 'true', 'OPPORTUNITY_MATH_FALLBACK_ENABLED': 'false'}))
+        self.enterContext(patch.dict(os.environ, {'OPPORTUNITY_LLM_ENABLED': 'true'}))
         report = op.run_shadow_opportunity(self.db, ctx)
         self.assertEqual(report['status'], 'COMPLETE', report)
         self.assertEqual(len(report['shortlist']), len(tokens))
@@ -103,7 +103,7 @@ class LLMTrackingCases:
             self.assertEqual(self.invoke(ctx, provider)['reason'], 'LLM_DISABLED')
             sql.assert_not_called()
         self.assertEqual(tr.run_shadow_reranking(self.db, ctx)['reason'], 'PROVIDER_NOT_APPROVED')
-        with patch.dict(os.environ, {'OPPORTUNITY_MATH_FALLBACK_ENABLED': 'true'}):
+        with patch.dict(os.environ, {'OPPORTUNITY_SEND_ENABLED': 'true'}):
             self.assertEqual(self.invoke(ctx, provider)['reason'], 'SHADOW_CONFIGURATION_REQUIRED')
         result = self.invoke(ctx, provider, replace(CONFIG, max_per_run=0))
         self.assertEqual(result['status'], 'SKIPPED_LIMIT', result)

@@ -12,7 +12,7 @@ from sqlalchemy import select, exists
 from core.operational_models import cycle_runs as runs, verified_member_scope
 from core.crawl_schedule import JOB_NAME
 from .bale import BaleClient
-from .notification_render import TEHRAN, aware
+from .notification_render import TEHRAN, aware, delivery_tokens, math_only
 from .notification_reports import critical_text, expected_slots
 from .notification_shadow import read_day_runs, _db_stamp
 from .notification_outbox import Outbox, outbox, ACTIVE, OutboxUnavailable, ReservationUnconfirmed
@@ -32,9 +32,7 @@ def enabled(name, default='false'):
 
 def requested(typ=None):
     opportunity = (enabled('OPPORTUNITY_ENABLED') and enabled('OPPORTUNITY_SEND_ENABLED')
-                   and not enabled('OPPORTUNITY_SHADOW_MODE','true')
-                   and enabled('OPPORTUNITY_LLM_ENABLED') and enabled('OPPORTUNITY_LLM_PROVIDER_APPROVED')
-                   and not enabled('OPPORTUNITY_MATH_FALLBACK_ENABLED'))
+                   and not enabled('OPPORTUNITY_SHADOW_MODE','true'))
     report = enabled('DAILY_REPORT_ENABLED') and enabled('DAILY_REPORT_SEND_ENABLED')
     critical = (enabled('DIVAR_HEALTH_MONITORING_ENABLED') and enabled('DIVAR_HEALTH_ALERT_ENABLED')
                 and enabled('DIVAR_HEALTH_ALERT_SEND_ENABLED'))
@@ -86,11 +84,14 @@ def snapshot_proofs(snapshot, tokens):
 
 
 def seal_delivery(final, context, snapshot):
-    """Called only before the acknowledged VALID evaluation commit."""
+    """Seal only a new verified AI result or mathematical fallback."""
     intent = delivery_intent(context)
-    if intent is None or final.get('delivery_intent')!=intent or final.get('status')!='VALID':
+    if intent is None or final.get('delivery_intent')!=intent:
         return
-    proofs = snapshot_proofs(snapshot,final['candidate_ids'].values())
+    tokens = delivery_tokens(final)
+    if not tokens:
+        return
+    proofs = snapshot_proofs(snapshot,tokens)
     final['delivery_ready'] = dict(version=VERSION,proofs=proofs,
         result_sha256=digest(dict(result=final,proofs=proofs)))
 
@@ -102,16 +103,18 @@ def sealed_result(row, dest):
         m = row['metrics']
         final, report = m['llm_reranking'],m[cohort.FIELD]
         ready = final['delivery_ready']
-        tokens = list(final['candidate_ids'].values())
+        tokens = delivery_tokens(final)
         return (row['trigger_type']=='SCHEDULED' and verified_member_scope(row)
                 and row['evaluation_status']=='BLOCKED'
                 and m['continuation_recovery']['status']=='COMPLETE'
                 and report['version']==cohort.VERSION and report['status']=='COMPLETE'
-                and final['continuation_version']==ledger.VERSION and final['status']=='VALID'
+                and final['continuation_version']==ledger.VERSION and bool(tokens)
                 and final['evaluation_id']==str(row['run_id'])
                 and final['delivery_intent']==dict(version=VERSION,destination=dest,attempt_id=str(row['attempt_id']))
                 and ready['version']==VERSION and 1<=len(tokens)<=30 and len(set(tokens))==len(tokens)
-                and set(ready['proofs'])==set(tokens)==set(final['origins'])
+                and set(ready['proofs'])==set(tokens)
+                and set(final['candidate_ids'].values())==set(final['origins'])
+                and (not math_only(final) or final.get('decision') is None)
                 and set(tokens).issubset({c['token'] for c in report['shortlist']})
                 and final['preparation_sha256']==digest(report)
                 and ready['result_sha256']==digest(dict(result={k:v for k,v in final.items() if k!='delivery_ready'},
@@ -133,8 +136,9 @@ def verify_run(db, context, day, now, *, tokens=None):
     _validate_run_row(db,row)
     final = row['metrics']['llm_reranking']
     report = row['metrics'][cohort.FIELD]
-    selected = tuple(sorted(final['origins'] if tokens is None else tokens))
-    if not selected or len(set(selected))!=len(selected) or not set(selected).issubset(final['origins']):
+    eligible = set(delivery_tokens(final))
+    selected = tuple(sorted(eligible if tokens is None else tokens))
+    if not selected or len(set(selected))!=len(selected) or not set(selected).issubset(eligible):
         raise OutboxUnavailable('DELIVERY_INPUT_UNVERIFIED')
     snapshot = cohort.load_snapshot(db,row,(),aware(report['observation_cutoff']),
                                      lock=True,exact_tokens=selected)
@@ -143,7 +147,8 @@ def verify_run(db, context, day, now, *, tokens=None):
     for token in selected:
         state,origin = snapshot.states[token],final['origins'][token]
         if (state.status!='DECIDED' or state.evaluation_id!=row['run_id']
-                or state.revision!=origin['member_revision']+2
+                or state.revision!=origin['member_revision']+(1 if final['status']=='SKIPPED_PROVIDER' else 2)
+                or (math_only(final) and state.reason!='MATH_FALLBACK')
                 or snapshot.origins[token]!=origin['source_run_id']
                 or state.first_seen_at.isoformat()!=origin['first_seen_at']
                 or state.expires_at.isoformat()!=origin['expires_at']

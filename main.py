@@ -212,8 +212,7 @@ def job_crawl_and_process(tracking_ids=None):
                               f"decisions={dict(sorted(decisions.items()))}")
                     except Exception:
                         pass  # diagnostic logging cannot stop the cycle
-                    if report['status'] == 'COMPLETE' and os.getenv(
-                            'OPPORTUNITY_LLM_ENABLED', 'false').strip().lower() in ('1','true','yes'):
+                    if report['status'] == 'COMPLETE':
                         from opportunities.continuation_dispatch import run_configured_shadow
                         ranked = run_configured_shadow(db, context)
                         post_stats['ranking_status'] = ranked['status']
@@ -223,7 +222,8 @@ def job_crawl_and_process(tracking_ids=None):
                                   f"reason={ranked.get('reason')} "
                                   f"reserved_candidates={len(ranked.get('candidate_ids') or {})} "
                                   f"reserved_attempts={len(ranked.get('attempts') or [])} "
-                                  f"ranked={len((ranked.get('decision') or {}).get('ranked_candidates') or [])}")
+                                  f"ranked={len((ranked.get('decision') or {}).get('ranked_candidates') or [])} "
+                                  f"math_fallback={len(ranked.get('fallback_ids') or [])}")
                         except Exception:
                             pass
                 else:

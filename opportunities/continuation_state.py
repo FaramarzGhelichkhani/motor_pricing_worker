@@ -115,6 +115,8 @@ def transition(state, event, now, *, reason=None, evaluation_id=None, predecesso
             else:
                 changes = dict(status='RETRY_WAIT' if now <= state.expires_at else 'EXPIRED',
                                reason=reason if now <= state.expires_at else 'REVIEW_EXPIRED')
+        elif event == 'MATH_DECIDED':
+            changes = dict(status='DECIDED', reason='MATH_FALLBACK')
         elif event in ('DECIDED', 'NOT_SELECTED'):
             # Keep the valid result terminal even if it arrives after expiry;
             # expiry still prevents its preview/delivery. Never re-rank it.
@@ -151,6 +153,10 @@ def transition(state, event, now, *, reason=None, evaluation_id=None, predecesso
             changes = dict(status='RETRY_WAIT', reason=reason)
         elif reason:
             changes = dict(status='BLOCKED', reason=reason)
+    elif (event == 'MATH_DECIDED' and state.stage == 'RANKING'
+          and state.status == 'PENDING' and state.reason == 'SHORTLISTED'
+          and isinstance(evaluation_id, UUID)):
+        changes = dict(status='DECIDED', reason='MATH_FALLBACK', evaluation_id=evaluation_id)
     elif event == 'RESERVE' and state.stage == 'RANKING' and isinstance(evaluation_id, UUID):
         # An explicit successor is required, not a reset of the old request.
         # The ledger must additionally verify known outcome and total budget.

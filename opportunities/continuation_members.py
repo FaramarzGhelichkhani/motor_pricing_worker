@@ -70,7 +70,7 @@ def eligible_members(db, now, *, limit):
 
 def advance(db, run_id, token, expected, event, now, **kwargs):
     """Non-provider transitions only. Ranking writes belong to the ledger."""
-    if event in ('RESERVE', 'RANKING_FAILED', 'OUTCOME_UNKNOWN', 'DECIDED', 'NOT_SELECTED'):
+    if event in ('RESERVE', 'RANKING_FAILED', 'OUTCOME_UNKNOWN', 'DECIDED', 'NOT_SELECTED', 'MATH_DECIDED'):
         raise ContinuationUnavailable('EVALUATION_LEDGER_REQUIRED')
     return _advance(db, run_id, token, expected, event, now, **kwargs)
 
