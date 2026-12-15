@@ -51,7 +51,7 @@ supersedes the manual pin/receipt/age and old preparation-flag clauses in the ea
   bounded Recovery and mixed preparation after canonical finalization. Gemini
   dispatch still requires the existing LLM enable/approval flags. If it cannot
   start, or ends without a valid result after permitted retries (up to 3 primary
-  and 2 reserve attempts), use the strictly reliable subset of the recorded
+  and 2 reserve attempts), use the economically qualified, unexpired members of the recorded
   mathematical shortlist in its existing order. No lower-ranked promotion.
   Scientific/health changes, uncertain database ownership/commit or expiry do
   not authorize delivery. Invalid LLM settings preserve the mathematical
@@ -62,8 +62,7 @@ supersedes the manual pin/receipt/age and old preparation-flag clauses in the ea
   A verified member with exhausted provider attempts still participates in
   the mathematical top-N; an unverified predecessor remains excluded.
   The existing ledger is the sole authority for the provider budget. If the
-  full shortlist cannot share a permitted provider model, fall back to its
-  strict mathematical subset rather than trim it or promote lower ranks.
+  full shortlist cannot share a permitted provider model, use the mathematical shortlist for fallback without promoting lower ranks.
   Backlog excludes unexpired open and reserved opportunity members as before.
 - False does not create opportunity membership, run Recovery or evaluate opportunities.
   Canonical crawl/processing and configured backlog/reporting continue normally.

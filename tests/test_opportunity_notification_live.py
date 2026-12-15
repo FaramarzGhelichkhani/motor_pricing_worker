@@ -217,7 +217,7 @@ class LiveCases:
                 OPPORTUNITY_LLM_PROVIDER_APPROVED='false',DAILY_REPORT_SEND_ENABLED='false'),clear=True):
             context,row,snap=sealed_fixture()
             report=row['metrics'][cohort.FIELD]
-            report['shortlist'][0]['economics'].update(strict=True,paths=['RELATIVE'])
+            report['shortlist'][0]['economics'].update(strict=False,paths=['RELATIVE'])
             final=row['metrics']['llm_reranking']
             final.pop('delivery_ready')
             final.update(status='FAILED',decision=None,fallback_ids=['c01'],

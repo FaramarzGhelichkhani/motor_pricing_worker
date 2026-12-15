@@ -157,11 +157,10 @@ def _preview(db,row,report,final,now):
 
 
 def _fallback_ids(report, mapping):
-    """Use mathematical shortlist order; only its strictly reliable cells."""
+    """Use the recorded order of economically qualified candidates."""
     by_token = {token:cid for cid,token in mapping.items()}
     return [by_token[c['token']] for c in report['shortlist']
-            if c['token'] in by_token and c.get('economics',{}).get('strict') is True
-            and c['economics'].get('paths')]
+            if c['token'] in by_token and c['economics'].get('paths')]
 
 
 def _capture_intent(result, context):
@@ -237,10 +236,10 @@ def _math_without_request(db, context, reason):
         now = now_utc()
         eligible = [c['token'] for c in report['shortlist']
                     if snapshot.states[c['token']].first_seen_at <= now <= snapshot.states[c['token']].expires_at
-                    and c['economics']['strict'] is True and c['economics']['paths']]
+                    and c['economics']['paths']]
         if not eligible:
             db.rollback()
-            return dict(status='SKIPPED_EMPTY',reason='NO_STRICT_MATH_CANDIDATES',delivery_authorized=False)
+            return dict(status='SKIPPED_EMPTY',reason='NO_ELIGIBLE_MATH_CANDIDATES',delivery_authorized=False)
         mapping = {f'c{i:02d}':token for i,token in enumerate(eligible,1)}
         bindings = [ledger.Binding(UUID(snapshot.origins[t]),t,snapshot.states[t],
                     report['evidence_hashes'][t]) for t in eligible]

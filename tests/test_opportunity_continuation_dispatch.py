@@ -259,7 +259,7 @@ class ShadowDispatchTests(TestCase):
         return dispatch.run_shadow(self.db,self.context,config=self.config,transport=transport,sleep=self.sleep)
 
     def test_real_ledger_five_attempts_no_replay(self):
-        self.setup_driver(strict=True)
+        self.setup_driver(strict=False)
         seen = []
         def transport(request,model,config):
             self.assertFalse(self.db.in_transaction())
@@ -282,7 +282,7 @@ class ShadowDispatchTests(TestCase):
 
     def test_no_provider_request_records_math_and_does_not_consume_quota(self):
         from opportunities import provider_budget as budget
-        self.setup_driver(strict=True)
+        self.setup_driver(strict=False)
         snapshot = SimpleNamespace(states={'a':self.binding.state},
             origins={'a':str(self.origin[0])},extras={})
         def science(db,context,config,expected=None,*,prepared=None):
@@ -303,7 +303,7 @@ class ShadowDispatchTests(TestCase):
         self.db.rollback()
 
     def test_unknown_transport_can_fallback_without_replaying_provider(self):
-        self.setup_driver(strict=True)
+        self.setup_driver(strict=False)
         provider = Mock(side_effect=RuntimeError('synthetic unknown transport'))
         result = self.invoke(provider)
         self.assertEqual(result['status'],'FAILED',result)
@@ -313,7 +313,7 @@ class ShadowDispatchTests(TestCase):
         provider.assert_called_once()
 
     def test_unknown_transport_is_not_replayed(self):
-        self.setup_driver()
+        self.setup_driver(changed=True)
         provider = Mock(side_effect=RuntimeError('synthetic unknown transport'))
         result = self.invoke(provider)
         self.assertEqual(result['status'],'FAILED',result)
@@ -347,7 +347,7 @@ class ShadowDispatchTests(TestCase):
         provider.assert_called_once()
 
     def test_valid_reply_is_terminal_and_manual_preview_skipped(self):
-        self.setup_driver(strict=True)
+        self.setup_driver(strict=False)
         response = json.dumps(base.success({'c01':'a'})['decision'],ensure_ascii=False)
         provider = Mock(return_value=llm.Reply('OK',response,100,32000))
         result = self.invoke(provider)

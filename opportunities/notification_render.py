@@ -143,8 +143,7 @@ def ranked_cards(opportunity, llm):
     if fallback:
         expected = [c['token'] for c in opportunity['shortlist'] if c['token'] in tokens]
         if (list(tokens) != expected or llm.get('decision') is not None
-                or any(by_token[t]['economics'].get('strict') is not True
-                       or not by_token[t]['economics'].get('paths') for t in tokens)):
+                or any(not by_token[t]['economics'].get('paths') for t in tokens)):
             raise ValueError('MATH_FALLBACK_INVALID')
         ranks = [dict(candidate_id=cid,rank=i) for i,cid in enumerate(llm['fallback_ids'],1)]
     else:
