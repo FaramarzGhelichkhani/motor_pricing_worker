@@ -191,8 +191,57 @@ class PreparationTests(TestCase):
                         'WORKER_ENRICHMENT_ENABLED'):
                 with self.subTest(key=key), patch.dict(os.environ,{key:'false'}), self.assertRaises(Error):
                     r.preflight(self.db)
-            with patch.dict(os.environ, {'OPPORTUNITY_LLM_ENABLED':'true'}), self.assertRaises(Error):
+            with patch.dict(os.environ, {'OPPORTUNITY_LLM_ENABLED':'true'}):
+                r.preflight(self.db)  # approval is required only for dispatch
+            with patch.dict(os.environ, {'OPPORTUNITY_MATH_FALLBACK_ENABLED':'true'}), self.assertRaises(Error):
                 r.preflight(self.db)
+
+    def test_invalid_provider_config_preserves_math_limit(self):
+        from opportunities import reranker as llm
+        with patch.dict(os.environ, {'OPPORTUNITY_LLM_MODEL':'invalid',
+                                    'OPPORTUNITY_MAX_CANDIDATES':'12'}, clear=True):
+            config, valid = c._ranking_config()
+            self.assertFalse(valid)
+            self.assertEqual(config.max_candidates, 12)
+        with patch.dict(os.environ, {'OPPORTUNITY_MAX_CANDIDATES':'invalid'}, clear=True):
+            config, valid = c._ranking_config()
+            self.assertFalse(valid)
+            self.assertEqual(config.max_candidates, 30)
+        with patch.dict(os.environ, {'OPPORTUNITY_MAX_PER_RUN':'16'}, clear=True):
+            config, valid = c._ranking_config()
+            self.assertFalse(valid)
+            self.assertEqual(config.max_candidates, 30)
+        with patch.dict(os.environ, {'OPPORTUNITY_MAX_CANDIDATES':'9'}, clear=True):
+            config, valid = c._ranking_config()
+            self.assertTrue(valid)
+            self.assertEqual(config, llm.Config(max_candidates=9))
+
+    def test_invalid_provider_keeps_math_preparation_complete(self):
+        from opportunities import enrichment as en, runner as op, market as m
+        from test_opportunity_detector import KEY, cell
+        now = NOW
+        host = dict(started_at=now, operational_day=now.date())
+        state = new_member(now, now, ttl_minutes=1440)
+        snapshot = c.Snapshot({'a':state}, {'a':str(uuid4())},
+            pd.DataFrame({'token':['a']}), {'a':{}}, {'a':{}}, (), {})
+        bundle = dict.fromkeys(c.REF_FIELDS)
+        bundle['created_at'] = now.isoformat()
+        candidate = dict(token='a', key=KEY, price=180_000_000, risk_codes=[], input_sha256='a'*64)
+        cells = {KEY:[cell(snapshot_date=now.date().isoformat())]}
+        with patch.dict(os.environ, {'OPPORTUNITY_LLM_MODEL':'invalid'}, clear=True), \
+                patch.object(en, '_load_reference', return_value=(bundle,'fixture')), \
+                patch.object(c, 'scientific_inputs', return_value=(snapshot.frame,{'a':{}})), \
+                patch.object(op, '_verified_candidates', return_value=([candidate],{},'watch')), \
+                patch.object(c, 'reference_metadata', return_value={}), \
+                patch.object(m, 'read_prices', return_value=cells) as prices, \
+                patch.object(m, 'read_shortlist_groups', return_value={}):
+            report = c.compute(self.db, host, snapshot, now)
+        self.assertEqual(report['status'], 'COMPLETE', report)
+        self.assertEqual(report['ranking_configuration_status'], 'UNAVAILABLE')
+        self.assertEqual([x['token'] for x in report['shortlist']], ['a'])
+        self.assertFalse(report['evaluation_authorized'])
+        self.assertFalse(report['delivery_authorized'])
+        prices.assert_called_once_with(self.db, [KEY])
 
     def test_ordinary_recovery_query_failure_rolls_back_and_allows_backlog(self):
         from tasks.cycle_tracking import RunContext

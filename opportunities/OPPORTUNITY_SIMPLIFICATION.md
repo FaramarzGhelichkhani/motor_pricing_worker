@@ -50,6 +50,11 @@ supersedes the manual pin/receipt/age and old preparation-flag clauses in the ea
 - True initializes opportunity membership atomically with new Raw rows and runs
   bounded Recovery and mixed preparation after canonical finalization. Dispatch
   still requires the separate LLM enable/approval flags and existing Shadow gates.
+  Missing provider approval does not prevent scientific preparation. Invalid LLM
+  configuration records `ranking_configuration_status=UNAVAILABLE` while keeping
+  the mathematical shortlist (valid configured limit, otherwise 30). That
+  preparation cannot authorize Gemini or Bale; later evaluations still obey the
+  existing member TTL and attempt budgets. No automatic math-only delivery.
   Backlog excludes unexpired open and reserved opportunity members as before.
 - False does not create opportunity membership, run Recovery or evaluate opportunities.
   Canonical crawl/processing and configured backlog/reporting continue normally.

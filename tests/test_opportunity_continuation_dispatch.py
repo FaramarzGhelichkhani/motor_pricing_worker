@@ -38,6 +38,20 @@ class DispatchContracts(TestCase):
             with patch.dict('os.environ', {'OPPORTUNITY_LLM_PROVIDER_APPROVED': 'false'}):
                 self.assertFalse(dispatch._configuration_allowed())
 
+    def test_invalid_preparation_config_cannot_reserve_or_dispatch(self):
+        db = Mock()
+        transport = Mock()
+        report = {'shortlist':[{'token':'a'}], 'ranking_configuration_status':'UNAVAILABLE'}
+        with patch.dict('os.environ', ENV, clear=True), \
+                patch.object(dispatch, '_prepared', return_value=({}, report)), \
+                patch.object(dispatch, '_verified') as verify:
+            result = dispatch.run_shadow(db, None, config=llm.Config(), transport=transport)
+        self.assertEqual(result['reason'], 'PROVIDER_CONFIGURATION_INVALID')
+        self.assertFalse(result['delivery_authorized'])
+        verify.assert_not_called()
+        transport.assert_not_called()
+        db.commit.assert_not_called()
+
     def test_shared_caps_and_original_expiry(self):
         first = base.NOW-timedelta(hours=4)
         cards = [render.Candidate('legacy',first,'legacy'),

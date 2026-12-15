@@ -75,8 +75,7 @@ def preflight(db):
                 'WORKER_ENRICHMENT_ENABLED')
     forbidden = ('OPPORTUNITY_MATH_FALLBACK_ENABLED',)
     if (not enabled() or not all(enabled(k) for k in required)
-            or any(enabled(k) for k in forbidden)
-            or (enabled('OPPORTUNITY_LLM_ENABLED') and not enabled('OPPORTUNITY_LLM_PROVIDER_APPROVED'))):
+            or any(enabled(k) for k in forbidden)):
         raise Error('CONTINUATION_PREPARATION_CONFIGURATION_REQUIRED')
     review_ttl_minutes()
     batch_limit()

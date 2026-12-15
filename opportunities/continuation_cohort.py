@@ -90,11 +90,13 @@ def load_snapshot(db, host, old_tokens, now, *, lock=False, exact_tokens=None):
     for t in set(ready)-set(included):
         stopped[t] = 'OUTSIDE_CANONICAL_FILTER'
         del health[t]
-    p = ProcessedListing.__table__
-    available = {c['name'] for c in inspect(db.connection()).get_columns('processed_listings')}
-    stmt = select(p.c.token, *(p.c[k] if k in available else literal(None).label(k) for k in op.EXTRA)).where(
-        p.c.token.in_(included)).order_by(p.c.token)
-    extras = {r['token']: dict(r) for r in db.execute(stmt).mappings()}
+    extras = {}
+    if included:
+        p = ProcessedListing.__table__
+        available = {c['name'] for c in inspect(db.connection()).get_columns('processed_listings')}
+        stmt = select(p.c.token, *(p.c[k] if k in available else literal(None).label(k) for k in op.EXTRA)).where(
+            p.c.token.in_(included)).order_by(p.c.token)
+        extras = {r['token']: dict(r) for r in db.execute(stmt).mappings()}
     if set(extras) != set(included) or included != sorted(included):
         raise Error('MIXED_CANONICAL_COHORT_INVALID')
     provenance = tuple((t, states[t].first_seen_at, 'PROCESSED_OK') for t in included)
@@ -165,9 +167,26 @@ def submission_scope(selected, priced, counts, models, config):
     return top
 
 
+def _ranking_config():
+    """Keep the math shortlist available even with invalid provider settings."""
+    from . import reranker as llm
+    try:
+        return llm.Config.from_env(), True
+    except (ValueError, llm.RerankUnavailable):
+        # Preserve a valid mathematical shortlist limit independently of the
+        # provider model/selection limit. Defaults here authorize no requests.
+        try:
+            limit = int(os.getenv('OPPORTUNITY_MAX_CANDIDATES', '30'))
+        except ValueError:
+            limit = 30
+        if not 1 <= limit <= 30:
+            limit = 30
+        return llm.Config(max_candidates=limit), False
+
+
 def compute(db, host, snapshot, now):
     """One unchanged enrichment and detector evaluation over the ready union."""
-    from . import enrichment as en, runner as op, detector as d, market as m, reranker as llm
+    from . import enrichment as en, runner as op, detector as d, market as m
     report = _base_report(snapshot)
     if snapshot.frame.empty:
         return report
@@ -184,7 +203,9 @@ def compute(db, host, snapshot, now):
         report['members'].update(decisions)
         report['watchlist_hash'] = watch_hash
         report['enrichment_reference'] = dict({k:bundle[k] for k in REF_FIELDS}, publication_id=publication)
-        config = llm.Config.from_env()
+        config, ranking_config_valid = _ranking_config()
+        if not ranking_config_valid:
+            report['ranking_configuration_status'] = 'UNAVAILABLE'
         allowed = []
         for c in candidates:
             t = c['token']

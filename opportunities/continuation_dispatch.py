@@ -191,6 +191,8 @@ def run_shadow(db,context,*,config,transport,sleep=time.sleep):
             if isinstance(prior,dict) and prior.get('continuation_version') == ledger.VERSION and prior.get('status') in ('VALID','FAILED'):
                 return prior
             return blocked('REQUEST_OUTCOME_UNKNOWN')
+        if report.get('ranking_configuration_status') == 'UNAVAILABLE':
+            return blocked('PROVIDER_CONFIGURATION_INVALID')
         if not report.get('shortlist') or config.max_per_run == 0:
             return dict(status='SKIPPED_EMPTY' if not report.get('shortlist') else 'SKIPPED_LIMIT',
                         delivery_authorized=False)

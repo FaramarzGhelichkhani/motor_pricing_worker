@@ -49,10 +49,10 @@ def _chunks(keys):
 
 
 def _bounded_rows(db, stmt, remaining):
-    rows = db.execute(stmt.limit(remaining+1)).mappings().all()
+    rows = [json_row(row) for row in db.execute(stmt.limit(remaining+1)).mappings()]
     if len(rows) > remaining:
         raise OpportunityUnavailable('MARKET_ROW_BUDGET_EXCEEDED')
-    return [json_row(row) for row in rows]
+    return rows
 
 
 def read_prices(db, keys):
