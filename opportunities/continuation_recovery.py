@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import os
 from uuid import UUID
 from sqlalchemy import select, update, func, insert, text
-from core.operational_models import cycle_runs as runs
+from core.operational_models import cycle_runs as runs, verified_member_scope, CLOSED_CRAWL_REASONS
 from core.crawl_schedule import compatible_source_versions
 from .continuation_members import M, read_state, registration_values, _stamp
 from .continuation_state import OPEN, ContinuationUnavailable as Error, review_ttl_minutes
@@ -127,11 +127,8 @@ def source_valid(row, host, actual_count):
     proc = metrics.get('processing') if isinstance(metrics, dict) else None
     return (row['job_name'] == host['job_name'] and row['trigger_type'] == host['trigger_type']
             and row['schedule_version'] in compatible_source_versions(host['schedule_version'])
-            and row['tracking_integrity'] == 'VALID' and row['crawl_status'] == 'COMPLETE'
-            and row['run_status'] in ('SUCCESS', 'PARTIAL') and row['finished_at'] is not None
-            and row['crawl_finished_at'] is not None and row['completion_reason'] == 'PAGE_LIMIT'
-            and isinstance(proc, dict) and proc.get('recovered') is False
-            and proc.get('crawl_evidence_valid') is True and proc.get('member_count_verified') is True
+            and verified_member_scope(row)
+            and row['crawl_finished_at'] is not None and row['completion_reason'] in CLOSED_CRAWL_REASONS
             and type(metrics.get('inserted_tokens')) is int
             and type(proc.get('member_count')) is int
             and metrics['inserted_tokens'] == actual_count == proc['member_count']
@@ -307,8 +304,34 @@ def atomic_member_evidence(db, context, metrics, token, expected, batch_tokens):
         raise Error('RECOVERY_SOURCE_CHANGED')
 
 
+def start_fresh_only(db, context, confirmed_marker):
+    """Continue fresh preparation only after an ordinary recovery failure.
+    Never resume an existing marker unless this invocation committed it.
+    """
+    ledger.begin_write(db)
+    host = pass_host(db, context)
+    current = host["metrics"].get(RECOVERY_FIELD)
+    if (current != confirmed_marker
+            or (confirmed_marker is None and RECOVERY_FIELD in host["metrics"])
+            or any(k in host["metrics"] for k in ("continuation_preparation", "llm_reranking", "opportunity"))):
+        raise UnsafePass("RECOVERY_PASS_ALREADY_RECORDED")
+    if current is not None and (current.get("status") != "STARTED"
+                                or current.get("attempt_id") != str(context.attempt_id)):
+        raise UnsafePass("RECOVERY_PASS_ALREADY_RECORDED")
+    now = datetime.now(timezone.utc)
+    marker = dict(status="STARTED", old_tokens=[], attempt_id=str(context.attempt_id),
+                  recorded_at=now.isoformat(), recovery_status="UNAVAILABLE",
+                  abandoned_old_count=len(current["old_tokens"]) if current else 0)
+    result = db.execute(update(runs).where(runs.c.run_id == context.run_id,
+        runs.c.attempt_id == context.attempt_id).values(
+        metrics=dict(host["metrics"], **{RECOVERY_FIELD: marker}), updated_at=now))
+    if result.rowcount != 1:
+        raise UnsafePass("RECOVERY_HOST_CHANGED")
+    commit_pass(db, "RECOVERY_FRESH_ONLY_COMMIT_UNCONFIRMED")
+
+
 def recover_pending(db, context, processor, *, batch_size, max_batches, pause=None,
-                    backlog_exclude=None, stats=None):
+                    backlog_exclude=None, stats=None, progress=None):
     """Process at most max_batches of older, verified, still-pending members.
 
     Caller owns the existing single worker. Recheck before each batch. No DB
@@ -346,6 +369,8 @@ def recover_pending(db, context, processor, *, batch_size, max_batches, pause=No
     if result.rowcount != 1:
         raise UnsafePass('RECOVERY_HOST_CHANGED')
     commit_pass(db, 'RECOVERY_START_COMMIT_UNCONFIRMED')
+    if progress is not None:
+        progress['marker'] = marker
     if stats is not None:
         stats.update(recovery_selected=len(old_tokens),recovery_attempted=0,recovery_finalized=0)
     attempted = set()
@@ -387,23 +412,28 @@ def recover_pending(db, context, processor, *, batch_size, max_batches, pause=No
             raise CompletionUnconfirmed('RECOVERY_PROCESSOR_OUTCOME_UNCONFIRMED') from None
         rollback_pass(db)
         # Read-only contract check; never manufacture proof after the fact.
-        canonical = canonical_rows(db,tokens)
-        verified_finalized = 0
-        for token in tokens:
-            if token not in canonical:
-                raise UnsafePass('RECOVERY_ATOMIC_PROOF_MISSING')
-            row,outcome = canonical[token]
-            if outcome not in TERMINAL:
-                continue
-            member = db.execute(select(M).where(M.c.token==token)).mappings().one()
-            source = db.execute(select(runs).where(runs.c.run_id==member['run_id'])).mappings().one()
-            proof = source['metrics'].get(EVIDENCE,{}).get(token)
-            if (not isinstance(proof,dict) or proof.get('atomic_terminal_commit') is not True
-                    or proof.get('recovery_run_id') != str(context.run_id) or proof.get('outcome') != outcome
-                    or proof.get('created_at') != _stamp(db,row['created_at']).isoformat()):
-                rollback_pass(db)
-                raise UnsafePass('RECOVERY_ATOMIC_PROOF_MISSING')
-            verified_finalized += 1
+        try:
+            canonical = canonical_rows(db,tokens)
+            verified_finalized = 0
+            for token in tokens:
+                if token not in canonical:
+                    raise UnsafePass('RECOVERY_ATOMIC_PROOF_MISSING')
+                row,outcome = canonical[token]
+                if outcome not in TERMINAL:
+                    continue
+                member = db.execute(select(M).where(M.c.token==token)).mappings().one()
+                source = db.execute(select(runs).where(runs.c.run_id==member['run_id'])).mappings().one()
+                proof = source['metrics'].get(EVIDENCE,{}).get(token)
+                if (not isinstance(proof,dict) or proof.get('atomic_terminal_commit') is not True
+                        or proof.get('recovery_run_id') != str(context.run_id) or proof.get('outcome') != outcome
+                        or proof.get('created_at') != _stamp(db,row['created_at']).isoformat()):
+                    raise UnsafePass('RECOVERY_ATOMIC_PROOF_MISSING')
+                verified_finalized += 1
+        except (TrackingAbort, UnsafePass):
+            raise
+        except Exception:
+            # A post-write proof read failure is not an ordinary selection failure.
+            raise UnsafePass('RECOVERY_ATOMIC_PROOF_UNAVAILABLE') from None
         rollback_pass(db)
         if stats is not None:
             stats['recovery_finalized'] += verified_finalized

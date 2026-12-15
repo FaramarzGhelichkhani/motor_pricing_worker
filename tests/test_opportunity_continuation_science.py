@@ -90,7 +90,7 @@ class RecoveryDBTests(unittest.TestCase):
             r.recover_pending(self.db,context,processor,batch_size=1,max_batches=1)
         self.assertEqual(len(calls),1)
 
-    def _single_flag_cycle(self, enabled, *, recovery_failure=False):
+    def _single_flag_cycle(self, enabled, *, recovery_failure=False, detail_failure=False):
         # Real tracked insert, canonical finalization and backlog selection.
         # Only HTTP, AI processing and the optional preparation/dispatch are fake.
         from core.models import CrawlerState
@@ -126,6 +126,10 @@ class RecoveryDBTests(unittest.TestCase):
             'pagination':{'data':{'page':2}}}
         http.get.return_value.status_code = 200
         http.get.return_value.json.return_value = fixture()
+        if detail_failure:
+            http.post.return_value.json.return_value['list_widgets'].append(
+                {'widget_type':'POST_ROW','data':{'token':'unresolved'}})
+            http.get.side_effect = [http.get.return_value, Mock(status_code=429)]
         prepare_options = ({'wraps':c.prepare_cycle} if recovery_failure else
                            {'return_value':({'status':'COMPLETE'},set())})
         select_options = ({'side_effect':RuntimeError('synthetic recovery query failure')} if recovery_failure else
@@ -138,18 +142,29 @@ class RecoveryDBTests(unittest.TestCase):
                     patch.object(r,'preflight',wraps=r.preflight) as preflight, \
                     patch.object(r,'selection',**select_options), \
                     patch.object(c,'prepare_cycle',**prepare_options) as prepare, \
+                    patch.object(c,'prepare',return_value={'status':'COMPLETE'}) as fresh_prepare, \
                     patch.object(dispatch,'run_configured_shadow',return_value={'status':'VALID'}) as rank, \
                     patch.object(legacy,'run_shadow_opportunity') as old_path:
                 main.job_crawl_and_process((ctx.run_id,ctx.attempt_id))
             self.assertEqual(preflight.call_count,int(enabled))
             self.assertEqual(prepare.call_count,int(enabled))
-            self.assertEqual(rank.call_count,int(enabled and not recovery_failure))
+            self.assertEqual(rank.call_count,int(enabled))
+            self.assertEqual(fresh_prepare.call_count,int(enabled and recovery_failure))
+            if recovery_failure:
+                self.assertEqual(fresh_prepare.call_args.args[2],())
             old_path.assert_not_called()
             expected_batches = ([('fresh',),('generic-backlog',)] if recovery_failure else
                                 [('fresh',)] if enabled else [('fresh',),('old-open',)])
             self.assertEqual([tuple(call.kwargs['tokens']) for call in processor.call_args_list],expected_batches)
-            self.assertEqual((http.post.call_count,http.get.call_count),(1,1))
-            self.assertEqual(self.row(ctx.run_id)['run_status'],'PARTIAL')
+            self.assertEqual((http.post.call_count,http.get.call_count),(1,2 if detail_failure else 1))
+            row=self.row(ctx.run_id)
+            self.assertEqual(row['run_status'],'PARTIAL')
+            if detail_failure:
+                self.assertEqual(row['crawl_status'],'PARTIAL')
+                self.assertFalse(row['metrics']['processing']['crawl_evidence_valid'])
+                self.assertTrue(row['metrics']['processing']['member_scope_verified'])
+                self.assertEqual(row['metrics']['detail_transient_unresolved'],1)
+                self.assertEqual(row['metrics']['inserted_tokens'],1)
             member = self.db.execute(select(M).where(M.c.token=='fresh')).mappings().one()
             self.assertEqual(member['opportunity_stage'],'PROCESSING' if enabled else None)
             self.assertEqual(member['opportunity_status'],'PENDING' if enabled else None)
@@ -157,6 +172,9 @@ class RecoveryDBTests(unittest.TestCase):
 
     def test_recovery_query_failure_does_not_stop_generic_backlog(self):
         self._single_flag_cycle(True,recovery_failure=True)
+
+    def test_detail_429_does_not_skip_opportunity_preparation_or_ranking(self):
+        self._single_flag_cycle(True,detail_failure=True)
 
     def test_master_enabled_uses_continuation_and_protects_open_members(self):
         self._single_flag_cycle(True)

@@ -360,8 +360,14 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
         create_market_tables(self.engine)
         # Reuse the repository's genuine tracked crawler/finalization fixtures.
         self.outcome=lambda *a,**kw: proc.ProcessingCases.outcome(self,*a,**kw)
-        def natural(token):
-            ctx=proc.ProcessingCases.new_run(self,(token,))
+        def natural(token, *, complete=True):
+            ctx=proc.ProcessingCases.new_run(self,(token,),complete=complete)
+            if not complete:
+                row=proc.ProcessingCases.read(self,ctx)[0]
+                self.db.execute(update(runs).where(runs.c.run_id==ctx.run_id).values(
+                    completion_reason='PAGE_LIMIT',metrics=dict(row['metrics'],
+                    detail_transient_unresolved=2,unaccounted_tokens=2)))
+                self.db.commit()
             sci.EnrichmentDBCases.populated(self,token,real_brand='Honda',title='هوندا کلیک اصل',price=180000000)
             self.db.execute(update(ProcessedListing).where(ProcessedListing.token==token).values(
                 city='تهران',document_status='کامل',flag_swap=0,flag_incomplete_docs=0))
@@ -372,8 +378,12 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
             proc.ProcessingCases.finish(self,ctx,metrics=metrics)
             return ctx
         old=natural('old-ready')
-        host=natural('fresh-ready')
+        host=natural('fresh-ready',complete=False)
         row=proc.ProcessingCases.read(self,host)[0]
+        self.assertEqual(row['run_status'],'PARTIAL')
+        self.assertEqual(row['crawl_status'],'PARTIAL')
+        self.assertFalse(row['metrics']['processing']['crawl_evidence_valid'])
+        self.assertTrue(row['metrics']['processing']['member_scope_verified'])
         history,surface=fixture(KEY,row['operational_day']-timedelta(days=2))
         seed(self.db,history,surface)
         unused=Mock(side_effect=AssertionError('already processed member cannot be reprocessed'))

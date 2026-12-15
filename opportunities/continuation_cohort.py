@@ -344,14 +344,28 @@ def prepare_cycle(db, context, processor, *, batch_size, pause=None, stats=None)
     backlog_exclude = set()
     if stats is not None:
         stats['recovery_status'] = 'STARTED'
+    progress = {}
     try:
-        old, attempted = recovery.recover_pending(db,context,processor,batch_size=batch_size,
-                            max_batches=recovery.batch_limit(),pause=pause,
-                            backlog_exclude=backlog_exclude, stats=stats)
-        if stats is not None:
-            stats['recovery_status'] = 'COMPLETE'
-        backlog_exclude.update(old)
-        backlog_exclude.update(attempted)
+        try:
+            old, attempted = recovery.recover_pending(db,context,processor,batch_size=batch_size,
+                                max_batches=recovery.batch_limit(),pause=pause,
+                                backlog_exclude=backlog_exclude, stats=stats, progress=progress)
+        except (TrackingAbort, recovery.UnsafePass):
+            raise
+        except Exception:
+            recovery.rollback_pass(db)
+            verify_backlog_owner(db,context)
+            if stats is not None:
+                stats['recovery_status'] = 'UNAVAILABLE'
+            recovery.start_fresh_only(db,context,progress.get('marker'))
+            old = ()
+            from tasks.extraction_health import log_summary
+            log_summary('RECOVERY: unavailable; preparing current members only')
+        else:
+            if stats is not None:
+                stats['recovery_status'] = 'COMPLETE'
+            backlog_exclude.update(old)
+            backlog_exclude.update(attempted)
         report = prepare(db,context,old)
         return report, backlog_exclude
     except (TrackingAbort, recovery.UnsafePass):

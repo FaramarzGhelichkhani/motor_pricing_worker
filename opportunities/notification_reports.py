@@ -138,7 +138,9 @@ def daily_text(day, rows, outbox_rows, *, shadow, late_previous=None):
         summaries.append(f'{slot}: {status} | جدید {number(m.get("inserted_tokens"))} | '
                          f'ریاضی {number(lookup(opp, "counts", "QUALIFIED"))} | '
                          f'LLM {safe(llm.get("status") or lookup(m,"post_processing","ranking_status"), 24)} | {safe(severity, 24)}')
-        if lookup(m,'post_processing','recovery_status') == 'UNAVAILABLE' or lookup(m,'post_processing','backlog_status') == 'UNAVAILABLE':
+        if (lookup(m,'post_processing','recovery_status') == 'UNAVAILABLE'
+                or lookup(m,'continuation_recovery','recovery_status') == 'UNAVAILABLE'
+                or lookup(m,'post_processing','backlog_status') == 'UNAVAILABLE'):
             summaries.append(f'{slot}: Recovery/Backlog ناقص؛ آمار ناقص قطعی تلقی نشود')
         if severity in ('WARNING', 'CRITICAL'):
             a = lookup(m, 'health', 'assessment')

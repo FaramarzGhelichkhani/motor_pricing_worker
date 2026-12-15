@@ -1,5 +1,5 @@
 from collections import Counter
-from tasks.extraction_health import observe
+from tasks.extraction_health import observe, log_summary
 from tasks.cycle_tracking import TrackingAbort
 from sqlalchemy.orm import Session
 from core.models import RawListing, ProcessedListing
@@ -58,6 +58,11 @@ def run_processing_cycle(db: Session, batch_size: int = 30, *, metrics=None, tok
     _observe(metrics, "selected", (raw.token for raw in raw_ads))
 
     rejected_count = 0
+    local_reasons = Counter()
+    ai_outcomes = Counter()
+    prep_failed = db_failed = 0
+    seen = set()
+    unmatched_or_duplicate = 0
     batch_payloads = []
     features_map = {}
     extraction_health = Counter()
@@ -96,6 +101,7 @@ def run_processing_cycle(db: Session, batch_size: int = 30, *, metrics=None, tok
                 else:
                     _save_rejected(db, token, features, reject_reason, metrics=metrics)
                 rejected_count += 1
+                local_reasons[reject_reason] += 1
                 _observe(metrics, "local_finalized", (token,))
                 continue
 
@@ -114,6 +120,7 @@ def run_processing_cycle(db: Session, batch_size: int = 30, *, metrics=None, tok
         except Exception as e:
             db.rollback()
             print(f"Error prepping {raw.token}: {e}")
+            prep_failed += 1
             _observe(metrics, "prep_failed", (raw.token,))
 
     # فاز 2: هوش مصنوعی
@@ -122,7 +129,15 @@ def run_processing_cycle(db: Session, batch_size: int = 30, *, metrics=None, tok
               "mileage", "title", "production_year", "schema_warnings")
     print("EXTRACTION HEALTH: " + f"selected={len(raw_ads)} " +
           " ".join(f"{key}={extraction_health[key]}" for key in fields), flush=True)
+    def log_outcomes():
+        log_summary(f"Batch outcomes: selected={len(raw_ads)} local_reasons={dict(sorted(local_reasons.items()))} "
+              f"AI_submitted={len(batch_payloads)} AI_received={len(seen)} "
+              f"AI_missing={len(batch_payloads)-len(seen)} "
+              f"AI_unmatched_or_duplicate={unmatched_or_duplicate} "
+              f"AI_outcomes={dict(sorted(ai_outcomes.items()))} "
+              f"prep_failed={prep_failed} AI_result_or_DB_failed={db_failed}")
     if not batch_payloads:
+        log_outcomes()
         return rejected_count
     db.rollback()
     _observe(metrics, "ai_submitted", (item["token"] for item in batch_payloads))
@@ -130,14 +145,16 @@ def run_processing_cycle(db: Session, batch_size: int = 30, *, metrics=None, tok
     if not ai_result or not ai_result.results:
         print("Gemini returned no results; candidates remain pending.")
         _observe(metrics, "ai_empty_response", (item["token"] for item in batch_payloads))
+        log_outcomes()
         return rejected_count
 
     success_count = 0
-    seen = set()
     for res in ai_result.results:
         token = res.token
         _observe(metrics, "ai_returned", (token,))
-        if token not in features_map or token in seen: continue
+        if token not in features_map or token in seen:
+            unmatched_or_duplicate += 1
+            continue
         seen.add(token)
         
         try:
@@ -191,12 +208,14 @@ def run_processing_cycle(db: Session, batch_size: int = 30, *, metrics=None, tok
             
             _commit_terminal(db, token, metrics)
             success_count += 1
+            ai_outcomes[features["status"]] += 1
             
         except RecoveryCommitUnconfirmed:
             raise
         except Exception as e:
             db.rollback() # اگر ارور داد، فقط همین تراکنش لغو می‌شود
             print(f"❌ DB Save Error on token {token}: {e}")
+            db_failed += 1
             _observe(metrics, "db_failed", (token,))
             try:
                 failed_raw = db.query(RawListing).filter(RawListing.token == token).first()
@@ -209,6 +228,7 @@ def run_processing_cycle(db: Session, batch_size: int = 30, *, metrics=None, tok
             _observe(metrics, "ai_finalized", (token,))
 
     print(f"Batch finalized: AI={success_count} locally_rejected={rejected_count}")
+    log_outcomes()
     return success_count + rejected_count
 
 def _save_rejected(db, token, f, reason, *, metrics=None):

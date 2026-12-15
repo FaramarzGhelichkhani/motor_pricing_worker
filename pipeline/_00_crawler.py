@@ -1,4 +1,6 @@
 import re
+from collections import Counter
+from requests.exceptions import Timeout, RetryError, ConnectionError
 import json
 import time
 import random
@@ -12,7 +14,7 @@ from core.models import RawListing, CrawlerState
 from core.network import get_crawler_session 
 from typing import Optional, Dict, Any
 from tasks.cycle_tracking import TrackingAbort, RawStorageFailed, CrawlObservation, save_tracked_batch
-from tasks.extraction_health import observe
+from tasks.extraction_health import observe, log_summary
 
 class DivarEnterpriseCrawler:
     def __init__(self, db: Session, target_pages=30, *, run_context=None):
@@ -21,6 +23,7 @@ class DivarEnterpriseCrawler:
         self.run_context = run_context
         self.observation = CrawlObservation() if run_context is not None else None
         self.health_monitor = None
+        self._detail_failure = None
         self.search_url = "https://api.divar.ir/v8/postlist/w/search"
         self.details_url = "https://api.divar.ir/v8/posts-v2/web/{token}"
         
@@ -95,6 +98,7 @@ class DivarEnterpriseCrawler:
     def fetch_raw_detail(self, token):
         url = self.details_url.format(token=token)
         step = "http"
+        self._detail_failure = None
         try:
             observe(self.health_monitor, "detail_attempt", token)
             resp = self.session.get(url, headers=self._get_headers(f"https://divar.ir/v/{token}"), timeout=10)
@@ -102,14 +106,31 @@ class DivarEnterpriseCrawler:
                 observe(self.health_monitor, "detail_status", resp.status_code)
             if resp.status_code == 200:
                 step = "json"
-                return resp.json()
-            elif resp.status_code == 429:
+                raw = resp.json()
+                if not raw:
+                    self._detail_failure = "EMPTY_DETAIL"
+                return raw
+            self._detail_failure = f"HTTP_{resp.status_code}"
+            if resp.status_code == 429:
                 print("Rate limit hit! Sleeping for 60 seconds...")
                 time.sleep(60)
             return None
         except Exception as e:
             observe(self.health_monitor, "detail_error", step)
-            print(f"Error fetching detail for {token}: {str(e)}")
+            # Requests can raise RetryError instead of returning the final 429.
+            # Only log a bounded reason code, never a response or credentials.
+            if step == "json":
+                self._detail_failure = "JSON_ERROR"
+            elif isinstance(e, Timeout):
+                self._detail_failure = "TIMEOUT"
+            elif isinstance(e, RetryError):
+                match = re.search(r"too many (\d{3}) error responses", str(e))
+                self._detail_failure = f"HTTP_{match.group(1)}" if match else "RETRY_EXHAUSTED"
+            elif isinstance(e, ConnectionError):
+                self._detail_failure = "CONNECTION_ERROR"
+            else:
+                self._detail_failure = "DETAIL_ERROR"
+            log_summary(f"Error fetching detail for {token}: {self._detail_failure}")
             return None
 
     def _existing_tokens(self, tokens):
@@ -169,6 +190,9 @@ class DivarEnterpriseCrawler:
         retry_delays = (30, 30, 120, 60, 60)
         max_attempts = len(retry_delays) + 1
         consecutive_errors = 0
+        totals = Counter()
+        unresolved = {}
+        # Page counters count visits; the tracked summary below counts unique ads.
         try:
             while pages_crawled < self.target_pages:
                 payload = {
@@ -180,6 +204,8 @@ class DivarEnterpriseCrawler:
                 if saved_payload:
                     payload["pagination_data"] = saved_payload
                 list_step = "http"
+                page = None
+                page_logged = False
                 try:
                     if self.observation is not None:
                         self.observation.requested_pages.add(pages_crawled + 1)
@@ -208,34 +234,65 @@ class DivarEnterpriseCrawler:
                     if self.observation is not None:
                         self.observation.discovered.update(tokens)
                     if not tokens:
+                        log_summary(f"CRAWL PAGE {pages_crawled + 1}: found=0 existing=0 saved=0 detail_failed=0 insert_conflict=0")
                         if self.observation is not None:
                             # No POST_ROW is not proof of a natural end.
                             self.observation.completion_reason = "EMPTY_LIST_UNVERIFIED"
                         print("No tokens found. Reached end of category.")
                         break
+                    list_step = "storage"
                     existing = self._existing_tokens(tokens)
                     if self.observation is not None:
                         self.observation.existing.update(existing - self.observation.accounted)
                         self.observation.unresolved_details.difference_update(existing - self.observation.schema_details)
-                    new_ads_count = 0
                     records = []
+                    page = Counter(found=len(tokens), existing=len(existing))
+                    failures = Counter()
+                    for token in existing:
+                        unresolved.pop(token, None)
                     print(f"Processing Page {pages_crawled + 1} | Found {len(tokens)} ads.")
                     for token in tokens:
                         if token in existing:
                             continue
+                        self._detail_failure = None
+                        list_step = "detail"
                         raw = self.fetch_raw_detail(token)
+                        page["detail_requested"] += 1
                         if self.observation is not None:
                             self.observation.record_detail(token, raw)
                             observe(self.health_monitor, "detail_result", token, raw,
                                     raw is not None and token in self.observation.schema_details)
                         if raw:
+                            unresolved.pop(token, None)
+                            if self.observation is not None and token in self.observation.schema_details:
+                                page["schema_suspect_saved_or_conflict"] += 1
                             records.append((token, raw))
                             if len(records) >= 5:
-                                new_ads_count += self.save_raw_batch(records)
+                                list_step = "storage"
+                                saved = self.save_raw_batch(records)
+                                page["saved"] += saved
+                                page["insert_conflict"] += len(records) - saved
                                 records.clear()
+                        else:
+                            reason = self._detail_failure or "EMPTY_DETAIL"
+                            page["detail_failed"] += 1
+                            failures[reason] += 1
+                            unresolved[token] = reason
                         time.sleep(random.uniform(1.2, 2.8))
-                    new_ads_count += self.save_raw_batch(records)
-                    print(f"Saved {new_ads_count} new raw listings.")
+                    list_step = "storage"
+                    saved = self.save_raw_batch(records)
+                    page["saved"] += saved
+                    page["insert_conflict"] += len(records) - saved
+                    # found = existing + saved + insert_conflict + detail_failed
+                    log_summary(f"CRAWL PAGE {pages_crawled + 1}: " +
+                          " ".join(f"{key}={page[key]}" for key in
+                                   ("found", "existing", "detail_requested", "saved",
+                                    "detail_failed", "insert_conflict", "schema_suspect_saved_or_conflict")) +
+                          f" failure_reasons={dict(sorted(failures.items()))}")
+                    totals.update(page)
+                    totals.update({f"failed_{key}": count for key, count in failures.items()})
+                    page_logged = True
+                    list_step = "payload"
                     if self.observation is not None:
                         self.observation.record_pagination(data.get("pagination"), saved_payload)
                     pagination_data = data.get("pagination", {}).get("data")
@@ -246,6 +303,7 @@ class DivarEnterpriseCrawler:
                         break
                     if pagination_data == saved_payload:
                         raise RuntimeError("Pagination did not advance")
+                    list_step = "checkpoint"
                     self._update_state(pages_crawled + 1, pagination_data)
                     if self.observation is not None:
                         self.observation.completed_pages.add(pages_crawled + 1)
@@ -254,9 +312,25 @@ class DivarEnterpriseCrawler:
                     consecutive_errors = 0
                     time.sleep(random.uniform(3.0, 5.0))
                 except TrackingAbort:
+                    # A storage commit may be unconfirmed; never call it a known loss.
+                    if page is not None and not page_logged:
+                        for token, _ in records:
+                            unresolved.setdefault(token, "STORAGE_UNCONFIRMED")
+                        totals.update(page)
+                        totals.update({f"failed_{key}": count for key, count in failures.items()})
+                        log_summary(f"CRAWL PAGE {pages_crawled + 1}: interrupted confirmed_saved={page['saved']} "
+                              f"unconfirmed_or_unvisited={page['found']-page['existing']-page['saved']-page['insert_conflict']-page['detail_failed']}")
                     # An operational table failure must never refetch a page.
                     raise
                 except Exception as exc:
+                    if page is not None and not page_logged:
+                        if list_step == "storage":
+                            for token, _ in records:
+                                unresolved.setdefault(token, "STORAGE_UNCONFIRMED")
+                        totals.update(page)
+                        totals.update({f"failed_{key}": count for key, count in failures.items()})
+                        log_summary(f"CRAWL PAGE {pages_crawled + 1}: interrupted confirmed_saved={page['saved']} "
+                              f"unconfirmed_or_unvisited={page['found']-page['existing']-page['saved']-page['insert_conflict']-page['detail_failed']}")
                     self.db.rollback()
                     observe(self.health_monitor, "list_error", pages_crawled + 1, list_step)
                     observe(self.health_monitor, "checkpoint", pages_crawled + 1)
@@ -282,6 +356,20 @@ class DivarEnterpriseCrawler:
                 return result
             print(f"Crawl mission (Cycle: {cycle_id}) completed successfully.")
         finally:
+            if self.observation is not None:
+                obs = self.observation
+                unaccounted = obs.discovered - obs.existing - obs.accounted
+                reasons = Counter(unresolved.get(token, "PAGE_INTERRUPTED_OR_UNACCOUNTED") for token in unaccounted)
+                log_summary(f"CRAWL SUMMARY: pages={len(obs.completed_pages)}/{self.target_pages} "
+                      f"unique_found={len(obs.discovered)} existing={len(obs.existing-obs.accounted)} "
+                      f"confirmed_saved={totals['saved']} insert_conflicts={obs.insert_conflicts} "
+                      f"accounted={len(obs.accounted)} unaccounted={len(unaccounted)} "
+                      f"not_saved_reasons={dict(sorted(reasons.items()))} "
+                      f"schema_suspect_accounted={len(obs.schema_details & obs.accounted)} "
+                      f"detail_unresolved={len(obs.unresolved_details)} "
+                      f"page_failures={obs.page_failures}")
+            else:
+                log_summary(f"CRAWL SUMMARY (page visits): {dict(sorted(totals.items()))}")
             self.session.close()
 
 

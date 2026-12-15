@@ -230,6 +230,40 @@ class TrackingCases:
         self.assertEqual(result["detail_transient_unresolved"], 1)
         self.assertEqual(http.get.call_count, 1)
 
+    def test_page_log_accounts_for_existing_saved_and_failed_details(self):
+        from requests.exceptions import RetryError, Timeout
+        context = self.context()
+        self.db.add(RawListing(token="existing", raw_json="{}", is_processed=1))
+        self.db.commit()
+        http = Mock()
+        http.post.return_value.json.return_value = {
+            "list_widgets": [{"widget_type": "POST_ROW", "data": {"token": t}}
+                             for t in ("existing", "good", "limited", "missing", "empty", "timeout", "json")],
+            "pagination": {"data": {"page": 2}},
+        }
+        good = Mock(status_code=200)
+        good.json.return_value = fixture()
+        empty = Mock(status_code=200)
+        empty.json.return_value = {}
+        bad_json = Mock(status_code=200)
+        bad_json.json.side_effect = ValueError("synthetic JSON")
+        http.get.side_effect = [good, RetryError("too many 429 error responses"), Mock(status_code=404),
+                                empty, Timeout(), bad_json]
+        with patch("pipeline._00_crawler.time.sleep"), patch("builtins.print") as log:
+            result = self.crawler(context, http).run(force_new_cycle=True)
+        tracking.mark_crawl_complete(self.db, context, result)
+        row = self.db.execute(select(runs)).mappings().one()
+        self.assertEqual(row["metrics"]["inserted_tokens"], 1)
+        self.assertEqual(result["existing_tokens"], 1)
+        self.assertEqual(result["unaccounted_tokens"], 5)
+        self.assertEqual((http.post.call_count, http.get.call_count), (1, 6))
+        output = " ".join(str(call) for call in log.call_args_list)
+        self.assertIn("found=7 existing=1 detail_requested=6 saved=1 detail_failed=5 insert_conflict=0", output)
+        self.assertIn("unique_found=7 existing=1 confirmed_saved=1", output)
+        for reason in ("HTTP_429", "HTTP_404", "EMPTY_DETAIL", "TIMEOUT", "JSON_ERROR"):
+            self.assertIn(f"'{reason}': 1", output)
+        self.assertNotIn("synthetic JSON", output)
+
     def test_tracking_failure_does_not_retry_page(self):
         context = self.context()
         http = Mock()

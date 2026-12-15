@@ -175,7 +175,7 @@ def job_crawl_and_process(tracking_ids=None):
             if opportunity_enabled:
                 # Continuation is the only automatically scheduled opportunity path.
                 if (context.valid and outcome['run_status'] in ('SUCCESS', 'PARTIAL')
-                        and outcome['crawl_evidence_valid'] and outcome['member_count_verified']):
+                        and outcome['member_scope_verified'] and outcome['member_count_verified']):
                     from opportunities.continuation_cohort import prepare_cycle
                     report, recovered_tokens = prepare_cycle(
                         db, context, run_processing_cycle, batch_size=BATCH_SIZE,
@@ -183,12 +183,35 @@ def job_crawl_and_process(tracking_ids=None):
                     post_stats['opportunity_status'] = report['status']
                     attempted.update(recovered_tokens)
                     print(f"CONTINUATION PREPARATION: status={report['status']}", flush=True)
+                    # Summary uses already recorded decisions; no extra DB or HTTP reads.
+                    try:
+                        from collections import Counter
+                        from tasks.extraction_health import log_summary
+                        decisions = Counter(d.get('status') or d.get('reason') or 'UNKNOWN'
+                                            for d in report.get('members', {}).values())
+                        log_summary(f"OPPORTUNITY SUMMARY: status={report['status']} reason={report.get('reason')} "
+                              f"members={report.get('cohort_count', 0)} "
+                              f"scientific_input={report.get('scientific_input_count', 0)} "
+                              f"hard_filter_pass={report.get('hard_filter_pass_count', 0)} "
+                              f"qualified={report.get('counts', {}).get('QUALIFIED', 0)} "
+                              f"shortlist={len(report.get('shortlist', []))} "
+                              f"decisions={dict(sorted(decisions.items()))}")
+                    except Exception:
+                        pass  # diagnostic logging cannot stop the cycle
                     if report['status'] == 'COMPLETE' and os.getenv(
                             'OPPORTUNITY_LLM_ENABLED', 'false').strip().lower() in ('1','true','yes'):
                         from opportunities.continuation_dispatch import run_configured_shadow
                         ranked = run_configured_shadow(db, context)
                         post_stats['ranking_status'] = ranked['status']
-                        print(f"CONTINUATION LLM SHADOW: status={ranked['status']}", flush=True)
+                        try:
+                            from tasks.extraction_health import log_summary
+                            log_summary(f"CONTINUATION LLM SHADOW: status={ranked['status']} "
+                                  f"reason={ranked.get('reason')} "
+                                  f"reserved_candidates={len(ranked.get('candidate_ids') or {})} "
+                                  f"reserved_attempts={len(ranked.get('attempts') or [])} "
+                                  f"ranked={len((ranked.get('decision') or {}).get('ranked_candidates') or [])}")
+                        except Exception:
+                            pass
                 else:
                     post_stats['opportunity_status'] = 'SOURCE_UNVERIFIED'
                     print("CONTINUATION PREPARATION: source run unverified", flush=True)

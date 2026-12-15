@@ -191,6 +191,28 @@ class LedgerTests(TestCase):
             self.reserve(current,[a,b])
         self.db.rollback()
 
+    def test_partial_crawl_can_reserve_and_finish_mixed_evaluation(self):
+        old = self.host(NOW-timedelta(hours=3),partial=True)
+        host = self.host(partial=True)
+        proc = dict(recovered=False,crawl_evidence_valid=False,member_count_verified=True,
+                    member_scope_verified=True)
+        for rid,_ in (old,host):
+            self.db.execute(update(runs).where(runs.c.run_id==rid).values(
+                crawl_status='PARTIAL',completion_reason='PAGE_LIMIT',metrics={'processing':proc}))
+        self.db.commit()
+        a=self.member(old,'old',ready(NOW-timedelta(hours=3),NOW))
+        b=self.member(host,'fresh',ready())
+        marker,req,rf=self.reserve(host,[a,b])
+        result=self.complete(host,marker,req,rf,NOW+timedelta(seconds=5),
+                             outcome=success(marker['candidate_ids']))
+        self.assertEqual(result['status'],'VALID')
+        self.assertEqual(self.state('old').status,'DECIDED')
+        self.assertEqual(self.state('fresh').status,'DECIDED')
+        row=self.db.execute(select(runs).where(runs.c.run_id==host[0])).mappings().one()
+        self.assertEqual(row['crawl_status'],'PARTIAL')
+        self.assertEqual(row['run_status'],'PARTIAL')
+        self.db.rollback()
+
     def test_valid_decision_all_members_and_real_usage_no_replay(self):
         host=self.host()
         a=self.member(host,'a',ready())

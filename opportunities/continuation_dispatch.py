@@ -223,6 +223,8 @@ def run_shadow(db,context,*,config,transport,sleep=time.sleep):
                     request,None,config,end,end,latency_seconds=0,retry=False)
                 db.commit()
                 return final
+            from tasks.extraction_health import log_summary
+            log_summary(f"CONTINUATION LLM REQUEST: candidates={len(mapping)} attempt={len(marker['attempts'])}")
             started = time.monotonic()
             try:
                 reply = transport(deepcopy(request),marker['model'],config)

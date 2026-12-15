@@ -36,8 +36,11 @@ def sealed_fixture():
     row['scheduled_slot']=row['scheduled_slot'].astimezone(timezone.utc)
     context.scheduled_slot=row['scheduled_slot']
     row['run_status']='PARTIAL'
-    row['processing_status']='PARTIAL'
-    row['metrics']['processing'].update(crawl_evidence_valid=True,member_count_verified=True)
+    row['crawl_status']='PARTIAL'
+    row['completion_reason']='PAGE_LIMIT'
+    row['processing_status']='COMPLETE'
+    row['metrics']['processing'].update(crawl_evidence_valid=False,member_count_verified=True,
+                                         member_scope_verified=True)
     report = row['metrics'].pop('opportunity')
     report.update(version=cohort.VERSION,observation_cutoff=NOW.isoformat(),
                   origins={'mixed00':str(row['run_id'])})
@@ -91,6 +94,13 @@ class LiveGateTests(unittest.TestCase):
             ctx,row,snapshot = sealed_fixture()
             self.assertTrue(live.sealed_result(row,DEST))
             self.assertFalse(live.sealed_result(row,'-99'))
+            proc=row['metrics']['processing']
+            proc['member_scope_verified']=False
+            self.assertFalse(live.sealed_result(row,DEST))
+            proc['member_scope_verified']=True
+            proc['recovered']=True
+            self.assertFalse(live.sealed_result(row,DEST))
+            proc['recovered']=False
             final = row['metrics']['llm_reranking']
             marker = final.pop('delivery_ready')
             self.assertFalse(live.sealed_result(row,DEST))

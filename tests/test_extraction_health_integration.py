@@ -216,6 +216,12 @@ class HealthIntegrationCases:
         add(9, schedule_version="wrong")
         add(10, run_status="PARTIAL", tracking_integrity="INVALID")
         add(11, metrics={"health": dict(health, baseline_sample=dict(baseline_sample, version="old"))})
+        add(12, run_status="PARTIAL", crawl_status="PARTIAL",
+            metrics={"health": health, "processing": {"member_scope_verified": True, "recovered": False}})
+        # Old partial data and unverified scopes must not be retroactively admitted.
+        add(13, run_status="PARTIAL", crawl_status="PARTIAL", metrics={"health": health})
+        add(14, run_status="PARTIAL", crawl_status="PARTIAL",
+            metrics={"health": health, "processing": {"member_scope_verified": False}})
         # Newer ineligible rows must not consume the valid sample limit.
         for i in range(32):
             add(-i-1, metrics={})
@@ -235,8 +241,8 @@ class HealthIntegrationCases:
             add(-100-i, metrics={"health": dict(health, baseline_sample=bad)})
         self.db.commit()
         result = h.load_baseline(self.db, row)
-        self.assertEqual(result["runs"], 5)
-        self.assertEqual(result["denominators"]["price_source"], 200)
+        self.assertEqual(result["runs"], 6)
+        self.assertEqual(result["denominators"]["price_source"], 240)
         self.assertTrue(result["scan_complete"])
         self.db.rollback()
         for i in range(h.BASELINE_SCAN_LIMIT):

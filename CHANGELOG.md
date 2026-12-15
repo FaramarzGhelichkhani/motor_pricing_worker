@@ -1,5 +1,13 @@
 # Changelog
 
+## Separate crawl coverage from opportunity member evidence
+
+- A naturally closed partial crawl (including unresolved HTTP details or an early normal list/pagination end) retains its PARTIAL status and complete failure metrics, but can evaluate its durably registered, individually verified members. No old partial replay or interrupted-owner authorization.
+- Use the same member-scope check in preparation/recovery, the LLM ledger and sealed Bale delivery. Preserve canonical per-member outcome, health, TTL, quota, ownership and commit safeguards.
+- Use actual observed member extraction counts from natural verified SUCCESS/PARTIAL runs for the health baseline, including failed extraction attempts with their correct denominator, even if other members remain pending. Keep incomplete telemetry, schema-suspect samples and unverified ownership out. No new ENV, migration or price/history transaction change (accepted risk).
+- Add per-page and cycle crawl counts (existing, saved, detail failure codes, insert conflicts and schema-suspect stored records), per-batch processor outcomes, verified cycle rejection counts, health severity and opportunity decision summaries. No extra HTTP or reporting query.
+- On an ordinary Recovery failure with confirmed rollback and ownership, prepare only current members. Exclude the old selected scope from same-cycle backlog; do not replay uncertain commits or missing proof. Record Recovery unavailable independently of successful fresh preparation.
+
 ## Live Bale notification wiring (default off)
 
 - Wire sealed mixed-result authorization, verified admin-group delivery, independent daily report and critical alerts through durable Outbox and an opt-in serial maintenance job. Retain all scientific and no-replay guards.

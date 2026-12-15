@@ -61,6 +61,33 @@ class HealthTests(unittest.TestCase):
         r = sample(40).report({str(i): "PROCESSED_OK" for i in range(40)}, base)
         self.assertEqual(r["assessment"]["severity"], "INSUFFICIENT_DATA")
 
+    def test_baseline_uses_actual_extraction_even_when_other_members_pending(self):
+        m = sample(40)
+        outcomes = {str(i): "PROCESSED_OK" for i in range(40)}
+        outcomes["unattempted"] = "PENDING"
+        report = m.report(outcomes, None, natural=True)
+        self.assertTrue(report["baseline_sample"]["eligible"])
+        base = h.build_baseline([report["baseline_sample"]])
+        self.assertEqual(base["runs"],1)
+        self.assertEqual(base["denominators"]["price_source"],40)
+
+    def test_baseline_counts_observed_extraction_failures_without_fake_field_denominator(self):
+        m = sample(40)
+        m.record_extraction("failed", {}, None)
+        outcomes = {str(i): "PROCESSED_OK" for i in range(40)}
+        outcomes["failed"] = outcomes["unattempted"] = "PENDING"
+        report = m.report(outcomes, None, natural=True)
+        self.assertTrue(report["baseline_sample"]["eligible"])
+        base = h.build_baseline([report["baseline_sample"]])
+        self.assertEqual(base["runs"],1)
+        self.assertEqual(base["denominators"]["extraction_errors"],41)
+        self.assertEqual(base["affected"]["extraction_errors"],1)
+        self.assertEqual(base["denominators"]["price_source"],40)
+
+    def test_terminal_summary_stdout_failure_does_not_raise(self):
+        with patch("builtins.print", side_effect=BrokenPipeError):
+            h.log_summary("test")
+
     def test_exact_warning_boundaries(self):
         samples = [sample(30, n).report({str(i): "PROCESSED_OK" for i in range(30)},
                    None, natural=True)["baseline_sample"] for n in (4, 4, 4, 4, 5)]

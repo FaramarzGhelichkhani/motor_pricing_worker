@@ -60,6 +60,23 @@ class PreparationTests(TestCase):
         row['metrics']['health'] = health(severity='CRITICAL')
         self.assertFalse(r.source_valid(row,target,1))
 
+    def test_naturally_closed_partial_source_is_usable_but_old_or_invalid_is_not(self):
+        old = self.source(NOW-timedelta(hours=3),1,partial=True)
+        host = self.source()
+        row, target = self.row(old[0]),self.row(host[0])
+        row.update(crawl_status='PARTIAL')
+        proc = row['metrics']['processing']
+        proc.update(crawl_evidence_valid=False,member_scope_verified=True)
+        self.assertTrue(r.source_valid(row,target,1))
+        self.assertFalse(r.source_valid(row,target,2))
+        self.assertFalse(r.source_valid(dict(row,tracking_integrity='INVALID'),target,1))
+        self.assertFalse(r.source_valid(dict(row,completion_reason='CRAWL_NOT_COMPLETED'),target,1))
+        proc['recovered'] = True
+        self.assertFalse(r.source_valid(row,target,1))
+        proc['recovered'] = False
+        proc.pop('member_scope_verified')
+        self.assertFalse(r.source_valid(row,target,1))
+
     def test_selection_fresh_and_bounded_old_no_legacy_final_or_expired(self):
         old_time = NOW-timedelta(hours=3)
         old = self.source(old_time,5,partial=True)
@@ -188,14 +205,45 @@ class PreparationTests(TestCase):
             db.execute(update(runs).where(runs.c.run_id==host[0]).values(metrics={'synthetic':True}))
             raise RuntimeError('synthetic read failure')
         processor = Mock()
-        with patch.object(r,'selection',side_effect=failed_selection), patch.object(c,'prepare') as prepare:
-            report, excluded = c.prepare_cycle(self.db,context,processor,batch_size=1)
-        self.assertEqual(report,dict(status='BLOCKED',reason='CONTINUATION_PASS_UNAVAILABLE'))
+        stats = {}
+        with patch.object(r,'selection',side_effect=failed_selection), \
+                patch.object(c,'prepare',return_value={'status':'COMPLETE'}) as prepare:
+            report, excluded = c.prepare_cycle(self.db,context,processor,batch_size=1,stats=stats)
+        self.assertEqual(report,dict(status='COMPLETE'))
         self.assertEqual(excluded,set())
         self.assertFalse(self.db.in_transaction())
         processor.assert_not_called()
-        prepare.assert_not_called()
-        self.assertEqual(self.row(host[0])['metrics'],before)
+        prepare.assert_called_once_with(self.db,context,())
+        stored = self.row(host[0])['metrics']
+        marker = stored.pop(r.RECOVERY_FIELD)
+        self.assertEqual(stored,before)
+        self.assertEqual(marker['old_tokens'],[])
+        self.assertEqual(marker['recovery_status'],'UNAVAILABLE')
+        self.assertEqual(stats['recovery_status'],'UNAVAILABLE')
+
+    def test_ordinary_failure_after_confirmed_recovery_marker_keeps_old_excluded(self):
+        from tasks.cycle_tracking import RunContext
+        now = datetime.now(timezone.utc)
+        old = self.source(now-timedelta(hours=3),1,partial=True)
+        self.add(old,'old-pending',now-timedelta(hours=3))
+        host = self.source(now-timedelta(minutes=1))
+        context = RunContext(host[0],host[1],None,'MANUAL')
+        processor = Mock()
+        with patch.object(r,'source_rows',side_effect=RuntimeError('synthetic read failure')), \
+                patch.object(c,'prepare',return_value={'status':'COMPLETE'}) as prepare:
+            report, excluded = c.prepare_cycle(self.db,context,processor,batch_size=1)
+        self.assertEqual(report['status'],'COMPLETE')
+        self.assertEqual(excluded,{'old-pending'})
+        processor.assert_not_called()
+        prepare.assert_called_once_with(self.db,context,())
+        marker = self.row(host[0])['metrics'][r.RECOVERY_FIELD]
+        self.assertEqual(marker['old_tokens'],[])
+        self.assertEqual(marker['abandoned_old_count'],1)
+        self.db.rollback()
+        with patch.object(r,'recover_pending',side_effect=RuntimeError('synthetic read failure')), \
+                patch.object(c,'prepare') as again, self.assertRaises(r.UnsafePass):
+            c.prepare_cycle(self.db,context,processor,batch_size=1)
+        again.assert_not_called()
 
     def test_preparation_failure_preserves_recovery_scope_and_durable_marker(self):
         from tasks.cycle_tracking import RunContext

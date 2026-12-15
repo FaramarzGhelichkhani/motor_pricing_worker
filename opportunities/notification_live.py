@@ -9,7 +9,7 @@ import os
 from types import SimpleNamespace
 
 from sqlalchemy import select, exists
-from core.operational_models import cycle_runs as runs
+from core.operational_models import cycle_runs as runs, verified_member_scope
 from core.crawl_schedule import JOB_NAME
 from .bale import BaleClient
 from .notification_render import TEHRAN, aware
@@ -103,12 +103,8 @@ def sealed_result(row, dest):
         final, report = m['llm_reranking'],m[cohort.FIELD]
         ready = final['delivery_ready']
         tokens = list(final['candidate_ids'].values())
-        return (row['trigger_type']=='SCHEDULED' and row['run_status'] in ('SUCCESS','PARTIAL')
-                and row['finished_at'] is not None and row['crawl_status']=='COMPLETE'
-                and row['tracking_integrity']=='VALID' and row['evaluation_status']=='BLOCKED'
-                and m['processing']['recovered'] is False
-                and m['processing']['crawl_evidence_valid'] is True
-                and m['processing']['member_count_verified'] is True
+        return (row['trigger_type']=='SCHEDULED' and verified_member_scope(row)
+                and row['evaluation_status']=='BLOCKED'
                 and m['continuation_recovery']['status']=='COMPLETE'
                 and report['version']==cohort.VERSION and report['status']=='COMPLETE'
                 and final['continuation_version']==ledger.VERSION and final['status']=='VALID'
