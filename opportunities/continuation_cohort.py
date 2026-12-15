@@ -213,7 +213,7 @@ def compute(db, host, snapshot, now):
                                     cutoff=cutoff, now=now)
         m.begin_read(db)
         try:
-            cells, histories = m.read_prices(db, keys)
+            cells = m.read_prices(db, keys)
         finally:
             db.rollback()
         selected, priced, counts = d.shortlist(allowed, cells)
@@ -222,11 +222,9 @@ def compute(db, host, snapshot, now):
         report['hard_filter_pass_count'] = len(candidates)
         report.update(reference=frozen, counts=counts)
         report['members'].update(priced)
+        report['groups'] = m.read_shortlist_groups(db, selected)
         for rank,c in enumerate(selected,1):
-            group = c['key'][:len(d.GROUP)]
-            gid = d.digest(list(group))
-            report['groups'].setdefault(gid,m.group_context(histories.get(group,[]),c['economics']['cell']['snapshot_date']))
-            c.update(rank=rank,group_id=gid,key=list(c['key']))
+            c.update(rank=rank,group_id=m.shortlist_group_id(c),key=list(c['key']))
         if selected and recovery.enabled('OPPORTUNITY_LOCAL_MARKET_ENABLED'):
             local = m.read_local_market(db, selected, host['run_id'], cutoff,
                                          exclude_tokens=tuple(snapshot.states))

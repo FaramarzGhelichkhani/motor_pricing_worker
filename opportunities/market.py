@@ -6,7 +6,7 @@ from statistics import median
 
 from sqlalchemy import (Boolean, Date, Integer, String, JSON, Float, BigInteger,
                         column, table, select, tuple_, func, text, exists)
-from .detector import GROUP, KEY, MAX_KEYS, OpportunityUnavailable, integer
+from .detector import GROUP, KEY, MAX_KEYS, OpportunityUnavailable, integer, digest
 
 CHUNK = 200
 MAX_PRICE_ROWS = 6000
@@ -59,14 +59,12 @@ def read_prices(db, keys):
     """Read exact published cells, regardless of their publication date.
 
     Duplicate exact cells remain ambiguous; never silently choose one.
-    History is descriptive and scoped to the dates of the matching surfaces.
-    Caller holds one short read-only transaction.
+    Caller holds one short read-only transaction. No group history scan.
     """
-    from sqlalchemy import and_, or_
     keys = sorted(set(keys))
     if len(keys) > MAX_KEYS:
         raise OpportunityUnavailable('MARKET_KEY_BUDGET_EXCEEDED')
-    cells, history = defaultdict(list), defaultdict(list)
+    cells = defaultdict(list)
     remaining = MAX_PRICE_ROWS
     for part in _chunks(keys):
         stmt = select(S, H.c.date.label('snapshot_date'), H.c.algorithm.label('snapshot_algorithm')).select_from(
@@ -75,21 +73,48 @@ def read_prices(db, keys):
         remaining -= len(rows)
         for row in rows:
             cells[tuple(row[k] for k in KEY)].append(row)
-    dates = defaultdict(set)
-    for key, rows in cells.items():
-        for row in rows:
-            if row['snapshot_date'] is not None:
-                dates[key[:len(GROUP)]].add(date.fromisoformat(row['snapshot_date']))
-    remaining = MAX_HISTORY_ROWS
-    for part in _chunks(sorted(dates)):
-        filters = [and_(tuple_(*(H.c[k] for k in GROUP)) == group,
-                       H.c.date >= min(dates[group])-timedelta(days=30),
-                       H.c.date <= max(dates[group])) for group in part]
-        rows = _bounded_rows(db, select(H).where(or_(*filters)), remaining)
-        remaining -= len(rows)
+    return dict(cells)
+
+
+def _group_snapshot(candidate):
+    return tuple(candidate['key'][:len(GROUP)]), candidate['economics']['cell']['snapshot_date']
+
+
+def shortlist_group_id(candidate):
+    group, day = _group_snapshot(candidate)
+    # Cells from different dates must not share the wrong group context.
+    return digest([*group, day])
+
+
+def read_shortlist_groups(db, selected):
+    """Optional history for selected groups/dates only, in a separate read snapshot."""
+    from sqlalchemy import and_, or_
+    contexts = {shortlist_group_id(c): {'status': 'UNAVAILABLE'} for c in selected}
+    if not selected:
+        return contexts
+    try:
+        scopes = {_group_snapshot(c) for c in selected}
+        filters = []
+        for group, day in scopes:
+            if day is not None:
+                day = date.fromisoformat(day)
+                filters.append(and_(tuple_(*(H.c[k] for k in GROUP)) == group,
+                                    H.c.date >= day-timedelta(days=30), H.c.date <= day))
+        if not filters:
+            return contexts
+        begin_read(db)
+        rows = _bounded_rows(db, select(H).where(or_(*filters)), MAX_HISTORY_ROWS)
+        history = defaultdict(list)
         for row in rows:
             history[tuple(row[k] for k in GROUP)].append(row)
-    return dict(cells), dict(history)
+        return {shortlist_group_id(c): group_context(history.get(_group_snapshot(c)[0], []),
+                                                     _group_snapshot(c)[1])
+                for c in selected}
+    except Exception:
+        # Descriptive context never vetoes a usable surface or a shortlist.
+        return contexts
+    finally:
+        db.rollback()
 
 
 def _numeric(value):

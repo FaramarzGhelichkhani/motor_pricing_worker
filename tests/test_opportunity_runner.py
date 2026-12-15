@@ -88,6 +88,15 @@ class OpportunityCases:
         self.assertEqual(run.run_shadow_opportunity(self.db, ctx)['status'], 'BLOCKED')
         self.assertEqual(self.read(ctx)[0]['metrics']['opportunity'], result)
 
+    def test_history_failure_does_not_block_opportunity(self):
+        ctx = self.prepare()
+        with patch.object(m, 'MAX_HISTORY_ROWS', 0):
+            result = run.run_shadow_opportunity(self.db, ctx)
+        self.assertEqual(result['status'], 'COMPLETE', result)
+        self.assertEqual(len(result['shortlist']), 1)
+        self.assertEqual(result['groups'][result['shortlist'][0]['group_id']], {'status': 'UNAVAILABLE'})
+        self.assertEqual(self.read(ctx)[0]['run_status'], 'SUCCESS')
+
     def test_changed_input_after_enrichment_is_not_scored(self):
         ctx = self.prepare()
         self.db.execute(update(ProcessedListing).where(ProcessedListing.token == 'member').values(price=170_000_000))
@@ -243,11 +252,11 @@ class PostgreSQLOpportunityTests(OpportunityCases, unittest.TestCase):
         with Session(self.engine) as writer:
             writer.execute(update(m.S).where(m.S.c.id == 2).values(price_mid=201_000_000))
             writer.commit()
-        cells, _ = m.read_prices(self.db, [KEY])
+        cells = m.read_prices(self.db, [KEY])
         self.assertEqual(cells[KEY][0]['price_mid'], 200_000_000)
         self.db.rollback()
         m.begin_read(self.db)
-        cells, _ = m.read_prices(self.db, [KEY])
+        cells = m.read_prices(self.db, [KEY])
         self.assertEqual(cells[KEY][0]['price_mid'], 201_000_000)
         self.db.rollback()
 

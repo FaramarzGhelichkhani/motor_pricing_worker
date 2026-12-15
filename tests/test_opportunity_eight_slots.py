@@ -46,3 +46,27 @@ class EightSlotTests(TestCase):
             self.assertIn('21:00',new)
             with self.assertRaisesRegex(ValueError,'MIXED_SCHEDULE_DAY'):
                 slot_rows(day,[row(s.SCHEDULE_VERSION,'09:00'),row(s.EIGHT_SCHEDULE_VERSION,'12:00')])
+
+    def test_daily_report_uses_actual_shortlisted_snapshot_dates(self):
+        day = date(2026,12,15)
+        def row(slot, metrics):
+            return dict(trigger_type='SCHEDULED', schedule_version=s.EIGHT_SCHEDULE_VERSION,
+                        operational_day=day, scheduled_slot=expected_slots(day,s.EIGHT_SCHEDULE_VERSION)[slot],
+                        run_status='SUCCESS', finished_at=datetime.now().astimezone(), metrics=metrics)
+        def candidate(value):
+            return dict(economics=dict(cell=dict(snapshot_date=value)))
+        legacy = dict(opportunity=dict(status='COMPLETE', release={'date':'2026-12-15'},
+                      reference={'reference_version':'legacy'}, shortlist=[candidate('2026-12-13')]))
+        mixed = dict(continuation_preparation=dict(status='COMPLETE',
+                     reference={'reference':{'reference_version':'mixed'}},
+                     shortlist=[candidate('2026-12-14'),candidate('2026-12-12'),
+                                candidate('2026-12-14'),candidate(None)]))
+        empty = dict(continuation_preparation=dict(status='COMPLETE',shortlist=[],
+                     enrichment_reference={'reference_version':'empty'}))
+        report = '\n'.join(daily_text(day,[row('03:00',legacy),row('06:00',mixed),
+                                          row('09:00',empty)],[],shadow=True))
+        self.assertIn('03:00: snapshot 2026-12-13 | reference legacy',report)
+        self.assertIn('06:00: snapshot 2026-12-12، 2026-12-14، نامشخص | reference mixed',report)
+        self.assertIn('09:00: snapshot بدون shortlist | reference empty',report)
+        self.assertIn('12:00: snapshot نامشخص | reference نامشخص',report)
+        self.assertNotIn('Release / Reference',report)

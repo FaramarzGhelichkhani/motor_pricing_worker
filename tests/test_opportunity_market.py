@@ -59,47 +59,95 @@ class MarketTests(unittest.TestCase):
         trace = []
         event.listen(self.engine, 'before_cursor_execute', lambda conn, cursor, stmt, *a: trace.append(stmt))
         m.begin_read(self.db)
-        cells, histories = m.read_prices(self.db, [KEY, KEY])
+        cells = m.read_prices(self.db, [KEY, KEY])
         self.db.rollback()
         self.assertEqual(cells[KEY][0]['price_mid'], 200_000_000)
-        context = m.group_context(histories[KEY[:len(d.GROUP)]], DAY.isoformat())
+        self.assertEqual(sum(stmt.lstrip().upper().startswith('SELECT') for stmt in trace), 1)
+        selected, _, _ = d.shortlist([dict(token='a', key=KEY, price=180_000_000, risk_codes=[], input_sha256='a'*64)], cells)
+        context = m.read_shortlist_groups(self.db, selected)[m.shortlist_group_id(selected[0])]
         self.assertIsNone(context['mape'])
         self.assertEqual(context['tested_samples'], 0)
         self.assertEqual(sum(stmt.lstrip().upper().startswith('SELECT') for stmt in trace), 2)
         self.assertFalse(any(stmt.lstrip().upper().startswith(('INSERT', 'UPDATE', 'DELETE')) for stmt in trace))
         wrong = KEY[:5]+(1403,)+KEY[6:]
-        cells, _ = m.read_prices(self.db, [wrong])
+        cells = m.read_prices(self.db, [wrong])
         self.assertEqual(cells.get(wrong, []), [])
         self.db.rollback()
 
     def test_updated_price_and_older_surfaces_are_accepted(self):
         self.db.execute(update(m.S).where(m.S.c.id == 2).values(price_mid=201_000_000))
         self.db.commit()
-        cells, _ = m.read_prices(self.db, [KEY])
+        cells = m.read_prices(self.db, [KEY])
         self.assertEqual(cells[KEY][0]['price_mid'], 201_000_000)
         self.db.rollback()
         # A newer history for another model does not invalidate this published cell.
         self.db.execute(insert(m.H), dict(self.history, id=3, motorcycle_model_id=999,
                                          date=DAY+timedelta(days=7)))
         self.db.commit()
-        cells, history = m.read_prices(self.db, [KEY])
+        cells = m.read_prices(self.db, [KEY])
         self.assertEqual(cells[KEY][0]['snapshot_date'], DAY.isoformat())
         self.assertEqual(cells[KEY][0]['price_mid'], 201_000_000)
-        self.assertEqual(m.group_context(history[KEY[:len(d.GROUP)]], DAY.isoformat())['status'],
+        self.db.rollback()
+        candidate = dict(key=KEY, economics={'cell': cells[KEY][0]})
+        self.assertEqual(m.read_shortlist_groups(self.db, [candidate])[m.shortlist_group_id(candidate)]['status'],
                          'OBSERVATIONAL')
         self.db.rollback()
+
+    def test_history_only_after_shortlist_and_failure_is_optional(self):
+        # 388 groups x 31 history rows would exceed the original 12k cap.
+        # The new query must not load history for the rejected groups at all.
+        history, surfaces, candidates = [], [], []
+        for i in range(1, 389):
+            key = (1000+i,)+KEY[1:]
+            h, s = fixture(key)
+            s.update(id=1000+i, snapshot_id=10000+i*31)
+            surfaces.append(s)
+            for offset in range(31):
+                history.append(dict(h, id=s['snapshot_id']+offset, date=DAY-timedelta(days=offset)))
+            candidates.append(dict(token=str(i), key=key, price=180_000_000 if i == 1 else 200_000_000,
+                                   risk_codes=[], input_sha256='a'*64))
+        self.db.execute(insert(m.H), history)
+        self.db.execute(insert(m.S), surfaces)
+        self.db.commit()
+        m.begin_read(self.db)
+        cells = m.read_prices(self.db, [c['key'] for c in candidates])
+        self.db.rollback()
+        selected, _, _ = d.shortlist(candidates, cells)
+        self.assertEqual([c['token'] for c in selected], ['1'])
+        gid = m.shortlist_group_id(selected[0])
+        with patch.object(m, 'MAX_HISTORY_ROWS', 31):
+            self.assertEqual(m.read_shortlist_groups(self.db, selected)[gid]['status'], 'OBSERVATIONAL')
+        with patch.object(m, 'MAX_HISTORY_ROWS', 30):
+            self.assertEqual(m.read_shortlist_groups(self.db, selected), {gid: {'status': 'UNAVAILABLE'}})
+        self.assertFalse(self.db.in_transaction())
+        with patch.object(m, '_bounded_rows', side_effect=RuntimeError('synthetic history failure')):
+            self.assertEqual(m.read_shortlist_groups(self.db, selected), {gid: {'status': 'UNAVAILABLE'}})
+            self.assertEqual(m.read_shortlist_groups(self.db, []), {})
+        self.assertFalse(self.db.in_transaction())
+        self.assertEqual(selected[0]['economics']['cell']['price_mid'], 200_000_000)
+
+    def test_group_context_distinguishes_snapshot_dates(self):
+        older = DAY-timedelta(days=2)
+        self.db.execute(insert(m.H), dict(self.history, id=3, date=older, price_mid=190_000_000))
+        self.db.commit()
+        a = dict(key=KEY, economics={'cell': {'snapshot_date': DAY.isoformat()}})
+        b = dict(key=KEY, economics={'cell': {'snapshot_date': older.isoformat()}})
+        groups = m.read_shortlist_groups(self.db, [a,b])
+        self.assertEqual(len(groups), 2)
+        self.assertEqual(groups[m.shortlist_group_id(a)]['date'], DAY.isoformat())
+        self.assertEqual(groups[m.shortlist_group_id(b)]['date'], older.isoformat())
 
     def test_duplicates_absent_and_row_cap(self):
         duplicate = dict(self.surface, id=3, is_reliable=False)
         self.db.execute(insert(m.S), duplicate)
         self.db.commit()
-        rows, _ = m.read_prices(self.db, [KEY])
+        rows = m.read_prices(self.db, [KEY])
         self.assertEqual(d.price_decision(180_000_000, rows[KEY])[1], 'AMBIGUOUS_SURFACE')
         with patch.object(m, 'MAX_PRICE_ROWS', 1), self.assertRaisesRegex(d.OpportunityUnavailable, 'ROW_BUDGET'):
             m.read_prices(self.db, [KEY])
         self.db.rollback()
         wrong = KEY[:5]+(1403,)+KEY[6:]
-        cells, _ = m.read_prices(self.db, [wrong])
+        cells = m.read_prices(self.db, [wrong])
         self.assertEqual(d.price_decision(180_000_000, cells.get(wrong, []))[1], 'NO_SURFACE')
 
     def test_local_summary_small_ties_and_no_confirmation(self):

@@ -166,7 +166,7 @@ def _evaluate(db, row, snapshot):
     started = time.perf_counter()
     m.begin_read(db)
     try:
-        cells, histories = m.read_prices(db, [c['key'] for c in candidates])
+        cells = m.read_prices(db, [c['key'] for c in candidates])
         observed_at = datetime.now(timezone.utc).isoformat()
     finally:
         db.rollback()
@@ -179,12 +179,9 @@ def _evaluate(db, row, snapshot):
     report['reason_counts'] = dict(Counter(x.get('reason', x.get('status', 'UNKNOWN')) for x in decisions.values()))
     report['release'] = dict(mode='WORKER_PUBLISHED_SURFACE', price_unit='TOMAN',
                              observed_at=observed_at, requested_keys=len({c['key'] for c in candidates}))
-    report['groups'] = {}
+    report['groups'] = m.read_shortlist_groups(db, selected)
     for c in selected:
-        group = c['key'][:len(d.GROUP)]
-        gid = d.digest(list(group))
-        report['groups'].setdefault(gid, m.group_context(histories.get(group, []), c['economics']['cell']['snapshot_date']))
-        c['group_id'] = gid
+        c['group_id'] = m.shortlist_group_id(c)
         c['key'] = list(c['key'])
     if selected and _enabled('OPPORTUNITY_LOCAL_MARKET_ENABLED'):
         started = time.perf_counter()

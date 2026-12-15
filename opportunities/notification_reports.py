@@ -1,6 +1,6 @@
 """Read existing metrics only. Missing observations are never invented as zero."""
 from collections import Counter
-from datetime import datetime, timedelta, time
+from datetime import date, datetime, timedelta, time
 from core.crawl_schedule import SLOTS, SCHEDULE_VERSION, active_version, slots_for
 from .notification_render import TEHRAN, aware, safe
 from .bale import MAX_TEXT, text_units
@@ -82,8 +82,26 @@ def _report_metrics(row):
     if 'opportunity' not in metrics and isinstance(mixed,dict):
         frozen = mixed.get('reference') or {}
         return dict(metrics,opportunity=dict(mixed,release=frozen.get('release'),
-            reference=frozen.get('reference')))
+            reference=frozen.get('reference') or mixed.get('enrichment_reference')))
     return metrics
+
+
+def _snapshot_dates(opportunity):
+    """Use only the dates actually recorded on shortlisted price cells."""
+    shortlist = lookup(opportunity, 'shortlist')
+    if not isinstance(shortlist, list) or not shortlist:
+        return 'بدون shortlist' if shortlist == [] and opportunity.get('status') == 'COMPLETE' else 'نامشخص'
+    dates, unknown = set(), False
+    for candidate in shortlist:
+        value = lookup(candidate, 'economics', 'cell', 'snapshot_date')
+        try:
+            dates.add(date.fromisoformat(value).isoformat())
+        except (ValueError, TypeError):
+            unknown = True
+    values = sorted(dates)
+    if unknown:
+        values.append('نامشخص')
+    return '، '.join(values)
 
 
 def daily_text(day, rows, outbox_rows, *, shadow):
@@ -170,12 +188,13 @@ def daily_text(day, rows, outbox_rows, *, shadow):
               f'کرال CPU: {total(metrics, "health", "stages", "crawl", "cpu_seconds")}s | پردازش CPU: {total(metrics, "health", "stages", "processing", "cpu_seconds")}s',
               f'Peak RSS فرایند: {number(max(rss)/1048576 if rss else None)} MiB',
               f'پیام‌های SENT/UNKNOWN/FAILED: {messages["SENT"]}/{messages["UNKNOWN"]}/{messages["FAILED"]}',
-              'Release / Reference:']
+              'تاریخ Snapshot قیمت‌های shortlist / Reference:']
     for slot in schedule_slots:
         m = _report_metrics(slots.get(slot, {}))
-        release = lookup(m, 'opportunity', 'release', 'date')
-        ref = lookup(m, 'opportunity', 'reference', 'reference_version')
-        lines.append(f'{slot}: release {safe(release,30)} | reference {safe(ref,40)}')
+        opportunity = lookup(m, 'opportunity')
+        snapshots = _snapshot_dates(opportunity)
+        ref = lookup(opportunity, 'reference', 'reference_version')
+        lines.append(f'{slot}: snapshot {snapshots} | reference {safe(ref,40)}')
     lines.append('داده نامشخص به معنی صفر یا سلامت نیست.')
     # Preserve all sections; split only on line boundary if required.
     parts = []

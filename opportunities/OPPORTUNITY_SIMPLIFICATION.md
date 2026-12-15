@@ -29,8 +29,10 @@ supersedes the manual pin/receipt/age clauses in the earlier phase documents.
   audit re-approval, no same-day requirement, no maximum surface age, no prior
   fingerprints. A still-published older cell is valid. The existing detector
   retains exact-key, ambiguity, reliable/non-factory, sane prices and economic rules.
-- Read group history for descriptive context relative to the matched surface's
-  snapshot date. Missing descriptive history does not veto an otherwise usable cell.
+- Read group history only after final shortlist selection, for the selected
+  groups and matched snapshot dates. A missing, oversized or failed history query
+  leaves descriptive context unavailable without vetoing an otherwise usable cell.
+  The daily report lists recorded shortlist snapshot dates, not a Release pin.
   A real release timestamp is no longer asserted for local-market overlap diagnostics.
 - The observed cell and economics are recorded with the original shortlist. A
   change to the surface during ranking does not block the valid LLM response or

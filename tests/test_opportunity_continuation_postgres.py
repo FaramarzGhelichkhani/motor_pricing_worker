@@ -379,7 +379,7 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
                 except Error:
                     db.rollback()
                     return None
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with patch.object(m, 'MAX_HISTORY_ROWS', 0), ThreadPoolExecutor(max_workers=2) as pool:
             outcomes=list(pool.map(prepare,range(2)))
         reports=[v for v in outcomes if v is not None]
         self.assertEqual(len(reports),1,outcomes)
@@ -387,6 +387,8 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
         self.assertEqual(report['status'],'COMPLETE',report)
         self.assertEqual({c['token'] for c in report['shortlist']},{'old-ready','fresh-ready'})
         self.assertEqual(report['origins']['old-ready'],str(old.run_id))
+        self.assertTrue(report['groups'])
+        self.assertTrue(all(v == {'status':'UNAVAILABLE'} for v in report['groups'].values()))
         barrier=Barrier(2)
         calls=[]
         def rank(_):
