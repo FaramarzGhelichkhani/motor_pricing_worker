@@ -45,7 +45,7 @@ def _row(db, context, lock=False):
 
 
 def _read(db, context, config, *, existing=False):
-    """Rebuild shortlist from same frozen evidence, not from an additional fit."""
+    """Revalidate canonical inputs and use the recorded mathematical shortlist."""
     m.begin_read(db)
     try:
         row = _row(db, context)
@@ -56,31 +56,19 @@ def _read(db, context, config, *, existing=False):
         now = datetime.now(timezone.utc)
         if now - op._stamp(row['started_at']) > timedelta(minutes=180):
             raise llm.RerankUnavailable('RUN_TOO_OLD')
-        bundle, publication_id = en._load_pin(now)
+        bundle, publication_id = en._load_reference(now)
         candidates, decisions, watch_hash, reference = op._candidate_inputs(row, snapshot, bundle, publication_id)
         if watch_hash != report['watchlist_hash'] or reference != report['reference']:
             raise llm.RerankUnavailable('OPPORTUNITY_INPUT_CHANGED')
-        expected = []
-        if candidates:
-            pin = m.parse_release_pin(os.environ['OPPORTUNITY_RELEASE_PIN'], row['operational_day'], op._stamp(row['started_at']), now)
-            if report['release']['pin_hash'] != d.digest(pin):
-                raise llm.RerankUnavailable('RELEASE_CHANGED')
-            cells, histories, pinned = m.read_prices(db, [c['key'] for c in candidates], pin)
-            expected, _, _ = d.shortlist(candidates, cells, pinned)
-            for rank, c in enumerate(expected, 1):
-                group = c['key'][:len(d.GROUP)]
-                gid = d.digest(list(group))
-                if report['groups'][gid] != m.group_context(histories.get(group, []), pin['date']):
-                    raise llm.RerankUnavailable('GROUP_CONTEXT_CHANGED')
-                c.update(rank=rank, group_id=gid, key=list(c['key']))
         observed = report['shortlist']
-        if len(expected) != len(observed) or any(
-                {k: v for k, v in stored.items() if k != 'local_market'} != c
-                for c, stored in zip(expected, observed)):
-            raise llm.RerankUnavailable('SHORTLIST_CHANGED')
+        by_token = {c['token']: c for c in candidates}
+        for stored in observed:
+            candidate = by_token.get(stored['token'])
+            if not op.matches_recorded_candidate(candidate, stored):
+                raise llm.RerankUnavailable('SHORTLIST_CHANGED')
         submitted = observed[:config.max_candidates]
         # Exactly one new market SELECT, on initial preparation only. After
-        # transport revalidate canonical inputs and release; reuse observed market.
+        # transport revalidate canonical inputs; reuse observed market and prices.
         market = (row['metrics'][FIELD]['market_context'] if existing else
                   m.read_comparable_market(db, submitted, row['run_id'], op._stamp(row['started_at']))
                   if submitted and config.max_per_run else {})
@@ -94,10 +82,7 @@ def _read(db, context, config, *, existing=False):
 
 def _fresh_deadlines(row):
     now = datetime.now(timezone.utc)
-    report = row['metrics']['opportunity']
-    if (now - op._stamp(row['started_at']) > timedelta(minutes=180)
-            or now >= m.aware(report['release']['expires_at'])
-            or now - m.aware(report['reference']['cutoff']) > timedelta(minutes=int(os.environ['WORKER_ENRICHMENT_MAX_AGE_MINUTES']))):
+    if now - op._stamp(row['started_at']) > timedelta(minutes=180):
         raise llm.RerankUnavailable('INPUT_DEADLINE_EXPIRED')
 
 

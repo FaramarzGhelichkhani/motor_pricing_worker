@@ -229,12 +229,10 @@ class EnrichmentDBCases:
         data = bundle()
         packed = rc.make_bundle(data['identity_snapshot'], data['copy_price_reference'], data['variant_registry'],
             source_commit=SHA, cutoff=now, created_at=now, year=1405, manifest={'status': 'CANONICAL_UPDATE_VERIFIED'})
-        receipt, _ = rc.publish_bundle(temp.name, packed, receipt_key=KEY)
+        publication, _ = rc.publish_bundle(temp.name, packed)
         self.enterContext(patch.dict(os.environ, {'WORKER_ENRICHMENT_ENABLED': 'true',
-            'WORKER_ENRICHMENT_RECEIPT': json.dumps(receipt), 'WORKER_ENRICHMENT_MAX_AGE_MINUTES': '60',
-            'WORKER_ENRICHMENT_MIN_CUTOFF': now.isoformat(), 'WORKER_ENRICHMENT_SOURCE_COMMIT': SHA,
-            'WORKER_REFERENCE_CACHE_DIR': temp.name, 'WORKER_REFERENCE_RECEIPT_KEY': KEY.hex()}))
-        return receipt
+            'WORKER_REFERENCE_CACHE_DIR': temp.name}))
+        return publication
 
     def populated(self, token, **kw):
         self.outcome(token)
@@ -289,10 +287,9 @@ class EnrichmentDBCases:
         self.assertEqual(en.run_shadow_enrichment(self.db, ctx)['status'], 'BLOCKED')
         self.assertEqual(self.read(ctx)[0]['metrics']['enrichment'], report)
 
-    def test_reference_missing_stale_and_wrong_receipt_are_isolated(self):
+    def test_reference_missing_or_invalid_is_isolated(self):
         self.setup_pin()
-        for i, change in enumerate(({'WORKER_ENRICHMENT_RECEIPT': '{}'},
-                {'WORKER_ENRICHMENT_MAX_AGE_MINUTES': '1'}, {'WORKER_ENRICHMENT_SOURCE_COMMIT': 'b'*40})):
+        for i, change in enumerate(({'WORKER_REFERENCE_CACHE_DIR': ''}, {'WORKER_REFERENCE_CACHE_DIR': 'relative'})):
             ctx = self.new_run((f'member-{i}',))
             self.populated(f'member-{i}')
             self.finish(ctx)

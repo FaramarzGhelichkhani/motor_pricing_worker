@@ -95,6 +95,18 @@ class AtomicRecoveryCases:
                 self.assertEqual(outcome,'PROCESSED_OK')
                 self.assertIsNotNone(recovery.member_health(db,member,src,canonical,outcome))
 
+    def test_processor_exception_escaping_recovery_stops_pass(self):
+        from tasks.cycle_tracking import CompletionUnconfirmed
+        from opportunities import continuation_cohort as cohort
+        processor,old,context = self.fixture()
+        with patch.object(cohort,'prepare') as prepare:
+            with self.assertRaisesRegex(CompletionUnconfirmed,'RECOVERY_PROCESSOR_OUTCOME_UNCONFIRMED'):
+                cohort.prepare_cycle(self.db,context,
+                    lambda *a,**kw: (_ for _ in ()).throw(RuntimeError('synthetic processor failure')),
+                    batch_size=1)
+        prepare.assert_not_called()
+        self.verify_atomic(old,context,False)
+
     def test_crash_after_terminal_commit_preserves_witness(self):
         processor,old,context = self.fixture()
         with self.assertRaises(SystemExit):
@@ -202,8 +214,7 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
             pg._apply_sql(self.engine,script)
 
     def test_actual_migrations_and_constraints(self):
-        flags=dict(WORKER_OPPORTUNITY_PREPARATION_ENABLED='true',
-            WORKER_RUN_TRACKING_ENABLED='true',WORKER_PROCESSING_TRACKING_ENABLED='true',
+        flags=dict(WORKER_RUN_TRACKING_ENABLED='true',WORKER_PROCESSING_TRACKING_ENABLED='true',
             WORKER_FRESH_FIRST_ENABLED='true',DIVAR_HEALTH_MONITORING_ENABLED='true',
             WORKER_ENRICHMENT_ENABLED='true',OPPORTUNITY_ENABLED='true',
             OPPORTUNITY_SHADOW_MODE='true',OPPORTUNITY_LLM_ENABLED='false',
@@ -334,13 +345,12 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
         from zoneinfo import ZoneInfo
         import json
         from tasks import processing_tracking as pt, extraction_health as health
-        from opportunities import continuation_cohort as cohort, continuation_dispatch as dispatch
+        from opportunities import continuation_cohort as cohort, continuation_dispatch as dispatch, market as m
         import test_incremental_enrichment as sci
         import test_worker_processing_tracking as proc
         from test_opportunity_market import create_market_tables, fixture, seed
         from test_opportunity_detector import KEY
         self.enterContext(patch.dict(os.environ,{
-            'WORKER_OPPORTUNITY_PREPARATION_ENABLED':'true',
             'WORKER_ENRICHMENT_ENABLED':'true','OPPORTUNITY_ENABLED':'true',
             'OPPORTUNITY_LLM_ENABLED':'true','OPPORTUNITY_LLM_PROVIDER_APPROVED':'true',
             'OPPORTUNITY_SHADOW_MODE':'true','OPPORTUNITY_SEND_ENABLED':'false',
@@ -350,8 +360,14 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
         create_market_tables(self.engine)
         # Reuse the repository's genuine tracked crawler/finalization fixtures.
         self.outcome=lambda *a,**kw: proc.ProcessingCases.outcome(self,*a,**kw)
-        def natural(token):
-            ctx=proc.ProcessingCases.new_run(self,(token,))
+        def natural(token, *, complete=True):
+            ctx=proc.ProcessingCases.new_run(self,(token,),complete=complete)
+            if not complete:
+                row=proc.ProcessingCases.read(self,ctx)[0]
+                self.db.execute(update(runs).where(runs.c.run_id==ctx.run_id).values(
+                    completion_reason='PAGE_LIMIT',metrics=dict(row['metrics'],
+                    detail_transient_unresolved=2,unaccounted_tokens=2)))
+                self.db.commit()
             sci.EnrichmentDBCases.populated(self,token,real_brand='Honda',title='هوندا کلیک اصل',price=180000000)
             self.db.execute(update(ProcessedListing).where(ProcessedListing.token==token).values(
                 city='تهران',document_status='کامل',flag_swap=0,flag_incomplete_docs=0))
@@ -362,12 +378,14 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
             proc.ProcessingCases.finish(self,ctx,metrics=metrics)
             return ctx
         old=natural('old-ready')
-        host=natural('fresh-ready')
+        host=natural('fresh-ready',complete=False)
         row=proc.ProcessingCases.read(self,host)[0]
-        published=datetime.combine(row['operational_day'],time.min,tzinfo=ZoneInfo('Asia/Tehran'))
-        history,surface,pin=fixture(KEY,row['operational_day'],published,datetime.now(timezone.utc)+timedelta(hours=1))
+        self.assertEqual(row['run_status'],'PARTIAL')
+        self.assertEqual(row['crawl_status'],'PARTIAL')
+        self.assertFalse(row['metrics']['processing']['crawl_evidence_valid'])
+        self.assertTrue(row['metrics']['processing']['member_scope_verified'])
+        history,surface=fixture(KEY,row['operational_day']-timedelta(days=2))
         seed(self.db,history,surface)
-        self.enterContext(patch.dict(os.environ,{'OPPORTUNITY_RELEASE_PIN':json.dumps(pin)}))
         unused=Mock(side_effect=AssertionError('already processed member cannot be reprocessed'))
         old_tokens,_=recovery.recover_pending(self.db,host,unused,batch_size=2,max_batches=1)
         unused.assert_not_called()
@@ -381,7 +399,7 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
                 except Error:
                     db.rollback()
                     return None
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with patch.object(m, 'MAX_HISTORY_ROWS', 0), ThreadPoolExecutor(max_workers=2) as pool:
             outcomes=list(pool.map(prepare,range(2)))
         reports=[v for v in outcomes if v is not None]
         self.assertEqual(len(reports),1,outcomes)
@@ -389,6 +407,8 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
         self.assertEqual(report['status'],'COMPLETE',report)
         self.assertEqual({c['token'] for c in report['shortlist']},{'old-ready','fresh-ready'})
         self.assertEqual(report['origins']['old-ready'],str(old.run_id))
+        self.assertTrue(report['groups'])
+        self.assertTrue(all(v == {'status':'UNAVAILABLE'} for v in report['groups'].values()))
         barrier=Barrier(2)
         calls=[]
         def rank(_):
@@ -399,6 +419,10 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
                     with Session(self.engine) as reader:
                         metrics=reader.execute(select(runs.c.metrics).where(runs.c.run_id==host.run_id)).scalar_one()
                         self.assertEqual(metrics['llm_reranking']['status'],'REQUEST_RESERVED')
+                    # A published price update during transport must not reject the recommendation.
+                    with Session(self.engine) as writer:
+                        writer.execute(update(m.S).where(m.S.c.id==surface['id']).values(price_mid=201000000))
+                        writer.commit()
                     calls.append(model)
                     return llm.Reply('OK',response(request),100,100)
                 barrier.wait(timeout=5)
@@ -409,3 +433,4 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
         self.assertTrue(any(v['status']=='VALID' for v in outcomes),outcomes)
         self.assertEqual(self.state('old-ready').status,'DECIDED')
         self.assertEqual(self.state('fresh-ready').status,'DECIDED')
+        self.assertEqual(report['shortlist'][0]['economics']['cell']['price_mid'],200000000)

@@ -133,6 +133,17 @@ def _verified_candidates(frame, skipped, provenance, extras, evidence, member_he
     return candidates, decisions, watch_hash
 
 
+def matches_recorded_candidate(candidate, stored):
+    """Compare non-market inputs; retain the originally observed economics."""
+    if candidate is None:
+        return False
+    expected = dict(candidate, key=list(candidate['key']))
+    if stored['economics']['extreme_review']:
+        expected['risk_codes'] = candidate['risk_codes'] + ['EXTREME_DISCOUNT_REVIEW']
+    return expected == {k: v for k, v in stored.items()
+                        if k not in ('economics', 'rank', 'group_id', 'local_market')}
+
+
 def _stamp(value):
     # Used only for synthetic SQLite, which drops timezone offsets.
     if value.tzinfo is None:
@@ -142,7 +153,7 @@ def _stamp(value):
 
 def _evaluate(db, row, snapshot):
     now = datetime.now(timezone.utc)
-    bundle, publication_id = en._load_pin(now)
+    bundle, publication_id = en._load_reference(now)
     candidates, decisions, watch_hash, reference = _candidate_inputs(row, snapshot, bundle, publication_id)
     report = _report('COMPLETE')
     report.update(reference=reference, watchlist_hash=watch_hash, members=decisions,
@@ -152,36 +163,29 @@ def _evaluate(db, row, snapshot):
         report['counts'] = {'QUALIFIED': 0, 'SHORTLIST': 0}
         report['reason_counts'] = dict(Counter(x['reason'] for x in decisions.values()))
         return report
-    pin = m.parse_release_pin(os.environ['OPPORTUNITY_RELEASE_PIN'], row['operational_day'], _stamp(row['started_at']), now)
     started = time.perf_counter()
     m.begin_read(db)
     try:
-        cells, histories, pinned = m.read_prices(db, [c['key'] for c in candidates], pin)
+        cells = m.read_prices(db, [c['key'] for c in candidates])
         observed_at = datetime.now(timezone.utc).isoformat()
     finally:
         db.rollback()
     report['price_read_wall_seconds'] = round(time.perf_counter()-started, 6)
-    selected, priced, counts = d.shortlist(candidates, cells, pinned)
+    selected, priced, counts = d.shortlist(candidates, cells)
     for token, value in priced.items():
         decisions[token] = value
     report['members'] = decisions
     report['counts'] = counts
     report['reason_counts'] = dict(Counter(x.get('reason', x.get('status', 'UNKNOWN')) for x in decisions.values()))
-    # An asserted manual pin is a bounded observed-scope match, not global
-    # audit/2PC linkage. No inference of automatic release validity.
-    report['release'] = {k: pin[k] for k in ('release_id', 'audit_run_id', 'writer_run_id', 'audit_sha256', 'date', 'algorithm', 'price_unit', 'published_at', 'expires_at')}
-    report['release'].update(pin_hash=d.digest(pin), mode='MANUAL_SHADOW_SCOPE', automatic_linkage_verified=False,
-                             observed_at=observed_at, unit_provenance='OPERATOR_ASSERTED_TOMAN', requested_keys=len({c['key'] for c in candidates}), pinned_keys=len(pinned))
-    report['groups'] = {}
+    report['release'] = dict(mode='WORKER_PUBLISHED_SURFACE', price_unit='TOMAN',
+                             observed_at=observed_at, requested_keys=len({c['key'] for c in candidates}))
+    report['groups'] = m.read_shortlist_groups(db, selected)
     for c in selected:
-        group = c['key'][:len(d.GROUP)]
-        gid = d.digest(list(group))
-        report['groups'].setdefault(gid, m.group_context(histories.get(group, []), pin['date']))
-        c['group_id'] = gid
+        c['group_id'] = m.shortlist_group_id(c)
         c['key'] = list(c['key'])
     if selected and _enabled('OPPORTUNITY_LOCAL_MARKET_ENABLED'):
         started = time.perf_counter()
-        local = m.read_local_market(db, selected, row['run_id'], _stamp(row['started_at']), pin)
+        local = m.read_local_market(db, selected, row['run_id'], _stamp(row['started_at']))
         report['local_market_wall_seconds'] = round(time.perf_counter()-started, 6)
     else:
         local = {c['token']: {'status': 'UNAVAILABLE', 'reason': 'LOCAL_MARKET_DISABLED', 'strict_confirmation_authorized': False} for c in selected}
@@ -236,8 +240,6 @@ def run_shadow_opportunity(db, context):
                 _compare_snapshots(snapshot, _snapshot(db, current, lock=True))
             except (AssertionError, en.EnrichmentUnavailable, d.OpportunityUnavailable):
                 report = _report('BLOCKED', 'CANONICAL_COHORT_CHANGED')
-            if report.get('release') and datetime.now(timezone.utc) >= m.aware(report['release']['expires_at']):
-                report = _report('BLOCKED', 'RELEASE_PIN_EXPIRED_BEFORE_COMMIT')
         report.update(recorded_at=datetime.now(timezone.utc).isoformat(), wall_seconds=round(time.perf_counter()-start, 6))
         changed = db.execute(update(runs).where(runs.c.run_id == context.run_id, runs.c.attempt_id == context.attempt_id,
             runs.c.run_status == 'SUCCESS', runs.c.evaluation_status == 'BLOCKED').values(

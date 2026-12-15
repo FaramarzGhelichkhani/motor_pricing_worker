@@ -20,6 +20,14 @@ MIN_BASELINE = 150
 MIN_CURRENT = 30
 
 
+def log_summary(message):
+    """Best-effort terminal summary; stdout failure is not a processing failure."""
+    try:
+        print(message, flush=True)
+    except OSError:
+        pass
+
+
 def observe(monitor, method, *args):
     """Monitoring failures never enter canonical retry/processing paths."""
     if monitor is not None:
@@ -91,6 +99,7 @@ class HealthMonitor:
         self.stage_start = {}
         self.optional_errors = Counter()
         self.notification_preview_callback = None
+        self.notification_critical_callback = None
         self.notification_critical_previews = []
 
     def note_optional_error(self, name, exc):
@@ -154,6 +163,13 @@ class HealthMonitor:
             if self.notification_preview_callback is not None:
                 try:
                     self._preview_critical(self.crawl_report()['assessment'])
+                except Exception:
+                    pass
+            # This checkpoint is called only after the crawler rolls back its
+            # failed page transaction. Never dispatch from report()/finalization.
+            if self.notification_critical_callback is not None:
+                try:
+                    self.notification_critical_callback(self.crawl_report()['assessment'])
                 except Exception:
                     pass
 
@@ -258,7 +274,7 @@ class HealthMonitor:
         backlog = self._aggregate(set(self.extraction) - cohort)
         complete = not self.incomplete and collector_complete
         sample = {"version": VERSION, "eligible": bool(natural and complete and evidence_valid and
-                  member["unique_attempted"] == len(cohort) and member["unique_extracted"] == len(cohort)
+                  0 < member["unique_attempted"] <= len(cohort)
                   and not self.bad_pages and not self.detail_bad and not self.crawl["detail_json_errors"]),
                   "member": member}
         evidence = {}
@@ -306,7 +322,7 @@ def build_baseline(samples):
             pairs = [(key, member["unique_affected"][key], _denominator(member, key)) for key in SIGNALS]
             if not all(type(a) is int and type(n) is int and 0 <= a <= n for _, a, n in pairs):
                 continue
-            if member["unique_extracted"] != member["unique_attempted"] or not member["unique_attempted"]:
+            if not 0 <= member["unique_extracted"] <= member["unique_attempted"] or not member["unique_attempted"]:
                 continue
         except (KeyError, TypeError):
             continue
@@ -349,7 +365,9 @@ def load_baseline(db, row):
     samples = db.execute(select(sample.as_json()).where(
         runs.c.run_id != row["run_id"], runs.c.job_name == row["job_name"],
         runs.c.schedule_version == row["schedule_version"], runs.c.trigger_type == "SCHEDULED",
-        runs.c.run_status == "SUCCESS", runs.c.tracking_integrity == "VALID",
+        or_(runs.c.run_status == "SUCCESS",
+            and_(runs.c.run_status == "PARTIAL", flag(("processing", "member_scope_verified"), True))),
+        runs.c.tracking_integrity == "VALID",
         runs.c.finished_at < row["started_at"],
         runs.c.operational_day >= row["operational_day"] - timedelta(days=14),
         health["version"].as_string() == VERSION,

@@ -1,7 +1,7 @@
 """Opt-in mixed-cohort Gemini driver. Shadow only; no Bale transport.
 
 Preparation is not authorization. Rebuild the originally ready scientific
-scope (including non-selected members), verify the frozen release, and compare
+scope (including non-selected members), reuse prepared prices, and compare
 the exact canonical snapshot again under locks before any reservation/result.
 Only this invocation's confirmed commit permits a network dispatch.
 """
@@ -26,12 +26,10 @@ def blocked(reason):
 
 
 def _configuration_allowed():
-    return (recovery.enabled() and recovery.enabled('OPPORTUNITY_ENABLED')
+    return (recovery.enabled()
             and recovery.enabled('WORKER_ENRICHMENT_ENABLED')
             and recovery.enabled('OPPORTUNITY_LLM_ENABLED')
             and recovery.enabled('OPPORTUNITY_LLM_PROVIDER_APPROVED')
-            and recovery.enabled('OPPORTUNITY_SHADOW_MODE','true')
-            and not recovery.enabled('OPPORTUNITY_SEND_ENABLED')
             and not recovery.enabled('OPPORTUNITY_MATH_FALLBACK_ENABLED'))
 
 
@@ -62,7 +60,10 @@ def _prepared(db, context, expected=None):
 
 def _verify_states(snapshot, report, row, expected, now):
     tokens = report['science_tokens']
-    submitted = {c['token'] for c in report['shortlist']}
+    original = {c['token'] for c in report['shortlist']}
+    submitted = original if expected is None else set(expected['candidate_ids'].values())
+    if not submitted.issubset(original):
+        raise Error('PREPARATION_CANDIDATES_CHANGED')
     if (list(snapshot.frame['token']) != tokens or set(snapshot.states) != set(tokens)
             or snapshot.stopped or cohort.input_contract(snapshot.frame) != report['input_contract']
             or not submitted.issubset(tokens)):
@@ -77,8 +78,6 @@ def _verify_states(snapshot, report, row, expected, now):
                 or (reserved and state.evaluation_id != row['run_id'])
                 or (not reserved and state.reason != 'SHORTLISTED')):
             raise Error('PREPARATION_MEMBER_NOT_READY')
-        if t in submitted and expected is None and not state.first_seen_at <= now <= state.expires_at:
-            raise Error('PREPARATION_SHORTLIST_EXPIRED')
 
 
 def _verified(db, context, config, expected=None):
@@ -99,7 +98,7 @@ def _verified(db, context, config, expected=None):
     finally:
         db.rollback()
     _verify_states(snapshot,report,row,expected,now)
-    bundle,publication = en._load_pin(now)
+    bundle,publication = en._load_reference(now)
     _,evidence = cohort.scientific_inputs(snapshot,bundle)
     if cohort.science_hash(snapshot,evidence) != report['science_sha256']:
         raise Error('MIXED_SCIENTIFIC_INPUT_CHANGED')
@@ -116,24 +115,15 @@ def _verified(db, context, config, expected=None):
                    extras={k:en._scalar(v) for k,v in snapshot.extras[t].items()}))
         if proof != report['evidence_hashes'][t]:
             raise Error('PREPARATION_MEMBER_EVIDENCE_CHANGED')
-    keys = [c['key'] for c in allowed]
-    frozen,verified_bundle,pin,cells,histories,pinned = ref.reload_frozen(
-        db,report['reference'],now=now,keys=keys)
-    if frozen['reference'] != dict({k:bundle[k] for k in ref.REF_FIELDS},publication_id=publication):
-        raise Error('FROZEN_REFERENCE_CHANGED')
-    selected,priced,counts = d.shortlist(allowed,cells,pinned)
-    selected = cohort.submission_scope(selected,priced,counts,report['remaining_models'],config)
-    if counts != report['counts'] or any(report['members'].get(t) != v for t,v in priced.items()):
-        raise Error('PREPARATION_PRICE_DECISIONS_CHANGED')
-    groups = {}
-    for rank,c in enumerate(selected,1):
-        group = c['key'][:len(d.GROUP)]
-        gid = d.digest(list(group))
-        groups.setdefault(gid,m.group_context(histories.get(group,[]),pin['date']))
-        c.update(rank=rank,group_id=gid,key=list(c['key']))
-    if (groups != report['groups'] or selected != [
-            {k:v for k,v in c.items() if k != 'local_market'} for c in report['shortlist']]):
-        raise Error('SHORTLIST_CHANGED')
+    frozen = ref.reference_metadata(bundle, publication, evaluation_day=row['operational_day'],
+                                    cutoff=ref.stamp(report['reference']['evaluation_cutoff']), now=now)
+    ref.require_same_frozen(report['reference'], frozen, now)
+    selected = report['shortlist']
+    by_token = {c['token']: c for c in allowed}
+    for stored in selected:
+        candidate = by_token.get(stored['token'])
+        if not op.matches_recorded_candidate(candidate, stored):
+            raise Error('SHORTLIST_CHANGED')
     if expected is None:
         m.begin_read(db)
         try:
@@ -143,20 +133,22 @@ def _verified(db, context, config, expected=None):
             db.rollback()
     else:
         market = expected['market_context']
-    request,mapping = llm.build_request(report,snapshot.frame,snapshot.extras,market,config)
+    # A reservation may contain a strict subset of the original shortlist.
+    # Retry/reply rechecks must reconstruct that exact immutable subset.
+    scoped = report if expected is None else dict(report, shortlist=[
+        c for c in report['shortlist'] if c['token'] in set(expected['candidate_ids'].values())])
+    request,mapping = llm.build_request(scoped,snapshot.frame,snapshot.extras,market,config)
     if expected is not None and (ref.digest(request) != expected['input_sha256']
             or mapping != expected['candidate_ids'] or ref.digest(report) != expected['preparation_sha256']):
         raise Error('EVALUATION_REQUEST_CHANGED')
     bindings = [ledger.Binding(UUID(snapshot.origins[t]),t,snapshot.states[t],
                 report['evidence_hashes'][t]) for t in mapping.values()]
-    return row,report,snapshot,request,mapping,market,bindings,(frozen,verified_bundle,pin,keys)
+    return row,report,snapshot,request,mapping,market,bindings,frozen
 
 
 def _locked(db,context,verified,expected=None):
-    """Lock and compare canonical evidence; re-read prices under the same lock."""
-    from . import market as m
-    row,report,snapshot,_,_,_,_,reference = verified
-    frozen,bundle,pin,keys = reference
+    """Lock and compare canonical evidence; prices stay as observed at preparation."""
+    row,report,snapshot,_,_,_,_,frozen = verified
     current = ledger._host(db,context.run_id,context.attempt_id)
     if current['metrics'] != row['metrics']:
         raise Error('PREPARATION_HOST_CHANGED')
@@ -165,13 +157,7 @@ def _locked(db,context,verified,expected=None):
                     lock=True,exact_tokens=report['science_tokens'])
     cohort.compare_snapshots(snapshot,locked)
     _verify_states(locked,report,row,expected,now)
-    cells,histories,pinned = m.read_prices(db,keys,pin)
-    checked = ref.freeze_metadata(bundle,frozen['reference']['publication_id'],pin,
-        evaluation_day=current['operational_day'],cutoff=ref.stamp(frozen['evaluation_cutoff']),
-        now=now_utc(),max_age_minutes=frozen['max_age_minutes'],keys=keys,
-        cells=cells,histories=histories,pinned=pinned)
-    ref.require_same_frozen(frozen,checked,now_utc())
-    return current,checked
+    return current,frozen
 
 
 def dispatch_deadline(marker, now):
@@ -179,14 +165,14 @@ def dispatch_deadline(marker, now):
     ref.validate_metadata(marker['reference'],now)
     if (now.astimezone(budget.PACIFIC).date() !=
             ref.stamp(marker['attempts'][-1]['requested_at']).astimezone(budget.PACIFIC).date()
-            or any(not ref.stamp(o['first_seen_at']) <= now <= ref.stamp(o['expires_at'])
-                   for o in marker['origins'].values())):
+            or any(ref.stamp(o['first_seen_at']) > now for o in marker['origins'].values())
+            or not any(now <= ref.stamp(o['expires_at']) for o in marker['origins'].values())):
         raise Error('DISPATCH_DEADLINE_EXPIRED')
 
 
 def _preview(db,row,report,final,now):
-    from .notification_shadow import mixed_opportunity_preview
     try:
+        from .notification_shadow import mixed_opportunity_preview
         with db.begin_nested():
             return mixed_opportunity_preview(db,row,report,final,now=now)
     except Exception:
@@ -212,10 +198,29 @@ def run_shadow(db,context,*,config,transport,sleep=time.sleep):
         _,report,_,request,mapping,market,bindings,_ = verified
         ledger.begin_write(db)
         current,frozen = _locked(db,context,verified)
+        reserve_at = now_utc()
+        active = [b for b in bindings if b.state.first_seen_at <= reserve_at <= b.state.expires_at]
+        if not active:
+            db.rollback()
+            return dict(status='SKIPPED_EMPTY',reason='SHORTLIST_EXPIRED',delivery_authorized=False)
+        if len(active) != len(bindings):
+            tokens = {b.token for b in active}
+            scoped = dict(report, shortlist=[c for c in report['shortlist'] if c['token'] in tokens])
+            request,mapping = llm.build_request(scoped,verified[2].frame,verified[2].extras,market,config)
+            bindings = active
         marker = ledger.reserve(db,context.run_id,context.attempt_id,bindings,
-                    request,mapping,frozen,config,now_utc(),extra_attempts=ledger.APPROVED_EXTRA_ATTEMPTS)
+                    request,mapping,frozen,config,reserve_at,extra_attempts=ledger.APPROVED_EXTRA_ATTEMPTS)
         marker.update(preparation_sha256=ref.digest(report),market_context=market,
                       report_evidence=llm.report_evidence(report,verified[2].extras,mapping))
+        # Optional delivery metadata must never prevent Gemini evaluation.
+        if recovery.enabled('OPPORTUNITY_SEND_ENABLED') and not recovery.enabled('OPPORTUNITY_SHADOW_MODE','true'):
+            try:
+                from .notification_live import delivery_intent
+                intent = delivery_intent(context)
+                if intent is not None:
+                    marker['delivery_intent'] = intent
+            except Exception:
+                print('BALE: delivery intent unavailable; evaluation continues',flush=True)
         ledger._save(db,ledger._host(db,context.run_id,context.attempt_id),marker,now_utc())
         db.commit()  # uncertain ACK -> no transport, no automatic replay
         for _ in range(policy.MAX_ATTEMPTS):
@@ -233,6 +238,8 @@ def run_shadow(db,context,*,config,transport,sleep=time.sleep):
                     request,None,config,end,end,latency_seconds=0,retry=False)
                 db.commit()
                 return final
+            from tasks.extraction_health import log_summary
+            log_summary(f"CONTINUATION LLM REQUEST: candidates={len(mapping)} attempt={len(marker['attempts'])}")
             started = time.monotonic()
             try:
                 reply = transport(deepcopy(request),marker['model'],config)
@@ -250,7 +257,7 @@ def run_shadow(db,context,*,config,transport,sleep=time.sleep):
             if retry and target == marker['model']:
                 sleep(policy.retry_delay(reason,n))
             # Do not accept a valid decision or reserve a retry with changed
-            # canonical/reference evidence. Still record completed usage.
+            # canonical/scientific evidence. Still record completed usage.
             checked = None
             try:
                 verified = _verified(db,context,config,expected=marker)
@@ -266,6 +273,15 @@ def run_shadow(db,context,*,config,transport,sleep=time.sleep):
             if final['status'] != 'REQUEST_RESERVED':
                 if final['status'] == 'VALID':
                     final['notification_preview'] = _preview(db,current,report,final,now_utc())
+                    # No queue/network under the scientific transaction. A new
+                    # notification authorization is sealed only on this valid reply.
+                    if checked is not None and final.get('delivery_intent') is not None:
+                        try:
+                            from .notification_live import seal_delivery
+                            seal_delivery(final, context, verified[2])
+                        except Exception:
+                            final.pop('delivery_ready',None)
+                            print('BALE: delivery evidence unavailable', flush=True)
                     ledger._save(db,ledger._host(db,context.run_id,context.attempt_id),final,now_utc())
                 db.commit()
                 return final

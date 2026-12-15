@@ -14,10 +14,10 @@ from core.operational_models import cycle_runs as runs, cycle_members as members
 from . import continuation_recovery as recovery, continuation_ledger as ledger
 from .continuation_members import M, read_state, advance, _stamp
 from .continuation_state import OPEN, ContinuationUnavailable as Error
-from .continuation_reference import digest, stamp, validate_metadata, load_current, REF_FIELDS
+from .continuation_reference import digest, stamp, validate_metadata, reference_metadata, REF_FIELDS
 
 FIELD = 'continuation_preparation'
-VERSION = 'mixed-cohort-preparation-v1'
+VERSION = 'mixed-cohort-preparation-v2'
 CRITICAL_SIGNALS = {'price_source', 'brand_model_raw', 'production_year', 'title', 'extraction_errors'}
 
 
@@ -173,7 +173,7 @@ def compute(db, host, snapshot, now):
         return report
     cutoff = _stamp(db, host['started_at'])
     try:
-        bundle, publication = en._load_pin(now)
+        bundle, publication = en._load_reference(now)
         if stamp(bundle['created_at']) > cutoff:
             raise Error('REFERENCE_CREATED_AFTER_CUTOFF')
         _, evidence = scientific_inputs(snapshot, bundle)
@@ -184,7 +184,6 @@ def compute(db, host, snapshot, now):
         report['members'].update(decisions)
         report['watchlist_hash'] = watch_hash
         report['enrichment_reference'] = dict({k:bundle[k] for k in REF_FIELDS}, publication_id=publication)
-        report['reference_max_age_minutes'] = int(os.environ['WORKER_ENRICHMENT_MAX_AGE_MINUTES'])
         config = llm.Config.from_env()
         allowed = []
         for c in candidates:
@@ -210,23 +209,24 @@ def compute(db, host, snapshot, now):
         if not allowed:
             return report
         keys = [c['key'] for c in allowed]
-        frozen, verified_bundle, pin, cells, histories, pinned = load_current(db,
-            evaluation_day=host['operational_day'], cutoff=cutoff, now=now, keys=keys)
-        if frozen['reference'] != dict({k:bundle[k] for k in REF_FIELDS}, publication_id=publication):
-            raise Error('REFERENCE_CHANGED_DURING_EVALUATION')
-        selected, priced, counts = d.shortlist(allowed, cells, pinned)
+        frozen = reference_metadata(bundle, publication, evaluation_day=host['operational_day'],
+                                    cutoff=cutoff, now=now)
+        m.begin_read(db)
+        try:
+            cells = m.read_prices(db, keys)
+        finally:
+            db.rollback()
+        selected, priced, counts = d.shortlist(allowed, cells)
         selected = submission_scope(selected,priced,counts,report['remaining_models'],config)
         report['max_candidates'] = config.max_candidates
         report['hard_filter_pass_count'] = len(candidates)
         report.update(reference=frozen, counts=counts)
         report['members'].update(priced)
+        report['groups'] = m.read_shortlist_groups(db, selected)
         for rank,c in enumerate(selected,1):
-            group = c['key'][:len(d.GROUP)]
-            gid = d.digest(list(group))
-            report['groups'].setdefault(gid,m.group_context(histories.get(group,[]),pin['date']))
-            c.update(rank=rank,group_id=gid,key=list(c['key']))
+            c.update(rank=rank,group_id=m.shortlist_group_id(c),key=list(c['key']))
         if selected and recovery.enabled('OPPORTUNITY_LOCAL_MARKET_ENABLED'):
-            local = m.read_local_market(db, selected, host['run_id'], cutoff, pin,
+            local = m.read_local_market(db, selected, host['run_id'], cutoff,
                                          exclude_tokens=tuple(snapshot.states))
         else:
             local = {c['token']:{'status':'UNAVAILABLE','reason':'LOCAL_MARKET_DISABLED',
@@ -283,40 +283,53 @@ def prepare(db, context, old_tokens, *, now=None):
     from . import market as m
     now = now or datetime.now(timezone.utc)
     ledger.begin_write(db)
-    host = ledger._host(db,context.run_id,context.attempt_id)
+    host = recovery.pass_host(db,context)
     marker = host['metrics'].get(recovery.RECOVERY_FIELD)
     if (not isinstance(marker,dict) or marker.get('status') != 'STARTED'
             or marker.get('old_tokens') != list(old_tokens) or marker.get('attempt_id') != str(context.attempt_id)
             or FIELD in host['metrics'] or 'llm_reranking' in host['metrics'] or 'opportunity' in host['metrics']):
-        db.rollback()
-        raise Error('PREPARATION_ALREADY_RECORDED')
-    db.rollback()
+        recovery.rollback_pass(db)
+        raise recovery.UnsafePass('PREPARATION_ALREADY_RECORDED')
+    recovery.rollback_pass(db)
     m.begin_read(db)
     try:
         snapshot = load_snapshot(db,host,old_tokens,now)
     finally:
-        db.rollback()
+        recovery.rollback_pass(db)
     report = compute(db,host,snapshot,now)
     if set(report['members']) != set(snapshot.states):
         raise Error('MIXED_DECISION_COVERAGE_INVALID')
     ledger.begin_write(db)
-    current = ledger._host(db,context.run_id,context.attempt_id)
+    current = recovery.pass_host(db,context)
     if current['metrics'] != host['metrics']:
-        raise Error('PREPARATION_HOST_CHANGED')
-    compare_snapshots(snapshot,load_snapshot(db,current,old_tokens,now,lock=True))
+        raise recovery.UnsafePass('PREPARATION_HOST_CHANGED')
+    locked = load_snapshot(db,current,old_tokens,now,lock=True)
+    try:
+        compare_snapshots(snapshot,locked)
+    except (Error, AssertionError) as exc:
+        raise recovery.UnsafePass('PREPARATION_COHORT_CHANGED') from exc
     finish = datetime.now(timezone.utc)
     if report['reference'] is not None:
         validate_metadata(report['reference'],finish)
-    if report.get('enrichment_reference') is not None and (
-            finish-stamp(report['enrichment_reference']['cutoff']) > timedelta(minutes=report['reference_max_age_minutes'])):
-        raise Error('REFERENCE_EXPIRED_BEFORE_PREPARATION_COMMIT')
-    if any(finish > snapshot.states[c['token']].expires_at for c in report['shortlist']):
-        raise Error('PREPARATION_SHORTLIST_EXPIRED')
+    # Expiry affects that member only; do not promote lower-ranked candidates.
+    expired = {c['token'] for c in report['shortlist']
+               if finish > snapshot.states[c['token']].expires_at}
+    if expired:
+        report['shortlist'] = [c for c in report['shortlist'] if c['token'] not in expired]
+        for rank, candidate in enumerate(report['shortlist'], 1):
+            candidate['rank'] = rank
+        for token in expired:
+            report['members'][token] = {'reason':'REVIEW_EXPIRED'}
+        report['counts']['SHORTLIST'] = len(report['shortlist'])
     ready = set(snapshot.frame['token'])
     final = {}
     for t,state in snapshot.states.items():
-        final[t] = _advance_member(db,snapshot.origins[t],t,state,report['members'][t],finish,
-                                    t in ready,report['status'])
+        try:
+            final[t] = _advance_member(db,snapshot.origins[t],t,state,report['members'][t],finish,
+                                        t in ready,report['status'])
+        except Error as exc:
+            # CAS/transition failure is not an ordinary price/reference read error.
+            raise recovery.UnsafePass('PREPARATION_MEMBER_CHANGED') from exc
     report.update(recorded_at=finish.isoformat(),member_revisions={t:s.revision for t,s in final.items()},
         state_counts=dict(Counter(s.status for s in final.values())),cohort_count=len(final),
         scientific_input_count=len(snapshot.frame),observation_cutoff=now.isoformat())
@@ -327,18 +340,63 @@ def prepare(db, context, old_tokens, *, now=None):
         metrics=dict(current['metrics'],**{FIELD:report, recovery.RECOVERY_FIELD:dict(marker,status='COMPLETE')}),
         updated_at=finish))
     if changed.rowcount != 1:
-        raise Error('PREPARATION_HOST_CHANGED')
-    db.commit()
+        raise recovery.UnsafePass('PREPARATION_HOST_CHANGED')
+    recovery.commit_pass(db, 'PREPARATION_COMMIT_UNCONFIRMED')
     return report
 
 
-def prepare_cycle(db, context, processor, *, batch_size, pause=None):
-    """Same child, between fresh processing and the ordinary backlog pass."""
+def prepare_cycle(db, context, processor, *, batch_size, pause=None, stats=None):
+    """Isolate ordinary opportunity failures after confirmed canonical finalization."""
+    from tasks.cycle_tracking import TrackingAbort, RollbackUnconfirmed
+    from tasks.processing_selection import verify_backlog_owner
+    backlog_exclude = set()
+    if stats is not None:
+        stats['recovery_status'] = 'STARTED'
+    progress = {}
     try:
-        old, attempted = recovery.recover_pending(db,context,processor,batch_size=batch_size,
-                            max_batches=recovery.batch_limit(),pause=pause)
+        try:
+            old, attempted = recovery.recover_pending(db,context,processor,batch_size=batch_size,
+                                max_batches=recovery.batch_limit(),pause=pause,
+                                backlog_exclude=backlog_exclude, stats=stats, progress=progress)
+        except (TrackingAbort, recovery.UnsafePass):
+            raise
+        except Exception:
+            recovery.rollback_pass(db)
+            verify_backlog_owner(db,context)
+            if stats is not None:
+                stats['recovery_status'] = 'UNAVAILABLE'
+            recovery.start_fresh_only(db,context,progress.get('marker'))
+            old = ()
+            from tasks.extraction_health import log_summary
+            log_summary('RECOVERY: unavailable; preparing current members only')
+        else:
+            if stats is not None:
+                stats['recovery_status'] = 'COMPLETE'
+            backlog_exclude.update(old)
+            backlog_exclude.update(attempted)
         report = prepare(db,context,old)
-        return report, set(old)|attempted
+        return report, backlog_exclude
+    except RollbackUnconfirmed:
+        # The rollback helper already attempted to invalidate the session.
+        # Never retry cleanup or authorize fresh preparation/backlog.
+        raise
+    except (TrackingAbort, recovery.UnsafePass):
+        recovery.rollback_pass(db)
+        raise  # uncertain commit, ownership, replay or proof: stop the child
     except Exception:
-        db.rollback()
-        raise  # no second attempt or fallback legacy dispatch on unknown commit
+        # All potentially ambiguous Recovery/Preparation commits and escaping
+        # processor errors are fenced above. Roll back remaining work, then
+        # positively verify the canonical owner before permitting generic backlog.
+        recovery.rollback_pass(db)
+        verify_backlog_owner(db,context)
+        # Recheck the full terminal/health-independent host contract too.
+        # An invalid source must not gain permission to drain generic backlog.
+        try:
+            ledger.begin_write(db)
+            recovery.pass_host(db,context)
+        finally:
+            recovery.rollback_pass(db)
+        if stats is not None and stats.get('recovery_status') != 'COMPLETE':
+            stats['recovery_status'] = 'UNAVAILABLE'
+        print('CONTINUATION: pass unavailable; canonical outcome unchanged; backlog may continue', flush=True)
+        return dict(status='BLOCKED',reason='CONTINUATION_PASS_UNAVAILABLE'), backlog_exclude

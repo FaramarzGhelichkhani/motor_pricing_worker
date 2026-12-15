@@ -87,6 +87,8 @@ class ProcessingCases:
                          "DELETE FROM RAW_LISTINGS", "DELETE FROM PROCESSED_LISTINGS"))
                          for s in statements))
         self.assertEqual(run["metrics"]["processing"]["member_finalized"], 4)
+        self.assertEqual(run["metrics"]["processing"]["local_rejection_reasons"],
+                         {"INVALID_PRICE_RANGE": 1})
 
     def test_pending_and_failed_member_are_not_success_even_if_processor_counts_progress(self):
         ctx = self.new_run(("pending", "failed", "ok"))
@@ -131,6 +133,7 @@ class ProcessingCases:
         run, _ = self.read(ctx)
         self.assertEqual(run["run_status"], "PARTIAL")
         self.assertFalse(run["metrics"]["processing"]["crawl_evidence_valid"])
+        self.assertFalse(run["metrics"]["processing"]["member_scope_verified"])
         self.assertEqual(run["processing_status"], "UNVERIFIED")
         self.assertEqual(run["error_code"], "MEMBER_COUNT_UNVERIFIED")
 
@@ -163,13 +166,22 @@ class ProcessingCases:
             self.assertEqual(run["run_status"], "PARTIAL")
 
     def test_partial_crawl_cannot_promote_even_with_all_members_final(self):
+        from core.operational_models import verified_member_scope
+        from tasks.extraction_health import HealthMonitor
         ctx = self.new_run(("x",), complete=False)
         self.outcome("x")
-        self.finish(ctx)
+        metrics = pt.ProcessingMetrics()
+        metrics.health_monitor = HealthMonitor()
+        metrics.health_monitor.record_extraction("x", {"missing": []}, {"publish_date": "1405-06-01"})
+        self.finish(ctx, metrics=metrics)
         run, _ = self.read(ctx)
         self.assertEqual(run["run_status"], "PARTIAL")
         self.assertEqual(run["processing_status"], "COMPLETE")
         self.assertEqual(run["evaluation_status"], "BLOCKED")
+        self.assertFalse(run["metrics"]["processing"]["crawl_evidence_valid"])
+        self.assertTrue(run["metrics"]["processing"]["member_scope_verified"])
+        self.assertTrue(run["metrics"]["health"]["cohort_evidence_valid"])
+        self.assertTrue(verified_member_scope(run))
 
     def test_empty_verified_cohort_is_success(self):
         ctx = self.new_run()
@@ -405,7 +417,7 @@ class ProcessingCases:
         result = SimpleNamespace(**fields)
         metrics = pt.ProcessingMetrics()
         with patch.object(processor, "ai_client") as ai, patch.object(processor, "engine") as rules, patch.object(
-                processor, "normalize_ai_output", return_value=("Yamaha", "Aerox 155")):
+                processor, "normalize_ai_output", return_value=("Yamaha", "Aerox 155")), patch("builtins.print") as log:
             rules.rule_engine_guess.return_value = ("Yamaha", "Aerox 155")
             ai.analyze_batch.return_value = None
             self.assertEqual(processor.run_processing_cycle(self.db, metrics=metrics), 1)
@@ -414,6 +426,11 @@ class ProcessingCases:
             self.assertIs(type(returned), int)
             self.assertEqual(returned, 1)
             self.assertEqual(ai.analyze_batch.call_count, 2)
+        output = " ".join(str(call) for call in log.call_args_list)
+        self.assertIn("AI_missing=1", output)
+        self.assertIn("AI_unmatched_or_duplicate=1", output)
+        self.assertIn("'PROCESSED_OK': 1", output)
+        self.assertIn("'INVALID_PRICE_RANGE': 1", output)
         self.finish(ctx, metrics=metrics)
         run, outcomes = self.read(ctx)
         self.assertEqual(outcomes, {"local": "LOCAL_REJECTED", "good": "PROCESSED_OK"})

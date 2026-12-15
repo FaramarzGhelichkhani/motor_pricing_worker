@@ -200,18 +200,12 @@ def enrich_listings(listings, bundle):
     return labeled, evidence
 
 
-def _load_pin(now):
+def _load_reference(now):
     from tasks.reference_cache import load_bundle
     from tasks.update_processed_listings import CURRENT_JALALI_YEAR
-    # All pin parameters explicit. No directory discovery or latest fallback.
-    receipt = json.loads(os.environ['WORKER_ENRICHMENT_RECEIPT'])
-    max_age = timedelta(minutes=int(os.environ['WORKER_ENRICHMENT_MAX_AGE_MINUTES']))
-    min_cutoff = datetime.fromisoformat(os.environ['WORKER_ENRICHMENT_MIN_CUTOFF'])
-    bundle = load_bundle(os.environ['WORKER_REFERENCE_CACHE_DIR'], receipt,
-                         receipt_key=bytes.fromhex(os.environ['WORKER_REFERENCE_RECEIPT_KEY']),
-                         expected_source_commit=os.environ['WORKER_ENRICHMENT_SOURCE_COMMIT'],
-                         expected_year=CURRENT_JALALI_YEAR, min_cutoff=min_cutoff, max_age=max_age, now=now)
-    return bundle, receipt['publication_id']
+    bundle = load_bundle(os.environ['WORKER_REFERENCE_CACHE_DIR'],
+                         expected_year=CURRENT_JALALI_YEAR, now=now)
+    return bundle, bundle['reference_version']
 
 
 def _read_canonical_frame(db, membership_filters, cutoff):
@@ -333,8 +327,8 @@ def run_shadow_enrichment(db, context):
             return _report('BLOCKED', 'RUN_EVIDENCE_UNAVAILABLE_OR_ALREADY_RECORDED')
         try:
             now = datetime.now(timezone.utc)
-            bundle, publication_id = _load_pin(now)
-            # Pin must predate Run start, not be a later cache discovered after processing.
+            bundle, publication_id = _load_reference(now)
+            # Reference must predate the run; same scheduler publishes first.
             if datetime.fromisoformat(bundle['created_at']) > _stored_slot(db, row['started_at']):
                 raise EnrichmentUnavailable('REFERENCE_POSTDATES_RUN')
         except Exception:

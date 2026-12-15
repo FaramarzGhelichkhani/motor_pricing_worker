@@ -2,7 +2,7 @@
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 import os
 import pandas as pd
@@ -58,6 +58,23 @@ class PreparationTests(TestCase):
         self.assertFalse(r.source_valid(dict(row,tracking_integrity='INVALID'),target,1))
         self.assertFalse(r.source_valid(dict(row,trigger_type='SCHEDULED'),target,1))
         row['metrics']['health'] = health(severity='CRITICAL')
+        self.assertFalse(r.source_valid(row,target,1))
+
+    def test_naturally_closed_partial_source_is_usable_but_old_or_invalid_is_not(self):
+        old = self.source(NOW-timedelta(hours=3),1,partial=True)
+        host = self.source()
+        row, target = self.row(old[0]),self.row(host[0])
+        row.update(crawl_status='PARTIAL')
+        proc = row['metrics']['processing']
+        proc.update(crawl_evidence_valid=False,member_scope_verified=True)
+        self.assertTrue(r.source_valid(row,target,1))
+        self.assertFalse(r.source_valid(row,target,2))
+        self.assertFalse(r.source_valid(dict(row,tracking_integrity='INVALID'),target,1))
+        self.assertFalse(r.source_valid(dict(row,completion_reason='CRAWL_NOT_COMPLETED'),target,1))
+        proc['recovered'] = True
+        self.assertFalse(r.source_valid(row,target,1))
+        proc['recovered'] = False
+        proc.pop('member_scope_verified')
         self.assertFalse(r.source_valid(row,target,1))
 
     def test_selection_fresh_and_bounded_old_no_legacy_final_or_expired(self):
@@ -153,3 +170,181 @@ class PreparationTests(TestCase):
         for bad in ('-1','1001','no'):
             with patch.dict(os.environ,{'WORKER_RECOVERY_MAX_BATCHES':bad}),self.assertRaises(Error):
                 r.batch_limit()
+
+    def test_single_flag_preflight_keeps_existing_prerequisites(self):
+        flags = dict(OPPORTUNITY_ENABLED='true', WORKER_RUN_TRACKING_ENABLED='true',
+                     WORKER_PROCESSING_TRACKING_ENABLED='true', WORKER_FRESH_FIRST_ENABLED='true',
+                     DIVAR_HEALTH_MONITORING_ENABLED='true', WORKER_ENRICHMENT_ENABLED='true')
+        with patch.dict(os.environ, flags, clear=True):
+            self.assertTrue(r.enabled())
+            r.preflight(self.db)
+            self.assertFalse(self.db.in_transaction())
+            with patch.dict(os.environ, {'WORKER_OPPORTUNITY_PREPARATION_ENABLED':'false'}):
+                r.preflight(self.db)
+            with patch.dict(os.environ, {'OPPORTUNITY_ENABLED':'false',
+                                         'WORKER_OPPORTUNITY_PREPARATION_ENABLED':'true'}):
+                self.assertFalse(r.enabled())
+                with self.assertRaises(Error):
+                    r.preflight(self.db)
+            for key in ('WORKER_RUN_TRACKING_ENABLED', 'WORKER_PROCESSING_TRACKING_ENABLED',
+                        'WORKER_FRESH_FIRST_ENABLED', 'DIVAR_HEALTH_MONITORING_ENABLED',
+                        'WORKER_ENRICHMENT_ENABLED'):
+                with self.subTest(key=key), patch.dict(os.environ,{key:'false'}), self.assertRaises(Error):
+                    r.preflight(self.db)
+            with patch.dict(os.environ, {'OPPORTUNITY_LLM_ENABLED':'true'}), self.assertRaises(Error):
+                r.preflight(self.db)
+
+    def test_ordinary_recovery_query_failure_rolls_back_and_allows_backlog(self):
+        from tasks.cycle_tracking import RunContext
+        host = self.source(datetime.now(timezone.utc)-timedelta(minutes=1))
+        context = RunContext(host[0],host[1],None,'MANUAL')
+        before = self.row(host[0])['metrics']
+        self.db.rollback()
+        # Error after selection/expiry work has entered its write transaction.
+        def failed_selection(db, row, now, **kwargs):
+            db.execute(update(runs).where(runs.c.run_id==host[0]).values(metrics={'synthetic':True}))
+            raise RuntimeError('synthetic read failure')
+        processor = Mock()
+        stats = {}
+        with patch.object(r,'selection',side_effect=failed_selection), \
+                patch.object(c,'prepare',return_value={'status':'COMPLETE'}) as prepare:
+            report, excluded = c.prepare_cycle(self.db,context,processor,batch_size=1,stats=stats)
+        self.assertEqual(report,dict(status='COMPLETE'))
+        self.assertEqual(excluded,set())
+        self.assertFalse(self.db.in_transaction())
+        processor.assert_not_called()
+        prepare.assert_called_once_with(self.db,context,())
+        stored = self.row(host[0])['metrics']
+        marker = stored.pop(r.RECOVERY_FIELD)
+        self.assertEqual(stored,before)
+        self.assertEqual(marker['old_tokens'],[])
+        self.assertEqual(marker['recovery_status'],'UNAVAILABLE')
+        self.assertEqual(stats['recovery_status'],'UNAVAILABLE')
+
+    def test_ordinary_failure_after_confirmed_recovery_marker_keeps_old_excluded(self):
+        from tasks.cycle_tracking import RunContext
+        now = datetime.now(timezone.utc)
+        old = self.source(now-timedelta(hours=3),1,partial=True)
+        self.add(old,'old-pending',now-timedelta(hours=3))
+        host = self.source(now-timedelta(minutes=1))
+        context = RunContext(host[0],host[1],None,'MANUAL')
+        processor = Mock()
+        with patch.object(r,'source_rows',side_effect=RuntimeError('synthetic read failure')), \
+                patch.object(c,'prepare',return_value={'status':'COMPLETE'}) as prepare:
+            report, excluded = c.prepare_cycle(self.db,context,processor,batch_size=1)
+        self.assertEqual(report['status'],'COMPLETE')
+        self.assertEqual(excluded,{'old-pending'})
+        processor.assert_not_called()
+        prepare.assert_called_once_with(self.db,context,())
+        marker = self.row(host[0])['metrics'][r.RECOVERY_FIELD]
+        self.assertEqual(marker['old_tokens'],[])
+        self.assertEqual(marker['abandoned_old_count'],1)
+        self.db.rollback()
+        with patch.object(r,'recover_pending',side_effect=RuntimeError('synthetic read failure')), \
+                patch.object(c,'prepare') as again, self.assertRaises(r.UnsafePass):
+            c.prepare_cycle(self.db,context,processor,batch_size=1)
+        again.assert_not_called()
+
+    def test_preparation_failure_preserves_recovery_scope_and_durable_marker(self):
+        from tasks.cycle_tracking import RunContext
+        now = datetime.now(timezone.utc)
+        old = self.source(now-timedelta(hours=3),1,partial=True)
+        host = self.source(now-timedelta(minutes=1))
+        # Already processed member: selection must still be excluded from backlog.
+        self.add(old,'old-ready',now-timedelta(hours=3),outcome='PROCESSED_OK')
+        context = RunContext(host[0],host[1],None,'MANUAL')
+        processor = Mock()
+        with patch.object(c,'prepare',side_effect=RuntimeError('synthetic preparation failure')):
+            report, excluded = c.prepare_cycle(self.db,context,processor,batch_size=1)
+        self.assertEqual(report['status'],'BLOCKED')
+        self.assertEqual(excluded,{'old-ready'})
+        self.assertFalse(self.db.in_transaction())
+        processor.assert_not_called()
+        metrics = self.row(host[0])['metrics']
+        self.assertEqual(metrics[r.RECOVERY_FIELD]['status'],'STARTED')
+        self.assertNotIn(c.FIELD,metrics)
+        self.db.rollback()
+        with self.assertRaises(r.UnsafePass):
+            c.prepare_cycle(self.db,context,processor,batch_size=1)
+        processor.assert_not_called()
+
+    def test_unknown_recovery_start_commit_stops_pass(self):
+        from tasks.cycle_tracking import RunContext, CompletionUnconfirmed
+        host = self.source(datetime.now(timezone.utc)-timedelta(minutes=1))
+        context = RunContext(host[0],host[1],None,'MANUAL')
+        commit = self.db.commit
+        def lose_ack():
+            commit()
+            raise OSError('synthetic lost acknowledgement')
+        processor = Mock()
+        with patch.object(self.db,'commit',side_effect=lose_ack), patch.object(c,'prepare') as prepare:
+            with self.assertRaisesRegex(CompletionUnconfirmed,'RECOVERY_START_COMMIT_UNCONFIRMED'):
+                c.prepare_cycle(self.db,context,processor,batch_size=1)
+        self.assertEqual(self.row(host[0])['metrics'][r.RECOVERY_FIELD]['status'],'STARTED')
+        processor.assert_not_called()
+        prepare.assert_not_called()
+
+    def test_unknown_preparation_commit_and_lost_owner_never_allow_backlog(self):
+        from tasks.cycle_tracking import RunContext, CompletionUnconfirmed, OwnershipLost
+        context = RunContext(uuid4(),uuid4(),None,'MANUAL')
+        processor = Mock()
+        with patch.object(r,'recover_pending',return_value=((),set())):
+            for exc in (CompletionUnconfirmed('PREPARATION_COMMIT_UNCONFIRMED'),
+                        OwnershipLost('BACKLOG_OWNER_LOST'),r.UnsafePass('RECOVERY_ATOMIC_PROOF_MISSING')):
+                with self.subTest(exc=type(exc)), patch.object(c,'prepare',side_effect=exc), self.assertRaises(type(exc)):
+                    c.prepare_cycle(self.db,context,processor,batch_size=1)
+        # Even ordinary failure cannot continue if the original owner is no longer verified.
+        with patch.object(r,'recover_pending',side_effect=RuntimeError('synthetic read error')):
+            with self.assertRaises(OwnershipLost):
+                c.prepare_cycle(self.db,context,processor,batch_size=1)
+        processor.assert_not_called()
+
+    def test_failed_rollback_never_allows_backlog(self):
+        from tasks.cycle_tracking import RunContext, TrackingAbort
+        context = RunContext(uuid4(),uuid4(),None,'MANUAL')
+        with patch.object(r,'recover_pending',side_effect=RuntimeError('synthetic query error')), \
+                patch.object(self.db,'rollback',side_effect=OSError('synthetic rollback error')), \
+                patch.object(self.db,'invalidate') as invalidate:
+            with self.assertRaisesRegex(TrackingAbort,'CONTINUATION_ROLLBACK_UNCONFIRMED'):
+                c.prepare_cycle(self.db,context,Mock(),batch_size=1)
+        invalidate.assert_called_once()
+
+    def test_real_preparation_commit_ack_loss_stops_without_replay(self):
+        from tasks.cycle_tracking import RunContext, CompletionUnconfirmed
+        host = self.source(datetime.now(timezone.utc)-timedelta(minutes=1))
+        context = RunContext(host[0],host[1],None,'MANUAL')
+        empty = c.Snapshot({}, {}, pd.DataFrame({'token':pd.Series([],dtype='object')}),
+                           {}, {}, (), {})
+        commit = self.db.commit
+        commits = []
+        def lose_second_ack():
+            commit()
+            commits.append(True)
+            if len(commits)==2:
+                raise OSError('synthetic preparation commit ACK loss')
+        processor = Mock()
+        with patch.object(c,'load_snapshot',return_value=empty), \
+                patch.object(c,'compute',side_effect=lambda *a:c._base_report(empty)), \
+                patch.object(self.db,'commit',side_effect=lose_second_ack):
+            with self.assertRaisesRegex(CompletionUnconfirmed,'PREPARATION_COMMIT_UNCONFIRMED'):
+                c.prepare_cycle(self.db,context,processor,batch_size=1)
+        self.assertEqual(len(commits),2)
+        metrics = self.row(host[0])['metrics']
+        self.assertEqual(metrics[r.RECOVERY_FIELD]['status'],'COMPLETE')
+        self.assertEqual(metrics[c.FIELD]['status'],'COMPLETE')
+        self.db.rollback()
+        with self.assertRaises(r.UnsafePass):
+            c.prepare_cycle(self.db,context,processor,batch_size=1)
+        processor.assert_not_called()
+
+    def test_invalid_terminal_host_does_not_authorize_generic_backlog(self):
+        from tasks.cycle_tracking import RunContext
+        host = self.source(datetime.now(timezone.utc)-timedelta(minutes=1))
+        context = RunContext(host[0],host[1],None,'MANUAL')
+        self.db.execute(update(runs).where(runs.c.run_id==host[0]).values(tracking_integrity='INVALID',
+            run_status='PARTIAL'))
+        self.db.commit()
+        with patch.object(r,'recover_pending',side_effect=RuntimeError('synthetic read failure')):
+            with self.assertRaises(r.UnsafePass):
+                c.prepare_cycle(self.db,context,Mock(),batch_size=1)
+        self.assertFalse(self.db.in_transaction())

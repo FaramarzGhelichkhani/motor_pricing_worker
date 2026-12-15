@@ -434,7 +434,7 @@ class LLMTrackingCases:
         self.assertEqual(self.invoke(ctx, provider)['status'], 'BLOCKED')
         provider.assert_not_called()
 
-    def test_release_changed_during_transport_valid_response_discarded(self):
+    def test_price_changed_during_transport_valid_response_accepted(self):
         ctx = self.prepare()
         def adapter(req, model, cfg):
             with Session(self.engine) as writer:
@@ -442,11 +442,12 @@ class LLMTrackingCases:
                 writer.commit()
             return llm.Reply('OK', response(req), 100, 50)
         result = self.invoke(ctx, adapter)
-        self.assertEqual(result['status'], 'FAILED', result)
-        self.assertEqual(result['reason'], 'INPUT_CHANGED_AFTER_REQUEST')
-        self.assertIsNone(result['decision'])
+        self.assertEqual(result['status'], 'VALID', result)
+        self.assertIsNotNone(result['decision'])
         self.assertEqual(result['usage_status'], 'KNOWN')
-        self.assertEqual(self.read(ctx)[0]['run_status'], 'SUCCESS')
+        row = self.read(ctx)[0]
+        self.assertEqual(row['run_status'], 'SUCCESS')
+        self.assertEqual(row['metrics']['opportunity']['shortlist'][0]['economics']['cell']['price_mid'], 200_000_000)
 
     def test_final_ack_loss_keeps_decision_and_never_resends(self):
         ctx = self.prepare()

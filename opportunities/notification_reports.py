@@ -1,6 +1,6 @@
 """Read existing metrics only. Missing observations are never invented as zero."""
 from collections import Counter
-from datetime import datetime, timedelta, time
+from datetime import date, datetime, timedelta, time
 from core.crawl_schedule import SLOTS, SCHEDULE_VERSION, active_version, slots_for
 from .notification_render import TEHRAN, aware, safe
 from .bale import MAX_TEXT, text_units
@@ -81,12 +81,44 @@ def _report_metrics(row):
     mixed = metrics.get('continuation_preparation')
     if 'opportunity' not in metrics and isinstance(mixed,dict):
         frozen = mixed.get('reference') or {}
-        return dict(metrics,opportunity=dict(mixed,release=frozen.get('release'),
-            reference=frozen.get('reference')))
+        opp = dict(mixed,release=frozen.get('release'),
+            reference=frozen.get('reference') or mixed.get('enrichment_reference'))
+        origins = mixed.get('origins')
+        shortlist = mixed.get('shortlist')
+        if row.get('run_id') is not None and isinstance(origins,dict) and isinstance(shortlist,list) and all(
+                isinstance(c,dict) and c.get('token') in origins for c in shortlist):
+            host = str(row['run_id'])
+            opp['fresh_shortlist'] = sum(origins[c['token']]==host for c in shortlist)
+            opp['recovered_shortlist'] = len(shortlist)-opp['fresh_shortlist']
+        llm = metrics.get('llm_reranking') or {}
+        mapping = llm.get('candidate_ids')
+        if row.get('run_id') is not None and llm.get('status')=='VALID' and isinstance(mapping,dict) and isinstance(origins,dict) and all(
+                token in origins for token in mapping.values()):
+            opp['fresh_ranked'] = sum(origins[token]==str(row['run_id']) for token in mapping.values())
+            opp['recovered_ranked'] = len(mapping)-opp['fresh_ranked']
+        return dict(metrics,opportunity=opp)
     return metrics
 
 
-def daily_text(day, rows, outbox_rows, *, shadow):
+def _snapshot_dates(opportunity):
+    """Use only the dates actually recorded on shortlisted price cells."""
+    shortlist = lookup(opportunity, 'shortlist')
+    if not isinstance(shortlist, list) or not shortlist:
+        return 'بدون shortlist' if shortlist == [] and opportunity.get('status') == 'COMPLETE' else 'نامشخص'
+    dates, unknown = set(), False
+    for candidate in shortlist:
+        value = lookup(candidate, 'economics', 'cell', 'snapshot_date')
+        try:
+            dates.add(date.fromisoformat(value).isoformat())
+        except (ValueError, TypeError):
+            unknown = True
+    values = sorted(dates)
+    if unknown:
+        values.append('نامشخص')
+    return '، '.join(values)
+
+
+def daily_text(day, rows, outbox_rows, *, shadow, late_previous=None):
     slots = slot_rows(day, rows)
     schedule_slots = slots_for(report_version(rows))
     metrics = [_report_metrics(slots[s]) for s in schedule_slots if s in slots and isinstance(slots[s].get('metrics'), dict)]
@@ -105,7 +137,11 @@ def daily_text(day, rows, outbox_rows, *, shadow):
         severity = lookup(m, 'health', 'assessment', 'severity') or 'نامشخص'
         summaries.append(f'{slot}: {status} | جدید {number(m.get("inserted_tokens"))} | '
                          f'ریاضی {number(lookup(opp, "counts", "QUALIFIED"))} | '
-                         f'LLM {safe(llm.get("status"), 24)} | {safe(severity, 24)}')
+                         f'LLM {safe(llm.get("status") or lookup(m,"post_processing","ranking_status"), 24)} | {safe(severity, 24)}')
+        if (lookup(m,'post_processing','recovery_status') == 'UNAVAILABLE'
+                or lookup(m,'continuation_recovery','recovery_status') == 'UNAVAILABLE'
+                or lookup(m,'post_processing','backlog_status') == 'UNAVAILABLE'):
+            summaries.append(f'{slot}: Recovery/Backlog ناقص؛ آمار ناقص قطعی تلقی نشود')
         if severity in ('WARNING', 'CRITICAL'):
             a = lookup(m, 'health', 'assessment')
             health_lines.append(f'{slot}: {safe(severity)}؛ ' +
@@ -127,11 +163,17 @@ def daily_text(day, rows, outbox_rows, *, shadow):
             selection.update(e.get('selection_metadata') or {})
         if e['event_type'] != 'DAY_CLOSED':
             messages[e['status']] += 1
+    reserved_runs = {e.get('run_id') for e in outbox_rows if e['event_type']=='OPPORTUNITY'}
+    unreserved = sum(r.get('run_id') not in reserved_runs
+                     and lookup(r,'metrics','llm_reranking','status')=='VALID'
+                     and isinstance(lookup(r,'metrics','llm_reranking','delivery_ready'),dict)
+                     for r in slots.values())
     attempts = [a for m in metrics for a in (lookup(m, 'llm_reranking', 'attempts') or [])]
     models = Counter(a.get('model', 'UNKNOWN') for a in attempts)
     usage = {k: total([a.get('usage', {}) for a in attempts], k) for k in ('input_tokens', 'output_tokens')}
     rss = [lookup(m, 'health', 'stages', stage, 'process_peak_rss_bytes')
            for m in metrics for stage in ('crawl', 'processing')]
+    rss += [lookup(m,'post_processing','peak_rss_bytes') for m in metrics]
     rss = [v for v in rss if type(v) is int and v >= 0]
     lines = [' *گزارش روزانه همراه موتور* ', f'روز عملیاتی تهران: {day.isoformat()}',
              'پیش‌نمایش Shadow؛ هیچ ارسال واقعی انجام نشده' if shadow else 'وضعیت تحویل در لحظه بستن گزارش',
@@ -147,12 +189,16 @@ def daily_text(day, rows, outbox_rows, *, shadow):
               f'نهایی: {total(metrics, "processing", "member_finalized")} | معتبر: {total(metrics, "processing", "member_outcomes", "PROCESSED_OK")}',
               f'رد محلی: {total(metrics, "processing", "member_outcomes", "LOCAL_REJECTED")} | نامعتبر: {total(metrics, "processing", "member_outcomes", "INVALID_AD")}',
               f'قرنطینه: {total(metrics, "processing", "member_outcomes", "QUARANTINE")} | DB failed: {total(metrics, "processing", "member_outcomes", "DB_FAILED")}',
-              f'پردازش backlog مشاهده‌شده: {total(metrics, "processing", "backlog_finalized")}',
+              f'Backlog داخل پردازش اصلی: {total(metrics, "processing", "backlog_finalized")}',
+              f'Backlog عمومی بعد از چرخه: تلاش {total(metrics, "post_processing", "backlog_attempted")} | نهایی {total(metrics, "post_processing", "backlog_finalized")}',
+              f'Recovery: انتخاب {total(metrics, "post_processing", "recovery_selected")} | تلاش {total(metrics, "post_processing", "recovery_attempted")} | نهایی با شاهد {total(metrics, "post_processing", "recovery_finalized")}',
               f'صف باقی‌مانده (آخرین snapshot): {number(lookup(metrics[-1], "processing", "global_pending_at_finalization") if metrics else None)}',
               f'پاسخ خالی AI (تعداد تلاش آگهی): {total(metrics, "processing", "attempt_metrics", "attempts", "ai_empty_response")}',
               'فرصت‌های خرید',
               f'عبور فیلتر اولیه: {total(metrics, "opportunity", "hard_filter_pass_count")} | تطبیق معتبر: {total(metrics, "opportunity", "counts", "BASE")}',
               f'ریاضی: {total(metrics, "opportunity", "counts", "QUALIFIED")} | shortlist: {total(metrics, "opportunity", "counts", "SHORTLIST")}',
+              f'Shortlist جدید: {total(metrics, "opportunity", "fresh_shortlist")} | بازیابی‌شده: {total(metrics, "opportunity", "recovered_shortlist")}',
+              f'LLM معتبر جدید: {total(metrics, "opportunity", "fresh_ranked")} | بازیابی‌شده: {total(metrics, "opportunity", "recovered_ranked")}',
               f'رزروشده: {sum(deliveries.values())}/30 | ارسال‌شده: {deliveries["SENT"]} | نامشخص: {deliveries["UNKNOWN"]}',
               f'ناموفق: {deliveries["FAILED"]} | منقضی: {deliveries["EXPIRED"]} | لغو: {deliveries["CANCELLED"]}',
               f'حذف سهمیه: {selection["quota_excluded"]} | سقف نوبت: {selection["run_limit_excluded"]} | تکراری: {selection["duplicate"]}',
@@ -168,14 +214,20 @@ def daily_text(day, rows, outbox_rows, *, shadow):
               f'برابری تاریخ با پیش‌فرض (صرفاً نشانه): {total(metrics, "health", "members", "unique_affected", "default_date_signal")}',
               f'کرال wall: {total(metrics, "health", "stages", "crawl", "wall_seconds")}s | پردازش wall: {total(metrics, "health", "stages", "processing", "wall_seconds")}s',
               f'کرال CPU: {total(metrics, "health", "stages", "crawl", "cpu_seconds")}s | پردازش CPU: {total(metrics, "health", "stages", "processing", "cpu_seconds")}s',
+              f'پس از پردازش اصلی (Recovery/LLM/Backlog) wall: {total(metrics, "post_processing", "wall_seconds")}s | CPU: {total(metrics, "post_processing", "cpu_seconds")}s',
               f'Peak RSS فرایند: {number(max(rss)/1048576 if rss else None)} MiB',
               f'پیام‌های SENT/UNKNOWN/FAILED: {messages["SENT"]}/{messages["UNKNOWN"]}/{messages["FAILED"]}',
-              'Release / Reference:']
+              'تاریخ Snapshot قیمت‌های shortlist / Reference:']
+    if not shadow and unreserved:
+        lines.append(f'نتیجه معتبر ارسال‌پذیر بدون رزرو: {unreserved} نوبت')
     for slot in schedule_slots:
         m = _report_metrics(slots.get(slot, {}))
-        release = lookup(m, 'opportunity', 'release', 'date')
-        ref = lookup(m, 'opportunity', 'reference', 'reference_version')
-        lines.append(f'{slot}: release {safe(release,30)} | reference {safe(ref,40)}')
+        opportunity = lookup(m, 'opportunity')
+        snapshots = _snapshot_dates(opportunity)
+        ref = lookup(opportunity, 'reference', 'reference_version')
+        lines.append(f'{slot}: snapshot {snapshots} | reference {safe(ref,40)}')
+    if late_previous is not None:
+        lines.append(f'نوبت‌های روز قبل که پس از بستن گزارش تمام شدند: {number(late_previous)}')
     lines.append('داده نامشخص به معنی صفر یا سلامت نیست.')
     # Preserve all sections; split only on line boundary if required.
     parts = []

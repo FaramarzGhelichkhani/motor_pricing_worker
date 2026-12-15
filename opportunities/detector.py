@@ -203,14 +203,10 @@ def price_decision(price, rows):
             'r': math.log(mid/price), 'w': (high-low)/mid, 'extreme_review': 10*gap >= 3*mid}, None
 
 
-def shortlist(candidates, surfaces, pinned):
+def shortlist(candidates, surfaces):
     decisions, selected, counts = {}, [], Counter()
     for ad in candidates:
         token, key = ad['token'], ad['key']
-        if key not in pinned:
-            decisions[token] = {'reason': 'PIN_SCOPE_MISSING'}
-            counts['PIN_SCOPE_MISSING'] += 1
-            continue
         result, reason = price_decision(ad['price'], surfaces.get(key, []))
         if reason:
             decisions[token] = {'reason': reason}

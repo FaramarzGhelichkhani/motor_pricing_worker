@@ -21,7 +21,7 @@ def create_market_tables(engine):
     metadata.create_all(engine)
 
 
-def fixture(key=KEY, day=DAY, published=NOW-timedelta(hours=2), expires=NOW+timedelta(hours=1)):
+def fixture(key=KEY, day=DAY):
     group = dict(zip(d.GROUP, key[:len(d.GROUP)]))
     history = dict(group, id=1, sample_count=100, total_surface_cells=1, publishable_cells=1,
                    algorithm='fixture-v1', identity_key='fixture', is_reliable=True, date=day,
@@ -31,13 +31,7 @@ def fixture(key=KEY, day=DAY, published=NOW-timedelta(hours=2), expires=NOW+time
                    is_reliable=True, is_factory=False, estimated_mape_pct=None,
                    estimated_interval_coverage_pct=None, isotonic_change_pct=None,
                    price_low=190_000_000, price_mid=200_000_000, price_high=210_000_000)
-    # Synthetic expected inventory is constructed independently of the SQL read.
-    cell = dict(m.json_row(surface), snapshot_date=day.isoformat(), snapshot_algorithm=history['algorithm'])
-    pin = dict(release_id='fixture-release', audit_run_id='audit-1', writer_run_id='writer-2', audit_sha256='a'*64,
-               audit_status='published', quality_approved=True, publication_attempted=True, publication_success=True,
-               date=day.isoformat(), algorithm='fixture-v1', price_unit='TOMAN', published_at=published.isoformat(),
-               expires_at=expires.isoformat(), key_fingerprints={m.key_id(key): m.fingerprint([cell], [m.json_row(history)])})
-    return history, surface, pin
+    return history, surface
 
 
 def seed(db, history, surface):
@@ -55,63 +49,106 @@ class MarketTests(unittest.TestCase):
         create_market_tables(self.engine)
         self.db = Session(self.engine)
         self.addCleanup(self.db.close)
-        self.history, self.surface, self.pin = fixture()
+        self.history, self.surface = fixture()
         seed(self.db, self.history, self.surface)
 
-    def test_manual_pin_validation_and_units(self):
-        self.assertEqual(m.parse_release_pin(json.dumps(self.pin), DAY, NOW, NOW), self.pin)
-        for change in ({'price_unit': 'IRR'}, {'publication_success': False}, {'quality_approved': 1},
-                       {'audit_status': 'publication_pending'}, {'expires_at': NOW.isoformat()},
-                       {'published_at': (NOW+timedelta(seconds=1)).isoformat()}, {'date': '2026-12-12'}):
-            with self.subTest(change=change), self.assertRaises(d.OpportunityUnavailable):
-                m.parse_release_pin(json.dumps(dict(self.pin, **change)), DAY, NOW, NOW)
+    def test_toman_units(self):
         self.assertEqual(d.price_decision(180_000_000, [self.surface])[0]['gmid'], 20_000_000)
 
     def test_exact_cells_context_and_bounded_sql(self):
         trace = []
         event.listen(self.engine, 'before_cursor_execute', lambda conn, cursor, stmt, *a: trace.append(stmt))
         m.begin_read(self.db)
-        cells, histories, pinned = m.read_prices(self.db, [KEY, KEY], self.pin)
+        cells = m.read_prices(self.db, [KEY, KEY])
         self.db.rollback()
-        self.assertEqual(pinned, {KEY})
         self.assertEqual(cells[KEY][0]['price_mid'], 200_000_000)
-        context = m.group_context(histories[KEY[:len(d.GROUP)]], DAY.isoformat())
+        self.assertEqual(sum(stmt.lstrip().upper().startswith('SELECT') for stmt in trace), 1)
+        selected, _, _ = d.shortlist([dict(token='a', key=KEY, price=180_000_000, risk_codes=[], input_sha256='a'*64)], cells)
+        context = m.read_shortlist_groups(self.db, selected)[m.shortlist_group_id(selected[0])]
         self.assertIsNone(context['mape'])
         self.assertEqual(context['tested_samples'], 0)
-        self.assertEqual(sum(stmt.lstrip().upper().startswith('SELECT') for stmt in trace), 3)
+        self.assertEqual(sum(stmt.lstrip().upper().startswith('SELECT') for stmt in trace), 2)
         self.assertFalse(any(stmt.lstrip().upper().startswith(('INSERT', 'UPDATE', 'DELETE')) for stmt in trace))
         wrong = KEY[:5]+(1403,)+KEY[6:]
-        with self.assertRaisesRegex(d.OpportunityUnavailable, 'SCOPE_EMPTY'):
-            m.read_prices(self.db, [wrong], self.pin)
+        cells = m.read_prices(self.db, [wrong])
+        self.assertEqual(cells.get(wrong, []), [])
+        self.db.rollback()
 
-    def test_same_day_changed_prices_are_not_a_release_match(self):
+    def test_updated_price_and_older_surfaces_are_accepted(self):
         self.db.execute(update(m.S).where(m.S.c.id == 2).values(price_mid=201_000_000))
         self.db.commit()
-        with self.assertRaisesRegex(d.OpportunityUnavailable, 'FINGERPRINT_MISMATCH'):
-            m.read_prices(self.db, [KEY], self.pin)
+        cells = m.read_prices(self.db, [KEY])
+        self.assertEqual(cells[KEY][0]['price_mid'], 201_000_000)
         self.db.rollback()
-        self.db.execute(update(m.S).where(m.S.c.id == 2).values(price_mid=200_000_000))
-        self.db.execute(insert(m.H), dict(self.history, id=3, date=DAY+timedelta(days=1)))
+        # A newer history for another model does not invalidate this published cell.
+        self.db.execute(insert(m.H), dict(self.history, id=3, motorcycle_model_id=999,
+                                         date=DAY+timedelta(days=7)))
         self.db.commit()
-        with self.assertRaisesRegex(d.OpportunityUnavailable, 'GLOBAL_RELEASE_DATE_MISMATCH'):
-            m.read_prices(self.db, [KEY], self.pin)
+        cells = m.read_prices(self.db, [KEY])
+        self.assertEqual(cells[KEY][0]['snapshot_date'], DAY.isoformat())
+        self.assertEqual(cells[KEY][0]['price_mid'], 201_000_000)
+        self.db.rollback()
+        candidate = dict(key=KEY, economics={'cell': cells[KEY][0]})
+        self.assertEqual(m.read_shortlist_groups(self.db, [candidate])[m.shortlist_group_id(candidate)]['status'],
+                         'OBSERVATIONAL')
+        self.db.rollback()
+
+    def test_history_only_after_shortlist_and_failure_is_optional(self):
+        # 388 groups x 31 history rows would exceed the original 12k cap.
+        # The new query must not load history for the rejected groups at all.
+        history, surfaces, candidates = [], [], []
+        for i in range(1, 389):
+            key = (1000+i,)+KEY[1:]
+            h, s = fixture(key)
+            s.update(id=1000+i, snapshot_id=10000+i*31)
+            surfaces.append(s)
+            for offset in range(31):
+                history.append(dict(h, id=s['snapshot_id']+offset, date=DAY-timedelta(days=offset)))
+            candidates.append(dict(token=str(i), key=key, price=180_000_000 if i == 1 else 200_000_000,
+                                   risk_codes=[], input_sha256='a'*64))
+        self.db.execute(insert(m.H), history)
+        self.db.execute(insert(m.S), surfaces)
+        self.db.commit()
+        m.begin_read(self.db)
+        cells = m.read_prices(self.db, [c['key'] for c in candidates])
+        self.db.rollback()
+        selected, _, _ = d.shortlist(candidates, cells)
+        self.assertEqual([c['token'] for c in selected], ['1'])
+        gid = m.shortlist_group_id(selected[0])
+        with patch.object(m, 'MAX_HISTORY_ROWS', 31):
+            self.assertEqual(m.read_shortlist_groups(self.db, selected)[gid]['status'], 'OBSERVATIONAL')
+        with patch.object(m, 'MAX_HISTORY_ROWS', 30):
+            self.assertEqual(m.read_shortlist_groups(self.db, selected), {gid: {'status': 'UNAVAILABLE'}})
+        self.assertFalse(self.db.in_transaction())
+        with patch.object(m, '_bounded_rows', side_effect=RuntimeError('synthetic history failure')):
+            self.assertEqual(m.read_shortlist_groups(self.db, selected), {gid: {'status': 'UNAVAILABLE'}})
+            self.assertEqual(m.read_shortlist_groups(self.db, []), {})
+        self.assertFalse(self.db.in_transaction())
+        self.assertEqual(selected[0]['economics']['cell']['price_mid'], 200_000_000)
+
+    def test_group_context_distinguishes_snapshot_dates(self):
+        older = DAY-timedelta(days=2)
+        self.db.execute(insert(m.H), dict(self.history, id=3, date=older, price_mid=190_000_000))
+        self.db.commit()
+        a = dict(key=KEY, economics={'cell': {'snapshot_date': DAY.isoformat()}})
+        b = dict(key=KEY, economics={'cell': {'snapshot_date': older.isoformat()}})
+        groups = m.read_shortlist_groups(self.db, [a,b])
+        self.assertEqual(len(groups), 2)
+        self.assertEqual(groups[m.shortlist_group_id(a)]['date'], DAY.isoformat())
+        self.assertEqual(groups[m.shortlist_group_id(b)]['date'], older.isoformat())
 
     def test_duplicates_absent_and_row_cap(self):
         duplicate = dict(self.surface, id=3, is_reliable=False)
         self.db.execute(insert(m.S), duplicate)
         self.db.commit()
-        def observed(s):
-            return dict(m.json_row(s), snapshot_date=DAY.isoformat(), snapshot_algorithm='fixture-v1')
-        pin = dict(self.pin, key_fingerprints={m.key_id(KEY): m.fingerprint([observed(self.surface), observed(duplicate)], [m.json_row(self.history)])})
-        rows, _, _ = m.read_prices(self.db, [KEY], pin)
+        rows = m.read_prices(self.db, [KEY])
         self.assertEqual(d.price_decision(180_000_000, rows[KEY])[1], 'AMBIGUOUS_SURFACE')
         with patch.object(m, 'MAX_PRICE_ROWS', 1), self.assertRaisesRegex(d.OpportunityUnavailable, 'ROW_BUDGET'):
-            m.read_prices(self.db, [KEY], pin)
+            m.read_prices(self.db, [KEY])
         self.db.rollback()
         wrong = KEY[:5]+(1403,)+KEY[6:]
-        pin = dict(self.pin, key_fingerprints={m.key_id(wrong): m.fingerprint([], [m.json_row(self.history)])})
-        cells, _, _ = m.read_prices(self.db, [wrong], pin)
-        self.assertEqual(d.price_decision(180_000_000, cells[wrong])[1], 'NO_SURFACE')
+        cells = m.read_prices(self.db, [wrong])
+        self.assertEqual(d.price_decision(180_000_000, cells.get(wrong, []))[1], 'NO_SURFACE')
 
     def test_local_summary_small_ties_and_no_confirmation(self):
         candidate = dict(token='new', key=KEY, city='تهران', price=180_000_000,

@@ -1,5 +1,7 @@
 # Phase 5: manual Shadow contract
 
+> Historical phase record: the owner-approved simplification in [OPPORTUNITY_SIMPLIFICATION.md](OPPORTUNITY_SIMPLIFICATION.md) supersedes manual Release Pin, signed Receipt, source-commit and reference age requirements. Other accepted scientific, tracking, quota and Shadow constraints remain.
+
 This version adds no live activation, automatic release discovery, network,
 canonical writes, model fit or migration. The existing single writer gate
 applies. `OPPORTUNITY_ENABLED` and `OPPORTUNITY_LOCAL_MARKET_ENABLED` default

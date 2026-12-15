@@ -230,6 +230,40 @@ class TrackingCases:
         self.assertEqual(result["detail_transient_unresolved"], 1)
         self.assertEqual(http.get.call_count, 1)
 
+    def test_page_log_accounts_for_existing_saved_and_failed_details(self):
+        from requests.exceptions import RetryError, Timeout
+        context = self.context()
+        self.db.add(RawListing(token="existing", raw_json="{}", is_processed=1))
+        self.db.commit()
+        http = Mock()
+        http.post.return_value.json.return_value = {
+            "list_widgets": [{"widget_type": "POST_ROW", "data": {"token": t}}
+                             for t in ("existing", "good", "limited", "missing", "empty", "timeout", "json")],
+            "pagination": {"data": {"page": 2}},
+        }
+        good = Mock(status_code=200)
+        good.json.return_value = fixture()
+        empty = Mock(status_code=200)
+        empty.json.return_value = {}
+        bad_json = Mock(status_code=200)
+        bad_json.json.side_effect = ValueError("synthetic JSON")
+        http.get.side_effect = [good, RetryError("too many 429 error responses"), Mock(status_code=404),
+                                empty, Timeout(), bad_json]
+        with patch("pipeline._00_crawler.time.sleep"), patch("builtins.print") as log:
+            result = self.crawler(context, http).run(force_new_cycle=True)
+        tracking.mark_crawl_complete(self.db, context, result)
+        row = self.db.execute(select(runs)).mappings().one()
+        self.assertEqual(row["metrics"]["inserted_tokens"], 1)
+        self.assertEqual(result["existing_tokens"], 1)
+        self.assertEqual(result["unaccounted_tokens"], 5)
+        self.assertEqual((http.post.call_count, http.get.call_count), (1, 6))
+        output = " ".join(str(call) for call in log.call_args_list)
+        self.assertIn("found=7 existing=1 detail_requested=6 saved=1 detail_failed=5 insert_conflict=0", output)
+        self.assertIn("unique_found=7 existing=1 confirmed_saved=1", output)
+        for reason in ("HTTP_429", "HTTP_404", "EMPTY_DETAIL", "TIMEOUT", "JSON_ERROR"):
+            self.assertIn(f"'{reason}': 1", output)
+        self.assertNotIn("synthetic JSON", output)
+
     def test_tracking_failure_does_not_retry_page(self):
         context = self.context()
         http = Mock()
@@ -1095,6 +1129,21 @@ class SchedulerTests(unittest.TestCase):
     def test_flag_default_off(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertFalse(main.run_tracking_enabled())
+
+    def test_heavy_jobs_remain_serial_subprocesses(self):
+        with patch.dict(os.environ, {"WORKER_SCHEDULER_ENABLED":"true",
+                                     "WORKER_RUN_TRACKING_ENABLED":"false",
+                                     "ESTIMATOR_ENABLED":"true"}), patch("main.subprocess.run") as spawn:
+            for name in ("crawl_and_process","notifications","update_main","zero_prices",
+                         "factory_prices","dollar_price","estimator"):
+                main.run_scheduled_job(name)
+        self.assertEqual(spawn.call_count,7)
+        for invocation in spawn.call_args_list:
+            self.assertTrue(invocation.kwargs["check"])
+            self.assertEqual(invocation.kwargs["env"]["OMP_NUM_THREADS"],"1")
+            self.assertEqual(invocation.args[0][:2],[main.sys.executable,"-u"])
+        self.assertEqual(spawn.call_args_list[1].args[0][-2:],["--run-job","notifications"])
+        self.assertEqual(spawn.call_args_list[-1].args[0][-3:],["-m","tasks.estimator_runner","--publish"])
 
     def test_spawn_failure(self):
         context = Mock()

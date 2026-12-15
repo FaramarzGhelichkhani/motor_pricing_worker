@@ -1,5 +1,7 @@
 # Phase 7 — Bale & daily reporting (development / Shadow)
 
+> Historical phase record: the owner-approved simplification in [OPPORTUNITY_SIMPLIFICATION.md](OPPORTUNITY_SIMPLIFICATION.md) supersedes manual Release Pin, signed Receipt, source-commit and reference age requirements. Other accepted scientific, tracking, quota and Shadow constraints remain.
+
 Base: accepted Phase 6 0a39e644994bea00d548cfa18ca8cc09a5ef638b.
 Owner approved the native text-card format, title "لیست فرصت‌های خرید در آگهی‌های دیوار",
 and removal of mechanical-defect vetoes. No images, Mini App, Django change,
@@ -63,6 +65,12 @@ new dependencies, real Bale calls or real Gemini calls.
   the primitive. Report is a snapshot, unknown values are not invented as zero.
   Critical reserve accepts explicit incident identity, TTL and authorization;
   dedup within day, cross-day cooldown/recovery policy still open.
+
+## Historical activation barrier (superseded for code development)
+
+The later Live wiring in OPPORTUNITY_SIMPLIFICATION.md implements the dispatcher,
+separate delivery authorization, group verification, closure and independent
+send gates. Production acceptance and actual delivery remain separately gated.
 
 ## Deliberate activation barrier / remaining work
 

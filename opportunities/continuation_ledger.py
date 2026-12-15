@@ -12,7 +12,7 @@ from datetime import timedelta
 import math
 from uuid import UUID, uuid4
 from sqlalchemy import select, update, text
-from core.operational_models import cycle_runs as runs
+from core.operational_models import cycle_runs as runs, verified_member_scope
 from core.crawl_schedule import JOB_NAME, SCHEDULE_VERSION, operational_day, validate_slot, active_version
 from . import provider_budget as budget, provider_policy as policy
 from .continuation_members import M, _advance, read_state, _stamp
@@ -64,13 +64,9 @@ def _locked_run(db, run_id):
 
 def _host(db, run_id, attempt_id):
     row = _locked_run(db, run_id)
-    proc = row['metrics'].get('processing') if isinstance(row['metrics'], dict) else None
     if (row['attempt_id'] != attempt_id or row['job_name'] != JOB_NAME
-            or row['schedule_version'] != active_version() or row['finished_at'] is None
-            or row['run_status'] not in ('SUCCESS', 'PARTIAL') or row['crawl_status'] != 'COMPLETE'
-            or row['tracking_integrity'] != 'VALID' or row['evaluation_status'] != 'BLOCKED'
-            or not isinstance(proc, dict) or proc.get('recovered') is not False
-            or proc.get('crawl_evidence_valid') is not True or proc.get('member_count_verified') is not True):
+            or row['schedule_version'] != active_version()
+            or row['evaluation_status'] != 'BLOCKED' or not verified_member_scope(row)):
         raise Error('EVALUATION_HOST_NOT_VERIFIED')
     slot = _stamp(db, row['scheduled_slot'])
     if row['trigger_type'] == 'SCHEDULED':
@@ -269,8 +265,8 @@ def _reserve(db, run_id, attempt_id, bindings, request, mapping, reference, conf
         origins, cache = {}, {}
         current_states = _members(db, by_token)
         source_ids = {b.source_run_id for b in bindings}
-        source_rows = {r['run_id']:r for r in db.execute(select(runs.c.run_id, runs.c.tracking_integrity,
-            runs.c.crawl_status, runs.c.finished_at, runs.c.metrics).where(runs.c.run_id.in_(source_ids))).mappings()}
+        source_rows = {r['run_id']:r for r in db.execute(select(runs).where(
+            runs.c.run_id.in_(source_ids))).mappings()}
         for token, binding in sorted(by_token.items()):
             s = binding.state
             if (not isinstance(binding.source_run_id, UUID) or not isinstance(token, str) or not token
@@ -279,11 +275,7 @@ def _reserve(db, run_id, attempt_id, bindings, request, mapping, reference, conf
                     or not eligible_for_review(s, now) or current_states[token] != (binding.source_run_id,s)):
                 raise Error('EVALUATION_MEMBER_NOT_READY')
             source_row = source_rows.get(binding.source_run_id)
-            proc = source_row['metrics'].get('processing') if source_row and isinstance(source_row['metrics'],dict) else None
-            if (source_row is None or source_row['tracking_integrity'] != 'VALID'
-                    or source_row['crawl_status'] != 'COMPLETE' or source_row['finished_at'] is None
-                    or not isinstance(proc,dict) or proc.get('crawl_evidence_valid') is not True
-                    or proc.get('member_count_verified') is not True):
+            if source_row is None or not verified_member_scope(source_row):
                 raise Error('EVALUATION_SOURCE_UNVERIFIED')
             counts, old_extra = _chain(db, token, binding.source_run_id, s.first_seen_at, s.expires_at,
                 s.evaluation_id, config.model, config.reserve_model, now, cache=cache)
@@ -407,7 +399,7 @@ def _complete(db, run_id, attempt_id, expected, outcome, request, reference, con
             target = policy.next_model(current, config.model, config.reserve_model, outcome['reason'], n)
             # Unknown external outcomes are only retried under the existing
             # within-request access policy. Across evaluations they are final.
-            if target and all(now <= s.expires_at for _,s in states.values()):
+            if target and any(now <= s.expires_at for _,s in states.values()):
                 available = budget.quota(db, config, now, last['input_bytes'],
                     pending_completion=(marker['request_id'], completed))
                 if target == config.model and (available[target] == 'RPD' or not _can_add(marker['origins'], attempts, target, config)):

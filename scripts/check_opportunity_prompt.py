@@ -271,27 +271,17 @@ def main():
                 self.assertEqual(labels['model_variant'], 'DEFAULT', (token, labels))
                 self.assertEqual(labels['condition_tier'], 3 if token.split('-', 1)[0] == 'repair' else 1, (token, labels))
 
-            # A synthetic independent inventory for two exact condition cells.
-            # No production reference, estimator run, or production pin is used.
+            # Synthetic published Worker surfaces for two exact condition cells.
+            # No production reference or estimator run is used.
             row, _ = self.read(ctx)
-            published = datetime.combine(row['operational_day'], time.min, tzinfo=ZoneInfo('Asia/Tehran'))
-            history, healthy_cell, pin = fixture(KEY, row['operational_day'], published,
-                                                 datetime.now(timezone.utc) + timedelta(hours=1))
-            repaired_key = KEY[:7] + (3,) + KEY[8:]
+            history, healthy_cell = fixture(KEY, row['operational_day'])
             repair_cell = dict(healthy_cell, id=3, condition_tier=3,
                                price_low=170_000_000, price_mid=180_000_000, price_high=190_000_000)
             history.update(total_surface_cells=2, publishable_cells=2)
             history['market_payload']['tier_counts']['A'] = 2
-            pin['key_fingerprints'] = {}
-            for exact_key, cell in ((KEY, healthy_cell), (repaired_key, repair_cell)):
-                stamped = dict(market.json_row(cell), snapshot_date=row['operational_day'].isoformat(),
-                               snapshot_algorithm=history['algorithm'])
-                pin['key_fingerprints'][market.key_id(exact_key)] = market.fingerprint(
-                    [stamped], [market.json_row(history)])
             self.db.execute(insert(market.H), history)
             self.db.execute(insert(market.S), [healthy_cell, repair_cell])
             self.db.commit()
-            self.enterContext(patch.dict(os.environ, {'OPPORTUNITY_RELEASE_PIN': json.dumps(pin)}))
             result = opportunity.run_shadow_opportunity(self.db, ctx)
             self.assertEqual(result['status'], 'COMPLETE', result)
             actual = {c['token'] for c in result['shortlist']}

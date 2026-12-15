@@ -1,21 +1,18 @@
-"""Bounded Worker-only reads. A manual Shadow pin is NOT release authorization."""
+"""Bounded reads of published Worker price surfaces and descriptive history."""
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 import math
-from zoneinfo import ZoneInfo
-import re
 from statistics import median
 
 from sqlalchemy import (Boolean, Date, Integer, String, JSON, Float, BigInteger,
                         column, table, select, tuple_, func, text, exists)
-from .detector import GROUP, KEY, MAX_KEYS, OpportunityUnavailable, digest, integer, parse_json
+from .detector import GROUP, KEY, MAX_KEYS, OpportunityUnavailable, integer, digest
 
 CHUNK = 200
 MAX_PRICE_ROWS = 6000
 MAX_HISTORY_ROWS = 12000
 MAX_LOCAL_ROWS = 10000
 MIN_LOCAL = 10  # provisional descriptive threshold; never a live gate
-HEX = re.compile(r'[0-9a-f]{64}')
 
 
 def _table(name, ints, strings, bools=(), dates=(), jsons=(), floats=()):
@@ -41,48 +38,9 @@ def aware(value):
     return value.astimezone(timezone.utc)
 
 
-def parse_release_pin(raw, operational_day, started, now):
-    try:
-        pin = parse_json(raw)
-    except (ValueError, OpportunityUnavailable):
-        raise OpportunityUnavailable('RELEASE_PIN_INVALID_JSON') from None
-    required = {'release_id', 'audit_run_id', 'writer_run_id', 'audit_sha256', 'audit_status', 'date',
-                'algorithm', 'price_unit', 'published_at', 'expires_at', 'key_fingerprints',
-                'quality_approved', 'publication_attempted', 'publication_success'}
-    if not isinstance(pin, dict) or set(pin) != required:
-        raise OpportunityUnavailable('RELEASE_PIN_INVALID')
-    flags = {'quality_approved', 'publication_attempted', 'publication_success'}
-    if any(pin[k] is not True for k in flags):
-        raise OpportunityUnavailable('RELEASE_PIN_STALE_OR_UNCONFIRMED')
-    if any(not isinstance(pin[k], str) or not pin[k].strip() or len(pin[k]) > 200 for k in required - {'key_fingerprints'} - flags):
-        raise OpportunityUnavailable('RELEASE_PIN_INVALID')
-    if (pin['audit_status'] != 'published' or pin['price_unit'] != 'TOMAN' or not HEX.fullmatch(pin['audit_sha256'])
-            or date.fromisoformat(pin['date']) != operational_day
-            or aware(pin['published_at']).astimezone(ZoneInfo('Asia/Tehran')).date() != operational_day
-            or not aware(pin['published_at']) <= aware(started)
-            or not aware(now) < aware(pin['expires_at'])):
-        raise OpportunityUnavailable('RELEASE_PIN_STALE_OR_UNCONFIRMED')
-    fingerprints = pin['key_fingerprints']
-    if (not isinstance(fingerprints, dict) or not 1 <= len(fingerprints) <= MAX_KEYS or
-            any(not HEX.fullmatch(k) or not isinstance(v, str) or not HEX.fullmatch(v) for k, v in fingerprints.items())):
-        raise OpportunityUnavailable('RELEASE_PIN_INVALID')
-    return pin
-
-
 def json_row(row):
-    # Preserve exact integer/boolean/NULL semantics; NaN is not a valid pin.
+    # Preserve exact integer/boolean/NULL semantics in recorded evidence.
     return {k: v.isoformat() if isinstance(v, (datetime, date)) else v for k, v in row.items()}
-
-
-def key_id(key):
-    return digest(list(key))
-
-
-def fingerprint(cells, current_history):
-    # Expected hash comes from an independently trusted operator pin, never
-    # generated/accepted automatically from the rows just read by this run.
-    return digest({'cells': sorted(cells, key=lambda x: x['id']),
-                   'current_history': sorted(current_history, key=lambda x: x['id'])})
 
 
 def _chunks(keys):
@@ -97,46 +55,66 @@ def _bounded_rows(db, stmt, remaining):
     return [json_row(row) for row in rows]
 
 
-def read_prices(db, keys, pin):
-    """Caller holds one short repeatable-read read-only transaction."""
+def read_prices(db, keys):
+    """Read exact published cells, regardless of their publication date.
+
+    Duplicate exact cells remain ambiguous; never silently choose one.
+    Caller holds one short read-only transaction. No group history scan.
+    """
     keys = sorted(set(keys))
     if len(keys) > MAX_KEYS:
         raise OpportunityUnavailable('MARKET_KEY_BUDGET_EXCEEDED')
-    pinned = {k for k in keys if key_id(k) in pin['key_fingerprints']}
-    if not pinned:
-        raise OpportunityUnavailable('RELEASE_PIN_SCOPE_EMPTY')
-    day = date.fromisoformat(pin['date'])
-    if db.execute(select(func.max(H.c.date))).scalar_one() != day:
-        raise OpportunityUnavailable('GLOBAL_RELEASE_DATE_MISMATCH')
-    cells, history = defaultdict(list), defaultdict(list)
+    cells = defaultdict(list)
     remaining = MAX_PRICE_ROWS
-    for part in _chunks(sorted(pinned)):
+    for part in _chunks(keys):
         stmt = select(S, H.c.date.label('snapshot_date'), H.c.algorithm.label('snapshot_algorithm')).select_from(
             S.outerjoin(H, S.c.snapshot_id == H.c.id)).where(tuple_(*(S.c[k] for k in KEY)).in_(part))
-        # Do not filter unreliable/factory/old rows before ambiguity checking.
         rows = _bounded_rows(db, stmt, remaining)
         remaining -= len(rows)
         for row in rows:
             cells[tuple(row[k] for k in KEY)].append(row)
-    remaining = MAX_HISTORY_ROWS
-    for part in _chunks(sorted({k[:len(GROUP)] for k in pinned})):
-        stmt = select(H).where(tuple_(*(H.c[k] for k in GROUP)).in_(part),
-                               H.c.date >= day-timedelta(days=30), H.c.date <= day)
-        rows = _bounded_rows(db, stmt, remaining)
-        remaining -= len(rows)
+    return dict(cells)
+
+
+def _group_snapshot(candidate):
+    return tuple(candidate['key'][:len(GROUP)]), candidate['economics']['cell']['snapshot_date']
+
+
+def shortlist_group_id(candidate):
+    group, day = _group_snapshot(candidate)
+    # Cells from different dates must not share the wrong group context.
+    return digest([*group, day])
+
+
+def read_shortlist_groups(db, selected):
+    """Optional history for selected groups/dates only, in a separate read snapshot."""
+    from sqlalchemy import and_, or_
+    contexts = {shortlist_group_id(c): {'status': 'UNAVAILABLE'} for c in selected}
+    if not selected:
+        return contexts
+    try:
+        scopes = {_group_snapshot(c) for c in selected}
+        filters = []
+        for group, day in scopes:
+            if day is not None:
+                day = date.fromisoformat(day)
+                filters.append(and_(tuple_(*(H.c[k] for k in GROUP)) == group,
+                                    H.c.date >= day-timedelta(days=30), H.c.date <= day))
+        if not filters:
+            return contexts
+        begin_read(db)
+        rows = _bounded_rows(db, select(H).where(or_(*filters)), MAX_HISTORY_ROWS)
+        history = defaultdict(list)
         for row in rows:
             history[tuple(row[k] for k in GROUP)].append(row)
-    for key in pinned:
-        current = [r for r in history[key[:len(GROUP)]] if r['date'] == pin['date']]
-        if fingerprint(cells[key], current) != pin['key_fingerprints'][key_id(key)]:
-            raise OpportunityUnavailable('RELEASE_FINGERPRINT_MISMATCH')
-        # An absent exact match is not grounds for fallback. Reject mismatched
-        # group identity even when a pin accidentally includes the bad cell.
-        if len(cells[key]) == 1 and (len(current) != 1 or current[0]['algorithm'] != pin['algorithm'] or any(
-                r['snapshot_id'] != current[0]['id'] or r['snapshot_date'] != pin['date'] or
-                r['snapshot_algorithm'] != pin['algorithm'] for r in cells[key])):
-            raise OpportunityUnavailable('RELEASE_SNAPSHOT_MISMATCH')
-    return dict(cells), dict(history), pinned
+        return {shortlist_group_id(c): group_context(history.get(_group_snapshot(c)[0], []),
+                                                     _group_snapshot(c)[1])
+                for c in selected}
+    except Exception:
+        # Descriptive context never vetoes a usable surface or a shortlist.
+        return contexts
+    finally:
+        db.rollback()
 
 
 def _numeric(value):
@@ -144,6 +122,8 @@ def _numeric(value):
 
 
 def group_context(rows, day):
+    if day is None:
+        return {'status': 'UNAVAILABLE'}
     current = [r for r in rows if r['date'] == day]
     if len(current) != 1:
         return {'status': 'UNAVAILABLE'}
@@ -155,7 +135,9 @@ def group_context(rows, day):
     tested = integer(stats.get('tested_samples'))
     series = defaultdict(list)
     for item in rows:
-        if item['algorithm'] == r['algorithm'] and integer(item.get('price_mid')) is not None and item['price_mid'] > 1:
+        if (day >= item['date'] >= (date.fromisoformat(day)-timedelta(days=30)).isoformat()
+                and item['algorithm'] == r['algorithm'] and integer(item.get('price_mid')) is not None
+                and item['price_mid'] > 1):
             series[item['date']].append(item['price_mid'])
     # Same-date duplicates are not silently averaged.
     trend = [{'date': d, 'group_median_toman': values[0]} for d, values in sorted(series.items()) if len(values) == 1]
@@ -219,7 +201,7 @@ def _quantile(values, q):
     return values[lo]+(values[hi]-values[lo])*(at-lo)
 
 
-def local_summary(candidate, rows, days, cutoff, asserted_release_time):
+def local_summary(candidate, rows, days, cutoff, asserted_release_time=None):
     k = candidate['key']
     pool = [r for r in rows if (r['real_brand'], r['real_model'], r['city']) == (k[1], k[2], candidate.get('city')) and r['token'] != candidate['token']]
     missing = sum(any(r[f] is None or r[f] == '' for f in ('is_copy', 'model_variant', 'production_year', 'mileage_bucket', 'condition_tier')) for r in pool)
@@ -248,7 +230,7 @@ def local_summary(candidate, rows, days, cutoff, asserted_release_time):
         cheaper, equal = sum(v < p for v in values), sum(v == p for v in values)
         mad = median(abs(v-middle) for v in values)
         dates = [datetime.fromisoformat(r['crawled_at']) for r in comparable.values()]
-        after_release = sum(aware(stamp) > asserted_release_time for stamp in dates) if all(stamp.tzinfo is not None for stamp in dates) else None
+        after_release = sum(aware(stamp) > asserted_release_time for stamp in dates) if asserted_release_time is not None and all(stamp.tzinfo is not None for stamp in dates) else None
         summary.update(median_toman=middle, p25_toman=_quantile(values, .25), p75_toman=_quantile(values, .75),
                        mad_toman=mad, cheaper_count=cheaper, equal_count=equal,
                        empirical_percentile=(cheaper+.5*equal)/n, discount_to_recent_median=(middle-p)/middle,
@@ -262,21 +244,20 @@ def local_summary(candidate, rows, days, cutoff, asserted_release_time):
     return summary
 
 
-def read_local_market(db, candidates, run_id, cutoff, pin, *, exclude_tokens=()):
+def read_local_market(db, candidates, run_id, cutoff, *, exclude_tokens=()):
     """Two bounded queries at most, in a separate read-only snapshot."""
-    published = aware(pin['published_at'])
     try:
         begin_read(db)
         options = {'exclude_tokens': exclude_tokens} if exclude_tokens else {}
         first = _local_rows(db, candidates, run_id, cutoff, 7, **options)
         # Close database transaction before further work? A shared snapshot
         # across the two windows is required; only bounded simple summaries here.
-        result = {c['token']: local_summary(c, first, 7, cutoff, published) for c in candidates}
+        result = {c['token']: local_summary(c, first, 7, cutoff) for c in candidates}
         small = [c for c in candidates if result[c['token']]['sample_size_after_filters'] < MIN_LOCAL]
         if small:
             wider = _local_rows(db, small, run_id, cutoff, 30, **options)
             for c in small:
-                result[c['token']] = local_summary(c, wider, 30, cutoff, published)
+                result[c['token']] = local_summary(c, wider, 30, cutoff)
         return result
     except Exception as exc:
         capped = isinstance(exc, OpportunityUnavailable) and str(exc) == 'MARKET_ROW_BUDGET_EXCEEDED'

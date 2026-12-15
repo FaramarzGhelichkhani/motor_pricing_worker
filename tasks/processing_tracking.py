@@ -9,9 +9,9 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import select, update, func, bindparam
 from sqlalchemy.exc import DBAPIError
-from tasks.extraction_health import observe, load_baseline, unavailable_report
+from tasks.extraction_health import observe, load_baseline, unavailable_report, log_summary
 from core.models import RawListing, ProcessedListing
-from core.operational_models import cycle_runs as runs, cycle_members as members
+from core.operational_models import cycle_runs as runs, cycle_members as members, CLOSED_CRAWL_REASONS
 from tasks.cycle_tracking import (
     RunContext, TrackingAbort, OwnershipLost, CompletionUnconfirmed,
     _bounded, _validate_run_row, _rollback_or_abort,
@@ -154,13 +154,19 @@ def _canonical_columns():
             processed.c.status, processed.c.is_valid_ad)
 
 
-def _members_snapshot(db, run_id):
+def _members_snapshot(db, run_id, *, local_reasons=None):
     raw, processed = RawListing.__table__, ProcessedListing.__table__
     query = select(members.c.token, members.c.first_seen_at, *_canonical_columns()).select_from(
         members.outerjoin(raw, raw.c.token == members.c.token)
                .outerjoin(processed, processed.c.token == members.c.token)
     ).where(members.c.run_id == run_id)
-    return {row["token"]: _outcome(row, member=True) for row in db.execute(query).mappings()}
+    outcomes = {}
+    for row in db.execute(query).mappings():
+        outcome = _outcome(row, member=True)
+        outcomes[row["token"]] = outcome
+        if outcome == "LOCAL_REJECTED" and local_reasons is not None:
+            local_reasons[row["status"]] += 1
+    return outcomes
 
 
 def _backlog_snapshot(db, tokens):
@@ -215,7 +221,8 @@ def _write_members(db, run_id, outcomes):
 
 def _finish(db, row, metrics, stop_reason, *, recovery=False, new_attempt=None):
     """Called under row lock; snapshot + member statuses + final CAS in one transaction."""
-    outcomes = _members_snapshot(db, row["run_id"])
+    local_reasons = Counter()
+    outcomes = _members_snapshot(db, row["run_id"], local_reasons=local_reasons)
     counts = Counter(outcomes.values())
     finalized = sum(counts[s] for s in TERMINAL)
     all_final = finalized == len(outcomes)
@@ -227,6 +234,12 @@ def _finish(db, row, metrics, stop_reason, *, recovery=False, new_attempt=None):
                 and previous.get("complete") is True
                 and count_verified
                 and row["completion_reason"] == "PAGE_LIMIT")
+    # Membership/processing evidence is independent of complete list coverage.
+    # An interrupted or unconfirmed owner must not acquire evaluation rights.
+    member_scope_ok = (not recovery and count_verified and _crawl_closed(row)
+                       and row["tracking_integrity"] == "VALID"
+                       and previous.get("complete") is (row["crawl_status"] == "COMPLETE")
+                       and row["completion_reason"] in CLOSED_CRAWL_REASONS)
     clean_stop = stop_reason in NORMAL_STOPS or (recovery and stop_reason == "RECOVERED_SNAPSHOT")
     success = crawl_ok and all_final and clean_stop
     # Recovery never repairs invalid/unknown crawl integrity or promotes a
@@ -255,7 +268,9 @@ def _finish(db, row, metrics, stop_reason, *, recovery=False, new_attempt=None):
         "member_finalized": finalized,
         "remaining_member_pending": counts["PENDING"],
         "member_outcomes": {s: counts[s] for s in sorted(TERMINAL | {"PENDING", "DB_FAILED", "INCONSISTENT"})},
+        "local_rejection_reasons": dict(sorted(local_reasons.items())),
         "crawl_evidence_valid": crawl_ok,
+        "member_scope_verified": member_scope_ok,
         "attempt_metrics": None, "backlog_outcomes": None, "backlog_finalized": None,
         "backlog_scope": "OBSERVED_SELECTED_TOKENS_ONLY",
         "backlog_snapshot_available": False,
@@ -289,9 +304,9 @@ def _finish(db, row, metrics, stop_reason, *, recovery=False, new_attempt=None):
         baseline = _optional_snapshot(db, lambda: load_baseline(db, row), monitor=monitor, name="baseline")
         try:
             previous["health"] = monitor.report(outcomes, baseline,
-                natural=success and row["trigger_type"] == "SCHEDULED" and not recovery,
+                natural=member_scope_ok and row["trigger_type"] == "SCHEDULED",
                 collector_complete=not metrics.observation_failed,
-                evidence_valid=crawl_ok and count_verified)
+                evidence_valid=member_scope_ok)
         except Exception:
             # Unknown diagnostics cannot roll back already verified outcomes.
             previous["health"] = unavailable_report(previous.get("health"))
@@ -320,6 +335,15 @@ def _finish(db, row, metrics, stop_reason, *, recovery=False, new_attempt=None):
             "MEMBER_OUTCOMES_INCOMPLETE" if not all_final else stop_reason)
     _change(db, row, **values)
     db.commit()
+    # Only emit committed, verified canonical outcomes here.
+    log_summary(f"PROCESSING SUMMARY: members={len(outcomes)} count_verified={count_verified} "
+          f"finalized={finalized} outcomes={summary['member_outcomes']} "
+          f"local_reasons={summary['local_rejection_reasons']} "
+          f"global_pending={summary['global_pending_at_finalization']}")
+    if monitor is not None:
+        assessment = (previous.get("health") or {}).get("assessment") or {}
+        log_summary(f"HEALTH SUMMARY: severity={assessment.get('severity')} "
+                    f"baseline_runs={assessment.get('baseline_runs')} reasons={assessment.get('reason_codes')}")
     return dict(summary, run_status=overall, processing_status=proc_status)
 
 

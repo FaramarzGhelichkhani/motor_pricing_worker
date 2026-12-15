@@ -40,19 +40,13 @@ class Config:
 CONFIG = Config()
 
 
-def reference(now=NOW, *, cut=None, release_id='release-a', checksum=HASH, prices=None, day=None):
+def reference(now=NOW, *, cut=None, version='bundle-a', checksum=HASH, day=None):
     cut = cut or now
     day = day or now.date()
-    bundle = dict(reference_version='bundle-a', checksum=checksum, source_git_commit='c'*40,
+    bundle = dict(reference_version=version, checksum=checksum, source_git_commit=None,
         cutoff=(cut-timedelta(hours=1)).isoformat(), created_at=(cut-timedelta(minutes=40)).isoformat(),
         effective_jalali_year=1405, identity_hash='b'*64)
-    pin = dict(release_id=release_id, audit_run_id='audit-a',writer_run_id='writer-a',audit_sha256='d'*64,
-        date=day.isoformat(),algorithm='test-scientific-reference',price_unit='TOMAN',
-        published_at=(cut-timedelta(minutes=10)).isoformat(),expires_at=(cut+timedelta(hours=2)).isoformat(),
-        key_fingerprints={'a'*64:'b'*64})
-    return ref.freeze_metadata(bundle, 'receipt-a', pin, evaluation_day=day, cutoff=cut, now=now,
-        max_age_minutes=180, keys=[KEY], cells={KEY:[dict(id=1,price_mid=200000000)] if prices is None else prices},
-        histories={KEY[:5]:[dict(id=2,date=day.isoformat())]}, pinned={KEY})
+    return ref.reference_metadata(bundle, version, evaluation_day=day, cutoff=cut, now=now)
 
 
 def ready(first=NOW, now=NOW):
@@ -85,36 +79,30 @@ class ReferenceTests(TestCase):
     def test_new_day_is_new_evaluation_not_retry(self):
         prior = reference()
         tomorrow = NOW+timedelta(days=1)
-        renewed = reference(tomorrow,release_id='release-b',checksum='e'*64)
-        self.assertNotEqual(prior['pin_sha256'],renewed['pin_sha256'])
+        renewed = reference(tomorrow,version='bundle-b',checksum='e'*64)
+        self.assertNotEqual(prior['reference'], renewed['reference'])
         self.assertEqual(renewed['evaluation_day'],tomorrow.date().isoformat())
-        with self.assertRaisesRegex(Error,'REFERENCE_EXPIRED'):
+        with self.assertRaisesRegex(Error,'FROZEN_REFERENCE_CHANGED'):
             ref.require_same_frozen(prior,renewed,tomorrow)
 
-    def test_same_cutoff_recheck_and_changed_price_or_pin(self):
+    def test_scientific_reference_change_still_detected(self):
         prior = reference()
         later = NOW+timedelta(minutes=1)
         ref.require_same_frozen(prior,reference(later,cut=NOW),later)
-        for changed in (reference(later,cut=NOW,release_id='new'),reference(later,cut=NOW,
-                prices=[dict(id=1,price_mid=210000000)]),reference(later,cut=NOW,checksum='f'*64)):
+        for changed in (reference(later,cut=NOW,version='new'),
+                        reference(later,cut=NOW,checksum='f'*64)):
             with self.assertRaisesRegex(Error,'FROZEN_REFERENCE_CHANGED'):
                 ref.require_same_frozen(prior,changed,later)
 
-    def test_future_and_mismatched_day_and_expiry_fail_closed(self):
+    def test_reference_has_no_age_or_price_release_deadline(self):
         prior = reference()
+        self.assertEqual(ref.validate_metadata(prior,NOW+timedelta(days=7)),prior)
         for key,value in (('evaluation_cutoff',(NOW+timedelta(seconds=1)).isoformat()),
-                          ('evaluation_day','2026-12-13'),('reference_deadline',(NOW+timedelta(days=7)).isoformat())):
+                          ('evaluation_day','invalid'),('reference_deadline',(NOW+timedelta(days=7)).isoformat())):
             with self.subTest(key=key),self.assertRaises(Error):
                 ref.validate_metadata(dict(prior,**{key:value}),NOW)
-        with self.assertRaisesRegex(Error,'REFERENCE_EXPIRED'):
-            ref.validate_metadata(prior,NOW+timedelta(hours=2))
         with self.assertRaises(Error):
-            ref.validate_metadata(dict(prior,price_evidence_sha256='not-a-hash'),NOW)
-
-    def test_price_hash_order_stability(self):
-        a = dict(id=1,price_mid=200000000)
-        b = dict(id=2,price_mid=210000000)
-        self.assertEqual(reference(prices=[a,b]),reference(prices=[b,a]))
+            ref.validate_metadata(dict(prior,reference=dict(prior['reference'],checksum='bad')),NOW)
 
 
 class LedgerTests(TestCase):
@@ -203,6 +191,28 @@ class LedgerTests(TestCase):
             self.reserve(current,[a,b])
         self.db.rollback()
 
+    def test_partial_crawl_can_reserve_and_finish_mixed_evaluation(self):
+        old = self.host(NOW-timedelta(hours=3),partial=True)
+        host = self.host(partial=True)
+        proc = dict(recovered=False,crawl_evidence_valid=False,member_count_verified=True,
+                    member_scope_verified=True)
+        for rid,_ in (old,host):
+            self.db.execute(update(runs).where(runs.c.run_id==rid).values(
+                crawl_status='PARTIAL',completion_reason='PAGE_LIMIT',metrics={'processing':proc}))
+        self.db.commit()
+        a=self.member(old,'old',ready(NOW-timedelta(hours=3),NOW))
+        b=self.member(host,'fresh',ready())
+        marker,req,rf=self.reserve(host,[a,b])
+        result=self.complete(host,marker,req,rf,NOW+timedelta(seconds=5),
+                             outcome=success(marker['candidate_ids']))
+        self.assertEqual(result['status'],'VALID')
+        self.assertEqual(self.state('old').status,'DECIDED')
+        self.assertEqual(self.state('fresh').status,'DECIDED')
+        row=self.db.execute(select(runs).where(runs.c.run_id==host[0])).mappings().one()
+        self.assertEqual(row['crawl_status'],'PARTIAL')
+        self.assertEqual(row['run_status'],'PARTIAL')
+        self.db.rollback()
+
     def test_valid_decision_all_members_and_real_usage_no_replay(self):
         host=self.host()
         a=self.member(host,'a',ready())
@@ -241,7 +251,7 @@ class LedgerTests(TestCase):
         later=NOW+timedelta(hours=3)
         newhost=self.host(later)
         a=self.reassess(a,later)
-        renewed=reference(later,release_id='release-b',checksum='e'*64)
+        renewed=reference(later,version='bundle-b',checksum='e'*64)
         next_marker,req2,rf2=self.reserve(newhost,[a],later,reference_value=renewed)
         origin=next_marker['origins']['a']
         self.assertEqual(origin['predecessor'],str(host[0]))
@@ -269,7 +279,7 @@ class LedgerTests(TestCase):
         host=self.host()
         a=self.member(host,'a',ready())
         marker,req,rf=self.reserve(host,[a])
-        changed=reference(NOW+timedelta(seconds=10),cut=NOW,release_id='new')
+        changed=reference(NOW+timedelta(seconds=10),cut=NOW,version='new')
         result=self.complete(host,marker,req,changed,NOW+timedelta(seconds=10),retry=True,
             outcome=success(marker['candidate_ids']))
         self.assertEqual(result['reason'],'INPUT_CHANGED_AFTER_REQUEST')

@@ -69,26 +69,25 @@ class RealContractTests(unittest.TestCase):
 
 
 class RealMarketReaderTests(unittest.TestCase):
-    def test_actual_market_fingerprint_and_no_silent_reference_switch(self):
+    def test_price_updates_are_not_part_of_scientific_reference_identity(self):
         engine = create_engine('sqlite:///:memory:')
         self.addCleanup(engine.dispose)
         create_market_tables(engine)
         db = Session(engine)
         self.addCleanup(db.close)
         now = base.NOW
-        history,cell,pin = market_fixture(base.KEY,now.date(),now-timedelta(minutes=10),now+timedelta(hours=1))
+        history,cell = market_fixture(base.KEY,now.date()-timedelta(days=3))
         seed(db,history,cell)
-        bundle = base.reference()['reference'].copy()
-        publication_id = bundle.pop('publication_id')
-        env = dict(WORKER_ENRICHMENT_MAX_AGE_MINUTES='180',OPPORTUNITY_RELEASE_PIN=json.dumps(pin))
-        with patch.dict(os.environ,env),patch.object(en,'_load_pin',return_value=(bundle,publication_id)):
-            frozen,_,_,cells,_,pinned = ref.load_current(db,evaluation_day=now.date(),cutoff=now,now=now,keys=[base.KEY])
-            self.assertEqual(cells[base.KEY][0]['price_mid'],200000000)
-            self.assertEqual(pinned,{base.KEY})
-            self.assertEqual(ref.reload_frozen(db,frozen,now=now+timedelta(seconds=1),keys=[base.KEY])[0],frozen)
-            self.assertFalse(db.in_transaction())
-            db.execute(update(m.S).where(m.S.c.id==cell['id']).values(price_mid=201000000))
-            db.commit()
-            with self.assertRaisesRegex(Error,'REFERENCE_UNAVAILABLE_OR_UNVERIFIED'):
-                ref.reload_frozen(db,frozen,now=now+timedelta(seconds=2),keys=[base.KEY])
-            self.assertFalse(db.in_transaction())
+        frozen = base.reference(now)
+        m.begin_read(db)
+        cells = m.read_prices(db,[base.KEY])
+        self.assertEqual(cells[base.KEY][0]['price_mid'],200000000)
+        db.rollback()
+        db.execute(update(m.S).where(m.S.c.id==cell['id']).values(price_mid=201000000))
+        db.commit()
+        m.begin_read(db)
+        cells = m.read_prices(db,[base.KEY])
+        self.assertEqual(cells[base.KEY][0]['price_mid'],201000000)
+        db.rollback()
+        ref.require_same_frozen(frozen,base.reference(now),now+timedelta(seconds=2))
+        self.assertFalse(db.in_transaction())

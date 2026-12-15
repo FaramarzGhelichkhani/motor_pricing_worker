@@ -1,10 +1,5 @@
-"""Phase 3 experimental file reference cache, never a canonical data source.
-
-The caller must supply a signed publication receipt, source commit, minimum capture cutoff
-and maximum age. No latest/previous fallback. Production storage, TTL, source
-provenance and single Update Main writer require separate approval.
-"""
-from datetime import datetime, timedelta, timezone
+"""Atomic current scientific reference, published only after Update Main succeeds."""
+from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
@@ -21,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 SCHEMA = 'reference-bundle-v1'
-RECEIPT_SCHEMA = 'reference-publication-v1'
+CURRENT_REFERENCE = 'current_reference.json'
 IDENTITY_COLUMNS = ('__brand_key', '__model_key', 'motorcycle_model_id', 'is_original')
 MAX_BYTES = 16 * 1024 * 1024  # prototype safety ceiling, not a production budget
 DTYPES = ('object', 'bool', 'boolean', 'int8', 'int16', 'int32', 'int64',
@@ -50,36 +45,6 @@ def _hash(value):
     for chunk in _json_chunks(value):
         digest.update(chunk)
     return digest.hexdigest()
-
-
-def _receipt_key(key):
-    if type(key) is not bytes or len(key) != 32:
-        raise ReferenceUnavailable('RECEIPT_KEY_REQUIRED')
-    return key
-
-
-def _issue_receipt(version, checksum, key):
-    # Only called after all publication barriers and cleanup succeed.
-    claims = {'schema': RECEIPT_SCHEMA, 'version': version, 'checksum': checksum,
-              'publication_id': uuid4().hex}
-    return dict(claims, signature=hmac.new(key, _json(claims), hashlib.sha256).hexdigest())
-
-
-def _verify_receipt(receipt, key):
-    key = _receipt_key(key)
-    if type(receipt) is not dict or set(receipt) != {'schema', 'version', 'checksum', 'publication_id', 'signature'}:
-        raise ReferenceUnavailable('PUBLICATION_RECEIPT_REQUIRED')
-    if (receipt['schema'] != RECEIPT_SCHEMA or
-            any(not isinstance(receipt[k], str) or not re.fullmatch(r'[0-9a-f]{64}', receipt[k])
-                for k in ('checksum', 'signature'))):
-        raise ReferenceUnavailable('PUBLICATION_RECEIPT_INVALID')
-    _version(receipt['version'])
-    _version(receipt['publication_id'])
-    claims = {k: v for k, v in receipt.items() if k != 'signature'}
-    expected = hmac.new(key, _json(claims), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(receipt['signature'], expected):
-        raise ReferenceUnavailable('PUBLICATION_RECEIPT_INVALID')
-    return claims
 
 
 def _write_bounded(handle, value):
@@ -286,7 +251,7 @@ def _peak_rss():
         return None
 
 
-def make_bundle(identity, copy_ref, registry, *, source_commit, cutoff, year, manifest, created_at=None):
+def make_bundle(identity, copy_ref, registry, *, cutoff, year, manifest, created_at=None, source_commit=None):
     _references(copy_ref, registry)
     cutoff = _utc(cutoff)
     created = _utc(created_at or datetime.now(timezone.utc))
@@ -294,7 +259,7 @@ def make_bundle(identity, copy_ref, registry, *, source_commit, cutoff, year, ma
         raise ReferenceUnavailable('REFERENCE_METADATA_INVALID')
     encoded_identity = _identity_encode(identity)
     payload = {'schema_version': SCHEMA, 'reference_version': uuid4().hex,
-               'source_git_commit': _commit(source_commit), 'cutoff': cutoff.isoformat(),
+               'source_git_commit': _commit(source_commit) if source_commit is not None else None, 'cutoff': cutoff.isoformat(),
                'created_at': created.isoformat(), 'effective_jalali_year': year,
                'identity_snapshot': encoded_identity, 'identity_hash': _hash(encoded_identity),
                'copy_price_reference': _encode(copy_ref), 'variant_registry': _encode(registry),
@@ -310,7 +275,8 @@ def _verify(bundle):
             not hmac.compare_digest(payload['identity_hash'], _hash(payload['identity_snapshot']))):
         raise ReferenceUnavailable('REFERENCE_CHECKSUM_OR_SCHEMA_MISMATCH')
     _version(payload['reference_version'])
-    _commit(payload['source_git_commit'])
+    if payload['source_git_commit'] is not None:
+        _commit(payload['source_git_commit'])
     if _parse_time(payload['created_at']) < _parse_time(payload['cutoff']):
         raise ReferenceUnavailable('REFERENCE_TIME_INVALID')
     if payload['runtime'] != _runtime():
@@ -330,14 +296,8 @@ def _verify(bundle):
                 variant_registry=registry, manifest=manifest, checksum=bundle['checksum'])
 
 
-def publish_bundle(directory, bundle, *, receipt_key):
-    """Publish immutable version and return signed receipt only after barriers.
-
-    A visible file is never proof of publication. Ambiguous failures may leave
-    an orphan file; do not discover, re-sign or overwrite it. The receipt must
-    be retained via a trusted channel independent of directory discovery.
-    """
-    key = _receipt_key(receipt_key)
+def publish_bundle(directory, bundle):
+    """Write and validate a temporary file before atomically replacing current."""
     path = _directory(directory)
     temp = None
     try:
@@ -345,43 +305,39 @@ def publish_bundle(directory, bundle, *, receipt_key):
             temp = Path(handle.name)
             size = _write_bounded(handle, bundle)
             verified = _verify(bundle)
-            version, checksum = verified['reference_version'], verified['checksum']
+            version = verified['reference_version']
             del verified
             handle.flush()
             os.fsync(handle.fileno())
-        os.link(temp, path / (version + '.json'))
-        temp.unlink()
+        os.replace(temp, path / CURRENT_REFERENCE)
         temp = None
-        _sync_directory(path)
+        # A directory sync failure after replace cannot undo a visible, complete
+        # file. The next reader still validates it; log durability uncertainty.
+        if os.name == 'posix':
+            try:
+                _sync_directory(path)
+            except OSError:
+                _safe_log('REFERENCE: current file replaced; directory sync unconfirmed')
+        return dict(version=version, publication_id=version), size
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)
-    return _issue_receipt(version, checksum, key), size
 
 
-def load_bundle(directory, receipt, *, receipt_key, expected_source_commit, expected_year, min_cutoff, max_age, now=None):
-    """Explicit pinned read. No fallback, no network, no fitting."""
+def load_bundle(directory, *, expected_year, now=None):
+    """Read the last successful publication; no scan, receipt, fit or age limit."""
     try:
-        if not isinstance(max_age, timedelta) or max_age <= timedelta(0):
-            raise ReferenceUnavailable('REFERENCE_TTL_REQUIRED')
-        claims = _verify_receipt(receipt, receipt_key)
-        version = claims['version']
         now = _utc(now or datetime.now(timezone.utc))
-        path = _directory(directory) / (version + '.json')
+        path = _directory(directory) / CURRENT_REFERENCE
         with path.open('rb') as handle:
             data = handle.read(MAX_BYTES + 1)
         if len(data) > MAX_BYTES:
             raise ReferenceUnavailable('REFERENCE_SIZE_LIMIT')
         value = _verify(json.loads(data))
-        cutoff = _parse_time(value['cutoff'])
-        created = _parse_time(value['created_at'])
-        if (value['reference_version'] != version or value['source_git_commit'] != _commit(expected_source_commit)
-                or not hmac.compare_digest(value['checksum'], claims['checksum'])):
-            raise ReferenceUnavailable('REFERENCE_PIN_MISMATCH')
         if type(expected_year) is not int or value['effective_jalali_year'] != expected_year:
             raise ReferenceUnavailable('REFERENCE_YEAR_MISMATCH')
-        if cutoff < _utc(min_cutoff) or created > now or now - cutoff > max_age:
-            raise ReferenceUnavailable('REFERENCE_STALE_OR_FUTURE')
+        if _parse_time(value['created_at']) > now:
+            raise ReferenceUnavailable('REFERENCE_FUTURE')
         return value
     except ReferenceUnavailable:
         raise
@@ -390,11 +346,9 @@ def load_bundle(directory, receipt, *, receipt_key, expected_source_commit, expe
 
 
 class ReferenceCapture:
-    def __init__(self, directory, source_commit, *, receipt_key):
+    def __init__(self, directory):
         self.directory = _directory(directory)
-        self.source_commit = _commit(source_commit)
-        self.receipt_key = _receipt_key(receipt_key)
-        self.receipt = None
+        self.publication = None
         self.cutoff = datetime.now(timezone.utc)  # conservative start, not a shared DB snapshot
         self.identity = None
         self.registry = None
@@ -427,22 +381,20 @@ class ReferenceCapture:
         self.counts['canonical_updated_rows'] = updated_rows
         manifest = {'status': 'CANONICAL_UPDATE_VERIFIED', 'fit_input_counts': dict(self.counts),
                     'timings': dict(self.timings), 'process_peak_rss_bytes': _peak_rss(), 'cutoff_semantics': 'CAPTURE_START_NOT_DB_SNAPSHOT',
-                    'identity_scope': 'NORMALIZED_VALID_CHILD_JOIN_ROWS', 'backend': 'FILE_PROTOTYPE'}
+                    'identity_scope': 'NORMALIZED_VALID_CHILD_JOIN_ROWS', 'backend': 'ATOMIC_CURRENT_FILE'}
         begin = time.perf_counter()
         cpu_begin = time.process_time()
         rss_before = _peak_rss()
-        bundle = make_bundle(self.identity, price_reference, self.registry, source_commit=self.source_commit,
+        bundle = make_bundle(self.identity, price_reference, self.registry,
                              cutoff=self.cutoff, year=year, manifest=manifest)
-        receipt, size = publish_bundle(self.directory, bundle, receipt_key=self.receipt_key)
-        # Trusted operator/log handoff, never a receipt reconstructed from the file.
-        # The signing key is not logged or serialized in the bundle.
-        print('REFERENCE: published ' + _json({'receipt': receipt, 'bytes': size,
+        publication, size = publish_bundle(self.directory, bundle)
+        self.publication = publication
+        print('REFERENCE: published ' + _json({'publication': publication, 'bytes': size,
               'export_wall_seconds': time.perf_counter()-begin,
               'export_cpu_seconds': time.process_time()-cpu_begin,
               'process_peak_rss_before_bytes': rss_before,
               'process_peak_rss_after_bytes': _peak_rss()}).decode('utf-8'), flush=True)
-        self.receipt = receipt
-        return receipt
+        return publication
 
 
 def _safe_log(message):
@@ -456,8 +408,7 @@ def open_capture():
     if os.getenv('WORKER_REFERENCE_EXPORT_ENABLED', 'false').strip().lower() not in ('1', 'true', 'yes'):
         return None
     try:
-        return ReferenceCapture(os.environ['WORKER_REFERENCE_CACHE_DIR'], os.environ['WORKER_REFERENCE_SOURCE_COMMIT'],
-                                receipt_key=bytes.fromhex(os.environ['WORKER_REFERENCE_RECEIPT_KEY']))
+        return ReferenceCapture(os.environ['WORKER_REFERENCE_CACHE_DIR'])
     except Exception:
         _safe_log('REFERENCE: capture unavailable; canonical update unchanged')
         return None

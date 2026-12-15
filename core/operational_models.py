@@ -6,6 +6,32 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB
 
+# A normal crawler return can be partial without compromising inserted members.
+CLOSED_CRAWL_REASONS = frozenset(("PAGE_LIMIT", "EMPTY_LIST_UNVERIFIED", "PAGINATION_END_UNVERIFIED"))
+
+
+def verified_member_scope(row):
+    """Terminal natural membership evidence, not full coverage of Divar pages."""
+    metrics = row.get("metrics")
+    proc = metrics.get("processing") if isinstance(metrics, dict) else None
+    if (row.get("tracking_integrity") != "VALID"
+            or row.get("run_status") not in ("SUCCESS", "PARTIAL")
+            or row.get("finished_at") is None
+            or not isinstance(proc, dict) or proc.get("recovered") is not False
+            or proc.get("member_count_verified") is not True):
+        return False
+    if "member_scope_verified" not in proc:
+        # Preserve already verified complete sources; never upgrade old partial
+        # crawls retrospectively (their health evidence was not collected under
+        # the new contract).
+        return row.get("crawl_status") == "COMPLETE" and proc.get("crawl_evidence_valid") is True
+    return (proc["member_scope_verified"] is True
+            and row.get("crawl_status") in ("COMPLETE", "PARTIAL")
+            and row.get("crawl_finished_at") is not None
+            and row.get("process_finished_at") is not None
+            and row.get("completion_reason") in CLOSED_CRAWL_REASONS)
+
+
 operational_metadata = MetaData(schema="public")
 json_type = JSON().with_variant(JSONB(), "postgresql")
 

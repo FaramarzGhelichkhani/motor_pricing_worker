@@ -86,7 +86,7 @@ class DetectorTests(unittest.TestCase):
             self.assertIsNone(reason)
             self.assertIn(code, result['risk_codes'])
             self.assertEqual(result['key'], KEY)
-            self.assertEqual(d.shortlist([result], {KEY: [cell()]}, {KEY})[0][0]['token'], 'a')
+            self.assertEqual(d.shortlist([result], {KEY: [cell()]})[0][0]['token'], 'a')
         for change, code in (({'engine_condition': 'نیاز به تعمیر'}, 'SEVERE_ENGINE_REPAIR_REVIEW'),
                              ({'document_status': 'بدون مدارک'}, 'MISSING_DOCUMENTS_REVIEW'),
                              ({'document_status': 'فاقد مدارک'}, 'MISSING_DOCUMENTS_REVIEW')):
@@ -120,10 +120,10 @@ class DetectorTests(unittest.TestCase):
 
     def test_shortlist_exact_order_and_cap(self):
         candidates = [dict(token=f'{i:02}', key=KEY, price=120_000_000, risk_codes=[], input_sha256='a'*64) for i in reversed(range(35))]
-        selected, decisions, counts = d.shortlist(candidates, {KEY: [cell()]}, {KEY})
+        selected, decisions, counts = d.shortlist(candidates, {KEY: [cell()]})
         self.assertEqual(len(selected), 30)
         self.assertEqual([x['token'] for x in selected], [f'{i:02}' for i in range(30)])
         self.assertEqual(counts['QUALIFIED'], 35)
         self.assertEqual(counts['strict_absolute_with_floor'], 35)
         self.assertEqual(decisions['34']['status'], 'SHORTLIST_LIMIT')
-        self.assertEqual(d.shortlist(candidates, {}, set())[1]['00']['reason'], 'PIN_SCOPE_MISSING')
+        self.assertEqual(d.shortlist(candidates, {})[1]['00']['reason'], 'NO_SURFACE')
