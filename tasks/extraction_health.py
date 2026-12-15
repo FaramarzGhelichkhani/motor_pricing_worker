@@ -91,6 +91,7 @@ class HealthMonitor:
         self.stage_start = {}
         self.optional_errors = Counter()
         self.notification_preview_callback = None
+        self.notification_critical_callback = None
         self.notification_critical_previews = []
 
     def note_optional_error(self, name, exc):
@@ -154,6 +155,13 @@ class HealthMonitor:
             if self.notification_preview_callback is not None:
                 try:
                     self._preview_critical(self.crawl_report()['assessment'])
+                except Exception:
+                    pass
+            # This checkpoint is called only after the crawler rolls back its
+            # failed page transaction. Never dispatch from report()/finalization.
+            if self.notification_critical_callback is not None:
+                try:
+                    self.notification_critical_callback(self.crawl_report()['assessment'])
                 except Exception:
                     pass
 

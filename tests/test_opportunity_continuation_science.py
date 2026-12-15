@@ -90,7 +90,7 @@ class RecoveryDBTests(unittest.TestCase):
             r.recover_pending(self.db,context,processor,batch_size=1,max_batches=1)
         self.assertEqual(len(calls),1)
 
-    def _single_flag_cycle(self, enabled):
+    def _single_flag_cycle(self, enabled, *, recovery_failure=False):
         # Real tracked insert, canonical finalization and backlog selection.
         # Only HTTP, AI processing and the optional preparation/dispatch are fake.
         from core.models import CrawlerState
@@ -106,6 +106,10 @@ class RecoveryDBTests(unittest.TestCase):
         self.add(old,'old-open',old_time)
         self.db.execute(insert(RawListing).values(token='old-open',raw_json='{}',
                                                  is_processed=0,crawled_at=old_time))
+        if recovery_failure:
+            # A normal backlog row has no opportunity membership.
+            self.db.execute(insert(RawListing).values(token='generic-backlog',raw_json='{}',
+                is_processed=0,crawled_at=old_time-timedelta(hours=1)))
         self.db.commit()
         flags = dict(OPPORTUNITY_ENABLED='true' if enabled else 'false',
                      WORKER_OPPORTUNITY_PREPARATION_ENABLED='false' if enabled else 'true',
@@ -122,28 +126,37 @@ class RecoveryDBTests(unittest.TestCase):
             'pagination':{'data':{'page':2}}}
         http.get.return_value.status_code = 200
         http.get.return_value.json.return_value = fixture()
+        prepare_options = ({'wraps':c.prepare_cycle} if recovery_failure else
+                           {'return_value':({'status':'COMPLETE'},set())})
+        select_options = ({'side_effect':RuntimeError('synthetic recovery query failure')} if recovery_failure else
+                          {'wraps':r.selection})
         with patch.dict(os.environ, flags):
             ctx = tracking.create_run(self.db)
             with patch('core.config.TARGET_PAGE',1), patch('core.database.get_db',return_value=iter([self.db])), \
                     patch('pipeline._00_crawler.get_crawler_session',return_value=http), patch('main.time.sleep'), \
                     patch('tasks.process_batch.run_processing_cycle',return_value=0) as processor, \
                     patch.object(r,'preflight',wraps=r.preflight) as preflight, \
-                    patch.object(c,'prepare_cycle',return_value=({'status':'COMPLETE'},set())) as prepare, \
+                    patch.object(r,'selection',**select_options), \
+                    patch.object(c,'prepare_cycle',**prepare_options) as prepare, \
                     patch.object(dispatch,'run_configured_shadow',return_value={'status':'VALID'}) as rank, \
                     patch.object(legacy,'run_shadow_opportunity') as old_path:
                 main.job_crawl_and_process((ctx.run_id,ctx.attempt_id))
             self.assertEqual(preflight.call_count,int(enabled))
             self.assertEqual(prepare.call_count,int(enabled))
-            self.assertEqual(rank.call_count,int(enabled))
+            self.assertEqual(rank.call_count,int(enabled and not recovery_failure))
             old_path.assert_not_called()
-            self.assertEqual([tuple(call.kwargs['tokens']) for call in processor.call_args_list],
-                             [('fresh',)] if enabled else [('fresh',),('old-open',)])
+            expected_batches = ([('fresh',),('generic-backlog',)] if recovery_failure else
+                                [('fresh',)] if enabled else [('fresh',),('old-open',)])
+            self.assertEqual([tuple(call.kwargs['tokens']) for call in processor.call_args_list],expected_batches)
             self.assertEqual((http.post.call_count,http.get.call_count),(1,1))
             self.assertEqual(self.row(ctx.run_id)['run_status'],'PARTIAL')
             member = self.db.execute(select(M).where(M.c.token=='fresh')).mappings().one()
             self.assertEqual(member['opportunity_stage'],'PROCESSING' if enabled else None)
             self.assertEqual(member['opportunity_status'],'PENDING' if enabled else None)
             self.db.rollback()
+
+    def test_recovery_query_failure_does_not_stop_generic_backlog(self):
+        self._single_flag_cycle(True,recovery_failure=True)
 
     def test_master_enabled_uses_continuation_and_protects_open_members(self):
         self._single_flag_cycle(True)

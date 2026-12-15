@@ -95,6 +95,18 @@ class AtomicRecoveryCases:
                 self.assertEqual(outcome,'PROCESSED_OK')
                 self.assertIsNotNone(recovery.member_health(db,member,src,canonical,outcome))
 
+    def test_processor_exception_escaping_recovery_stops_pass(self):
+        from tasks.cycle_tracking import CompletionUnconfirmed
+        from opportunities import continuation_cohort as cohort
+        processor,old,context = self.fixture()
+        with patch.object(cohort,'prepare') as prepare:
+            with self.assertRaisesRegex(CompletionUnconfirmed,'RECOVERY_PROCESSOR_OUTCOME_UNCONFIRMED'):
+                cohort.prepare_cycle(self.db,context,
+                    lambda *a,**kw: (_ for _ in ()).throw(RuntimeError('synthetic processor failure')),
+                    batch_size=1)
+        prepare.assert_not_called()
+        self.verify_atomic(old,context,False)
+
     def test_crash_after_terminal_commit_preserves_witness(self):
         processor,old,context = self.fixture()
         with self.assertRaises(SystemExit):

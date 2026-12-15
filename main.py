@@ -26,6 +26,7 @@ def job_crawl_and_process(tracking_ids=None):
     processing = None
     processing_active = False
     monitor = None
+    post_stats = None
     opportunity_enabled = os.getenv("OPPORTUNITY_ENABLED", "false").strip().lower() in ("1", "true", "yes")
     try:
         if opportunity_enabled:
@@ -47,6 +48,10 @@ def job_crawl_and_process(tracking_ids=None):
                         try:
                             from opportunities.notification_shadow import critical_preview_callback
                             monitor.notification_preview_callback = critical_preview_callback(context)
+                            if health_alert_delivery_enabled():
+                                from opportunities.notification_live import send_enabled, critical
+                                if send_enabled('EXTRACTION_CRITICAL'):
+                                    monitor.notification_critical_callback = lambda assessment: critical(context, assessment, checkpoint=True)
                         except Exception:
                             print('CRITICAL NOTIFICATION SHADOW: unavailable', flush=True)
                     observe(monitor, "start_stage", "crawl")
@@ -156,6 +161,17 @@ def job_crawl_and_process(tracking_ids=None):
             processing_active = False  # never blindly replay an uncertain finalization
             outcome = finalize_run(db, context, processing, stop_reason)
             print(f"TRACKING: processing finalized run_status={outcome['run_status']}", flush=True)
+            # The health decision is durable now; do not defer critical alerts
+            # until after Recovery, ranking or backlog. Final fallback dedups.
+            if monitor is not None and health_alert_delivery_enabled() and not db.in_transaction():
+                try:
+                    from opportunities.notification_live import critical_final
+                    critical_final(context)
+                except Exception:
+                    print('BALE: final health alert unavailable',flush=True)
+            post_stats = dict(opportunity_status='NOT_RUN' if opportunity_enabled else 'DISABLED',
+                              backlog_status='NOT_RUN')
+            post_start = (time.perf_counter(),time.process_time())
             if opportunity_enabled:
                 # Continuation is the only automatically scheduled opportunity path.
                 if (context.valid and outcome['run_status'] in ('SUCCESS', 'PARTIAL')
@@ -163,28 +179,35 @@ def job_crawl_and_process(tracking_ids=None):
                     from opportunities.continuation_cohort import prepare_cycle
                     report, recovered_tokens = prepare_cycle(
                         db, context, run_processing_cycle, batch_size=BATCH_SIZE,
-                        pause=lambda: time.sleep(5))
+                        pause=lambda: time.sleep(5), stats=post_stats)
+                    post_stats['opportunity_status'] = report['status']
                     attempted.update(recovered_tokens)
                     print(f"CONTINUATION PREPARATION: status={report['status']}", flush=True)
                     if report['status'] == 'COMPLETE' and os.getenv(
                             'OPPORTUNITY_LLM_ENABLED', 'false').strip().lower() in ('1','true','yes'):
                         from opportunities.continuation_dispatch import run_configured_shadow
                         ranked = run_configured_shadow(db, context)
+                        post_stats['ranking_status'] = ranked['status']
                         print(f"CONTINUATION LLM SHADOW: status={ranked['status']}", flush=True)
                 else:
+                    post_stats['opportunity_status'] = 'SOURCE_UNVERIFIED'
                     print("CONTINUATION PREPARATION: source run unverified", flush=True)
         if fresh_first:
             # Failure here cannot re-finalize or alter the completed source Run.
             try:
                 from tasks.processing_selection import process_selected, verify_backlog_owner
-                _, backlog_seen = process_selected(
+                backlog_finalized, backlog_seen = process_selected(
                     db, run_processing_cycle, run_id=None, batch_size=BATCH_SIZE,
                     max_batches=int(os.getenv('WORKER_BACKLOG_MAX_BATCHES', '2')),
                     exclude=attempted, exclude_open_opportunities=opportunity_enabled,
                     verify=lambda: verify_backlog_owner(db, context),
                     pause=lambda: time.sleep(5))
+                post_stats.update(backlog_status='COMPLETE',backlog_attempted=len(backlog_seen-attempted),
+                                  backlog_finalized=backlog_finalized)
             except Exception:
                 db.rollback()
+                if post_stats is not None:
+                    post_stats['backlog_status'] = 'UNAVAILABLE'
                 print('BACKLOG: bounded pass unavailable; source outcome unchanged', flush=True)
     except Exception as e:
         if monitor is not None:
@@ -200,6 +223,26 @@ def job_crawl_and_process(tracking_ids=None):
         raise
     finally:
         db.close()
+        if context is not None:
+            # No additional notification/metric writes after an unsafe pass.
+            if sys.exc_info()[0] is None and post_stats is not None and os.getenv(
+                    'DAILY_REPORT_ENABLED','false').strip().lower() in ('true','1','yes'):
+                try:
+                    from opportunities.notification_live import record_post_processing
+                    from tasks.extraction_health import _peak_rss_bytes
+                    post_stats.update(wall_seconds=round(time.perf_counter()-post_start[0],6),
+                        cpu_seconds=round(time.process_time()-post_start[1],6),peak_rss_bytes=_peak_rss_bytes())
+                    record_post_processing(context,post_stats)
+                except Exception:
+                    print('DAILY REPORT: post-processing metrics unavailable',flush=True)
+            if (health_alert_delivery_enabled() and
+                    (sys.exc_info()[0] is None or
+                     (post_stats is None and not isinstance(sys.exc_info()[1], TrackingAbort)))):
+                try:
+                    from opportunities.notification_live import critical_final
+                    critical_final(context)
+                except Exception:
+                    print('BALE: final health alert unavailable',flush=True)
         if context is not None and os.getenv('DAILY_REPORT_ENABLED', 'false').strip().lower() in ('1', 'true', 'yes'):
             # Shadow report only, separate short operational session; no delivery.
             try:
@@ -249,6 +292,9 @@ def run_child_job(name, tracking_ids=None, without_tracking=False):
     elif name == "update_main":
         from tasks.update_processed_listings import update_main
         update_main()
+    elif name == "notifications":
+        from opportunities.notification_live import run_tick
+        run_tick()
     else:
         raise SystemExit(f"Unknown Worker job: {name}")
 
@@ -348,6 +394,21 @@ def register_crawl_job(at):
     return job
 
 
+def health_alert_delivery_enabled():
+    # Keep optional delivery imports off the default Shadow hot path.
+    return all(os.getenv(name,'false').strip().lower() in ('true','1','yes')
+               for name in ('BALE_ENABLED','DIVAR_HEALTH_MONITORING_ENABLED',
+                            'DIVAR_HEALTH_ALERT_ENABLED','DIVAR_HEALTH_ALERT_SEND_ENABLED'))
+
+
+def notification_jobs_requested():
+    # Keep the parent lightweight and every notification send flag default off.
+    flag = lambda name: os.getenv(name,'false').strip().lower() in ('true','1','yes')
+    return (flag('OPPORTUNITY_ENABLED') and flag('OPPORTUNITY_SEND_ENABLED')
+            or flag('DAILY_REPORT_ENABLED') and flag('DAILY_REPORT_SEND_ENABLED')
+            or flag('DIVAR_HEALTH_ALERT_ENABLED') and flag('DIVAR_HEALTH_ALERT_SEND_ENABLED'))
+
+
 def register_jobs():
     if active_version() == EIGHT_SCHEDULE_VERSION:
         from datetime import datetime
@@ -367,6 +428,10 @@ def register_jobs():
             register_crawl_job(at)
         else:
             schedule.every().day.at(at).do(run_scheduled_job, "crawl_and_process")
+    # Same blocking serial scheduler, no second service or parallel dispatcher.
+    # This job is not registered at all for a normal Shadow deployment.
+    if notification_jobs_requested():
+        schedule.every(1).minutes.do(run_scheduled_job, "notifications")
 
 
 def stop_scheduler(signum, frame):

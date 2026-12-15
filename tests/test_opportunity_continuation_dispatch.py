@@ -182,3 +182,33 @@ class ShadowDispatchTests(TestCase):
         self.assertEqual(self.state('a').status,'DECIDED')
         self.assertEqual(self.invoke(provider),result)
         provider.assert_called_once()
+
+    def test_delivery_metadata_failure_cannot_block_valid_evaluation(self):
+        from opportunities import notification_live as live
+        self.setup_driver()
+        reply = json.dumps(base.success({'c01':'a'})['decision'],ensure_ascii=False)
+        provider = Mock(return_value=llm.Reply('OK',reply,100,32000))
+        with patch.dict('os.environ',{'OPPORTUNITY_SEND_ENABLED':'true','OPPORTUNITY_SHADOW_MODE':'false'}), \
+                patch.object(live,'delivery_intent',side_effect=RuntimeError('synthetic notification failure')):
+            result = self.invoke(provider)
+        self.assertEqual(result['status'],'VALID',result)
+        self.assertNotIn('delivery_ready',result)
+        self.assertEqual(self.state('a').status,'DECIDED')
+        provider.assert_called_once()
+
+    def test_delivery_seal_failure_keeps_scientific_result(self):
+        from opportunities import notification_live as live
+        self.setup_driver()
+        reply = json.dumps(base.success({'c01':'a'})['decision'],ensure_ascii=False)
+        provider = Mock(return_value=llm.Reply('OK',reply,100,32000))
+        def fail(final,*args):
+            final['delivery_ready']={'incomplete':True}
+            raise RuntimeError('synthetic seal error')
+        with patch.dict('os.environ',{'OPPORTUNITY_SEND_ENABLED':'true','OPPORTUNITY_SHADOW_MODE':'false'}), \
+                patch.object(live,'delivery_intent',return_value={'synthetic':True}), \
+                patch.object(live,'seal_delivery',side_effect=fail):
+            result = self.invoke(provider)
+        self.assertEqual(result['status'],'VALID',result)
+        self.assertNotIn('delivery_ready',result)
+        self.assertEqual(self.state('a').status,'DECIDED')
+        provider.assert_called_once()

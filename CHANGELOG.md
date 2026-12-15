@@ -1,5 +1,11 @@
 # Changelog
 
+## Live Bale notification wiring (default off)
+
+- Wire sealed mixed-result authorization, verified admin-group delivery, independent daily report and critical alerts through durable Outbox and an opt-in serial maintenance job. Retain all scientific and no-replay guards.
+- Include confirmed post-processing Recovery/Backlog and fresh/recovered shortlist/ranking counts. No production activation; existing migrations only.
+
+
 ## Single opportunity master switch
 
 - Use `OPPORTUNITY_ENABLED` for tracked membership, recovery, mixed preparation and dispatch. Remove the separate Preparation flag and automatic legacy branch; preserve other preflight and provider gates, TTL and backlog behavior.

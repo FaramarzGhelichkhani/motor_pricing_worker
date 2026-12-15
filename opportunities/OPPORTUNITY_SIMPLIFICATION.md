@@ -40,7 +40,7 @@ supersedes the manual pin/receipt/age and old preparation-flag clauses in the ea
 - Retain canonical/health/scientific reference consistency, watchlist, member
   TTL, provider quota, request identity, ownership, no replay and Shadow-only gates.
   Old prepared v1 reports are not replayed with the new v2 contract.
-- No changes to Estimator, model algorithms, Writer, schedule times or live Bale.
+- No changes to Estimator, model algorithms, Writer or existing crawl/maintenance schedule times.
 
 ## Single opportunity switch
 
@@ -64,6 +64,76 @@ supersedes the manual pin/receipt/age and old preparation-flag clauses in the ea
   will now select the mixed path, not the legacy path. Remove the obsolete setting
   only in a separately reviewed deployment.
 
+## Failure isolation after canonical finalization
+
+- Ordinary Recovery selection/read or mixed preparation failures roll back the
+  remaining opportunity transaction and recheck canonical backlog ownership.
+  The child skips LLM for that pass and may proceed to the existing bounded
+  generic backlog. Already committed canonical results remain unchanged.
+- Preserve the full selected recovery scope in the backlog exclusion set,
+  including when a later preparation fails or an old member expires mid-pass.
+  Open/reserved members remain protected by the existing selector.
+- Lost/unverified host ownership, replay attempts, missing atomic terminal proof,
+  unconfirmed rollback/commit, or an exception escaping the recovery processor
+  still stop the child. No second recovery/dispatch, automatic reconciliation,
+  state reset or fabricated preparation result is persisted. A confirmed STARTED
+  marker remains as evidence; later eligible members follow the existing rules.
+
+## Live Bale and daily reporting (development, default off)
+
+Live authorization is a separate, newly sealed result, not a rewrite of the
+scientific Shadow evaluation or canonical Run. At LLM reservation capture the
+explicit current delivery intent bound to the approved numeric destination and
+attempt. On VALID completion only, seal the immutable result and per-token
+canonical evidence in that same commit. Historical Shadow results without that
+seal are never reserved. At reserve/claim verify the original owner, exact
+preparation, DECIDED member revision, first-seen/expiry and current canonical
+inputs/health. No reread of prices, Reference or new LLM call just to deliver.
+A changed candidate is withheld; no reranking or fabricated live approval.
+
+Configuration (values below are safe defaults; do not activate without review):
+
+    BALE_ENABLED=false
+    BALE_BOT_TOKEN=<secret>
+    BALE_CHAT_ID=<approved numeric admin group>
+    OPPORTUNITY_SHADOW_MODE=true
+    OPPORTUNITY_SEND_ENABLED=false
+    DAILY_REPORT_ENABLED=false
+    DAILY_REPORT_SEND_ENABLED=false
+    DIVAR_HEALTH_ALERT_ENABLED=false
+    DIVAR_HEALTH_ALERT_SEND_ENABLED=false
+
+For report-only use both DAILY_REPORT flags and BALE_ENABLED; leave opportunity
+Shadow on. For critical pilot use both health-alert flags and health monitoring
+and BALE_ENABLED. For live opportunities explicitly set SHADOW_MODE=false,
+OPPORTUNITY_SEND_ENABLED=true and BALE_ENABLED=true, in addition to the existing
+master, LLM and approval flags. Shadow or invalid delivery settings cannot turn
+a past result into a live one and do not interrupt scientific processing.
+Fallback remains prohibited. No schema change beyond existing migrations 003–005.
+
+Serial notification maintenance child every minute only when at least one
+delivery capability is requested. Existing crawl/estimator/Update Main slots
+are unchanged; a long serial job can delay notifications and a notification tick can delay a due job. At most six dispatch attempts per tick across all days, plus bounded getChat checks. At most bounded recent
+days per pass; no older catch-up opportunity creation. The closing Run is part
+of the previous Tehran operational day; close once after terminal midnight Run
+and eligible opportunity dispatch, or after a 90-minute grace deadline even
+if all slots were missed. Reports remain pending for 24 hours; critical alerts
+for 3 hours. Distinct existing CRITICAL causes deduplicate per day with a 6-hour
+cross-midnight cooldown. No recovery/normal alert; normal/warning status is in
+the daily report. These time/cooldown defaults require owner review. Existing
+15/30 reservation caps, immutable member TTL, 90s lease and explicit retry-only
+policy remain. Expired/unknown messages never replay; no refund. Only verified
+admin-group getChat responses permit transport. No credentials or payloads in logs.
+
+Report adds actual confirmed post-canonical Recovery and generic Backlog counts,
+fresh/recovered shortlist and validated ranking counts, and late previous-day
+completion count when closure evidence exists. Unknown counts stay unknown.
+Processor token/cost and exact underlying HTTP attempt counts are not collected.
+Report records delivery counts at closure, not future final delivery status.
+A configuration change requires restarting the old child/scheduler; disable all
+send flags before rollback and retain Outbox and historical reservations.
+No direct live API test, production migration or deployment authorized here.
+
 ## ENV changes
 
 Remove the following obsolete settings from the next reviewed deployment
@@ -78,7 +148,7 @@ Remove the following obsolete settings from the next reviewed deployment
 - `WORKER_ENRICHMENT_MAX_AGE_MINUTES`
 - `WORKER_OPPORTUNITY_PREPARATION_ENABLED`
 
-No new ENV or DB schema. All other feature flags remain unchanged. Keep delivery
+Two new independent default-off send flags (DAILY_REPORT_SEND_ENABLED and DIVAR_HEALTH_ALERT_SEND_ENABLED); existing BALE credentials/gates are activated by code only. No new DB schema. All other feature flags remain unchanged. Keep delivery
 disabled until a separate reviewed activation. Rollback uses the prior code and
 its prior configuration; the new current file does not replace old versioned files.
 
@@ -99,3 +169,12 @@ Also check the single master switch with the removed flag unset or contradictory
 preflight prerequisites, atomic member registration, disabled-mode backlog and
 independent LLM approval. No production crawler, estimator, Gemini or Bale call
 is needed for these tests.
+
+## Integration review guards
+
+Delivery intent/seal or preview failures cannot prevent committing a valid
+scientific evaluation. Missing or partial delivery metadata is never sendable.
+Default Shadow does not load the live delivery path from LLM or health hooks.
+Recheck the terminal host contract after an ordinary preparation/recovery
+failure before generic backlog; mismatched canonical/member state and CAS
+failures remain unsafe, not ordinary read errors.

@@ -66,6 +66,12 @@ new dependencies, real Bale calls or real Gemini calls.
   Critical reserve accepts explicit incident identity, TTL and authorization;
   dedup within day, cross-day cooldown/recovery policy still open.
 
+## Historical activation barrier (superseded for code development)
+
+The later Live wiring in OPPORTUNITY_SIMPLIFICATION.md implements the dispatcher,
+separate delivery authorization, group verification, closure and independent
+send gates. Production acceptance and actual delivery remain separately gated.
+
 ## Deliberate activation barrier / remaining work
 
 The current evaluation_status is BLOCKED and Phase 5/6 are SHADOW. No

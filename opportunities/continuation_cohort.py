@@ -283,27 +283,31 @@ def prepare(db, context, old_tokens, *, now=None):
     from . import market as m
     now = now or datetime.now(timezone.utc)
     ledger.begin_write(db)
-    host = ledger._host(db,context.run_id,context.attempt_id)
+    host = recovery.pass_host(db,context)
     marker = host['metrics'].get(recovery.RECOVERY_FIELD)
     if (not isinstance(marker,dict) or marker.get('status') != 'STARTED'
             or marker.get('old_tokens') != list(old_tokens) or marker.get('attempt_id') != str(context.attempt_id)
             or FIELD in host['metrics'] or 'llm_reranking' in host['metrics'] or 'opportunity' in host['metrics']):
-        db.rollback()
-        raise Error('PREPARATION_ALREADY_RECORDED')
-    db.rollback()
+        recovery.rollback_pass(db)
+        raise recovery.UnsafePass('PREPARATION_ALREADY_RECORDED')
+    recovery.rollback_pass(db)
     m.begin_read(db)
     try:
         snapshot = load_snapshot(db,host,old_tokens,now)
     finally:
-        db.rollback()
+        recovery.rollback_pass(db)
     report = compute(db,host,snapshot,now)
     if set(report['members']) != set(snapshot.states):
         raise Error('MIXED_DECISION_COVERAGE_INVALID')
     ledger.begin_write(db)
-    current = ledger._host(db,context.run_id,context.attempt_id)
+    current = recovery.pass_host(db,context)
     if current['metrics'] != host['metrics']:
-        raise Error('PREPARATION_HOST_CHANGED')
-    compare_snapshots(snapshot,load_snapshot(db,current,old_tokens,now,lock=True))
+        raise recovery.UnsafePass('PREPARATION_HOST_CHANGED')
+    locked = load_snapshot(db,current,old_tokens,now,lock=True)
+    try:
+        compare_snapshots(snapshot,locked)
+    except (Error, AssertionError) as exc:
+        raise recovery.UnsafePass('PREPARATION_COHORT_CHANGED') from exc
     finish = datetime.now(timezone.utc)
     if report['reference'] is not None:
         validate_metadata(report['reference'],finish)
@@ -312,8 +316,12 @@ def prepare(db, context, old_tokens, *, now=None):
     ready = set(snapshot.frame['token'])
     final = {}
     for t,state in snapshot.states.items():
-        final[t] = _advance_member(db,snapshot.origins[t],t,state,report['members'][t],finish,
-                                    t in ready,report['status'])
+        try:
+            final[t] = _advance_member(db,snapshot.origins[t],t,state,report['members'][t],finish,
+                                        t in ready,report['status'])
+        except Error as exc:
+            # CAS/transition failure is not an ordinary price/reference read error.
+            raise recovery.UnsafePass('PREPARATION_MEMBER_CHANGED') from exc
     report.update(recorded_at=finish.isoformat(),member_revisions={t:s.revision for t,s in final.items()},
         state_counts=dict(Counter(s.status for s in final.values())),cohort_count=len(final),
         scientific_input_count=len(snapshot.frame),observation_cutoff=now.isoformat())
@@ -324,18 +332,45 @@ def prepare(db, context, old_tokens, *, now=None):
         metrics=dict(current['metrics'],**{FIELD:report, recovery.RECOVERY_FIELD:dict(marker,status='COMPLETE')}),
         updated_at=finish))
     if changed.rowcount != 1:
-        raise Error('PREPARATION_HOST_CHANGED')
-    db.commit()
+        raise recovery.UnsafePass('PREPARATION_HOST_CHANGED')
+    recovery.commit_pass(db, 'PREPARATION_COMMIT_UNCONFIRMED')
     return report
 
 
-def prepare_cycle(db, context, processor, *, batch_size, pause=None):
-    """Same child, between fresh processing and the ordinary backlog pass."""
+def prepare_cycle(db, context, processor, *, batch_size, pause=None, stats=None):
+    """Isolate ordinary opportunity failures after confirmed canonical finalization."""
+    from tasks.cycle_tracking import TrackingAbort
+    from tasks.processing_selection import verify_backlog_owner
+    backlog_exclude = set()
+    if stats is not None:
+        stats['recovery_status'] = 'STARTED'
     try:
         old, attempted = recovery.recover_pending(db,context,processor,batch_size=batch_size,
-                            max_batches=recovery.batch_limit(),pause=pause)
+                            max_batches=recovery.batch_limit(),pause=pause,
+                            backlog_exclude=backlog_exclude, stats=stats)
+        if stats is not None:
+            stats['recovery_status'] = 'COMPLETE'
+        backlog_exclude.update(old)
+        backlog_exclude.update(attempted)
         report = prepare(db,context,old)
-        return report, set(old)|attempted
+        return report, backlog_exclude
+    except (TrackingAbort, recovery.UnsafePass):
+        recovery.rollback_pass(db)
+        raise  # uncertain commit, ownership, replay or proof: stop the child
     except Exception:
-        db.rollback()
-        raise  # no second attempt or fallback legacy dispatch on unknown commit
+        # All potentially ambiguous Recovery/Preparation commits and escaping
+        # processor errors are fenced above. Roll back remaining work, then
+        # positively verify the canonical owner before permitting generic backlog.
+        recovery.rollback_pass(db)
+        verify_backlog_owner(db,context)
+        # Recheck the full terminal/health-independent host contract too.
+        # An invalid source must not gain permission to drain generic backlog.
+        try:
+            ledger.begin_write(db)
+            recovery.pass_host(db,context)
+        finally:
+            recovery.rollback_pass(db)
+        if stats is not None and stats.get('recovery_status') != 'COMPLETE':
+            stats['recovery_status'] = 'UNAVAILABLE'
+        print('CONTINUATION: pass unavailable; canonical outcome unchanged; backlog may continue', flush=True)
+        return dict(status='BLOCKED',reason='CONTINUATION_PASS_UNAVAILABLE'), backlog_exclude

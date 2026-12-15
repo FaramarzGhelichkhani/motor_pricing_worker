@@ -56,7 +56,9 @@ def isolated_environment(inherited, postgres=False):
         "OPPORTUNITY_MATH_FALLBACK_ENABLED": "false",
         "BALE_ENABLED": "false",
         "DAILY_REPORT_ENABLED": "false",
+        "DAILY_REPORT_SEND_ENABLED": "false",
         "DIVAR_HEALTH_ALERT_ENABLED": "false",
+        "DIVAR_HEALTH_ALERT_SEND_ENABLED": "false",
         "PHASE1A_ISOLATED_TEST": "1",
         "PHASE1A_POSTGRES_OPT_IN": "1" if postgres else "0",
         "PYTHON_DOTENV_DISABLED": "1",
@@ -118,7 +120,8 @@ def main():
         "tests/test_llm_reranker.py", "tests/test_llm_tracking.py", "tests/test_llm_adapter.py",
         "opportunities/bale.py", "opportunities/notification_render.py", "opportunities/notification_reports.py",
         "opportunities/notification_outbox.py", "opportunities/notification_shadow.py",
-        "tests/test_notification_phase7.py",
+        "tests/test_notification_phase7.py", "opportunities/notification_live.py",
+        "tests/test_opportunity_notification_live.py",
     ):
         source = (root / relative).read_bytes()
         compile(source, relative, "exec")

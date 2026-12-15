@@ -27,9 +27,25 @@ class BaleClient:
             raise ValueError('BALE_TOKEN_INVALID')
         if not 0 < connect_timeout <= 10 or not 0 < read_timeout <= 30:
             raise ValueError('BALE_TIMEOUT_INVALID')
-        self._url = f'https://tapi.bale.ai/bot{token}/sendMessage'
+        self._base = f'https://tapi.bale.ai/bot{token}/'
+        self._url = self._base + 'sendMessage'
         self._timeout = (connect_timeout, read_timeout)
         self._post = post if post is not None else requests.post
+
+    def verify_group(self, chat_id):
+        """Read-only destination binding; no message or secret logging."""
+        if not isinstance(chat_id, str) or not chat_id.removeprefix('-').isascii() or not chat_id.removeprefix('-').isdigit():
+            return False
+        try:
+            response = self._post(self._base + 'getChat', json={'chat_id': chat_id},
+                                  timeout=self._timeout, allow_redirects=False)
+            body = response.json()
+            chat = body.get('result') if isinstance(body, dict) else None
+            return bool(200 <= response.status_code < 300 and body.get('ok') is True
+                        and isinstance(chat, dict) and str(chat.get('id')) == chat_id
+                        and chat.get('type') in ('group', 'supergroup'))
+        except Exception:
+            return False
 
     def send_message(self, chat_id, text):
         if not isinstance(chat_id, str) or not chat_id or not chat_id.removeprefix('-').isascii() or not chat_id.removeprefix('-').isdigit():

@@ -102,7 +102,7 @@ def read_day_runs(db, day, *, lock=False):
 
 def record_closing_preview(context):
     """Terminal natural closing Run only. No extra scheduler/job or closure marker."""
-    if not _shadow() or not _enabled('DAILY_REPORT_ENABLED') or context.trigger_type!='SCHEDULED':
+    if not _enabled('DAILY_REPORT_ENABLED') or context.trigger_type!='SCHEDULED':
         return 'DISABLED'
     slot = aware(context.scheduled_slot).astimezone(TEHRAN)
     if slot.strftime('%H:%M')!='00:00':

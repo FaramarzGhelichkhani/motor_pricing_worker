@@ -26,6 +26,38 @@ def enabled(name=FLAG, default='false'):
     return os.getenv(name, default).strip().lower() in ('true', '1', 'yes')
 
 
+class UnsafePass(Error):
+    """Ownership, replay or canonical proof failure: do not drain backlog."""
+
+
+def pass_host(db, context):
+    from tasks.cycle_tracking import _validate_run_row
+    try:
+        row = ledger._host(db, context.run_id, context.attempt_id)
+        if (not context.valid or row['trigger_type'] != context.trigger_type
+                or row['schedule_version'] != context.schedule_version
+                or _validate_run_row(db,row) != context.scheduled_slot):
+            raise UnsafePass('CONTINUATION_HOST_UNVERIFIED')
+        return row
+    except Error as exc:
+        # A failed host contract is not an ordinary opportunity query failure.
+        raise UnsafePass('CONTINUATION_HOST_UNVERIFIED') from exc
+
+
+def rollback_pass(db):
+    from tasks.cycle_tracking import _rollback_or_abort
+    _rollback_or_abort(db, 'CONTINUATION_ROLLBACK_UNCONFIRMED')
+
+
+def commit_pass(db, code):
+    from tasks.cycle_tracking import CompletionUnconfirmed
+    try:
+        db.commit()
+    except Exception:
+        rollback_pass(db)
+        raise CompletionUnconfirmed(code) from None
+
+
 def batch_limit():
     try:
         value = int(os.getenv('WORKER_RECOVERY_MAX_BATCHES', '2'))
@@ -37,15 +69,14 @@ def batch_limit():
 
 
 def preflight(db):
-    """Opt-in Shadow preparation; provider dispatch requires separate approval."""
+    """Scientific preparation is independent of notification delivery gates."""
     required = ('WORKER_RUN_TRACKING_ENABLED', 'WORKER_PROCESSING_TRACKING_ENABLED',
                 'WORKER_FRESH_FIRST_ENABLED', 'DIVAR_HEALTH_MONITORING_ENABLED',
                 'WORKER_ENRICHMENT_ENABLED')
-    forbidden = ('OPPORTUNITY_SEND_ENABLED', 'OPPORTUNITY_MATH_FALLBACK_ENABLED')
+    forbidden = ('OPPORTUNITY_MATH_FALLBACK_ENABLED',)
     if (not enabled() or not all(enabled(k) for k in required)
             or any(enabled(k) for k in forbidden)
-            or (enabled('OPPORTUNITY_LLM_ENABLED') and not enabled('OPPORTUNITY_LLM_PROVIDER_APPROVED'))
-            or not enabled('OPPORTUNITY_SHADOW_MODE', 'true')):
+            or (enabled('OPPORTUNITY_LLM_ENABLED') and not enabled('OPPORTUNITY_LLM_PROVIDER_APPROVED'))):
         raise Error('CONTINUATION_PREPARATION_CONFIGURATION_REQUIRED')
     review_ttl_minutes()
     batch_limit()
@@ -276,13 +307,15 @@ def atomic_member_evidence(db, context, metrics, token, expected, batch_tokens):
         raise Error('RECOVERY_SOURCE_CHANGED')
 
 
-def recover_pending(db, context, processor, *, batch_size, max_batches, pause=None):
+def recover_pending(db, context, processor, *, batch_size, max_batches, pause=None,
+                    backlog_exclude=None, stats=None):
     """Process at most max_batches of older, verified, still-pending members.
 
     Caller owns the existing single worker. Recheck before each batch. No DB
     transaction across the processor/HTTP. Terminal canonical writes and
     their supplemental health proof commit together, one token at a time.
     """
+    from tasks.cycle_tracking import TrackingAbort, CompletionUnconfirmed
     from tasks.processing_tracking import ProcessingMetrics
     from tasks.extraction_health import HealthMonitor
     from tasks.processing_selection import verify_backlog_owner
@@ -290,15 +323,19 @@ def recover_pending(db, context, processor, *, batch_size, max_batches, pause=No
             or not 0 <= max_batches <= 1000 or batch_size*max_batches > MAX_MEMBERS):
         raise Error('RECOVERY_BATCH_LIMIT_INVALID')
     ledger.begin_write(db)
-    host = ledger._host(db, context.run_id, context.attempt_id)
+    host = pass_host(db, context)
     now = datetime.now(timezone.utc)
     if any(k in host['metrics'] for k in (RECOVERY_FIELD, 'continuation_preparation', 'llm_reranking', 'opportunity')):
-        db.rollback()
-        raise Error('RECOVERY_PASS_ALREADY_RECORDED')
+        rollback_pass(db)
+        raise UnsafePass('RECOVERY_PASS_ALREADY_RECORDED')
     expire_open(db, now)
     chosen = selection(db, host, now, old_limit=batch_size*max_batches)
     old = [r for r in chosen if r['run_id'] != context.run_id]
     old_tokens = tuple(r['token'] for r in old)
+    if backlog_exclude is not None:
+        # Keep the whole selected old scope out of the same host's backlog,
+        # even if a later query fails or its opportunity TTL expires mid-pass.
+        backlog_exclude.update(old_tokens)
     pending = [r for r in old if r['opportunity_stage'] == 'PROCESSING'
                and r['processing_status'] == 'PENDING']
     marker = dict(status='STARTED', old_tokens=list(old_tokens),
@@ -307,12 +344,14 @@ def recover_pending(db, context, processor, *, batch_size, max_batches, pause=No
         runs.c.attempt_id == context.attempt_id).values(
         metrics=dict(host['metrics'], **{RECOVERY_FIELD: marker}), updated_at=now))
     if result.rowcount != 1:
-        raise Error('RECOVERY_HOST_CHANGED')
-    db.commit()  # uncertain start never authorizes processing
+        raise UnsafePass('RECOVERY_HOST_CHANGED')
+    commit_pass(db, 'RECOVERY_START_COMMIT_UNCONFIRMED')
+    if stats is not None:
+        stats.update(recovery_selected=len(old_tokens),recovery_attempted=0,recovery_finalized=0)
     attempted = set()
     for offset in range(0, len(pending), batch_size):
         ledger.begin_write(db)
-        host = ledger._host(db, context.run_id, context.attempt_id)
+        host = pass_host(db, context)
         now = datetime.now(timezone.utc)
         original = {r['token']: read_state(db, r) for r in pending[offset:offset+batch_size]}
         selected = list(db.execute(select(M).where(M.c.token.in_(tuple(original)),
@@ -324,7 +363,7 @@ def recover_pending(db, context, processor, *, batch_size, max_batches, pause=No
                   and read_state(db, r) == original[r['token']]
                   and canonical[r['token']][1] == 'PENDING']
         attempted.update(tokens)
-        db.rollback()
+        rollback_pass(db)
         if not tokens:
             continue
         verify_backlog_owner(db, context)
@@ -336,11 +375,23 @@ def recover_pending(db, context, processor, *, batch_size, max_batches, pause=No
         # The canonical processor invokes the callback before EVERY successful
         # terminal commit. A commit error stops this pass, with no second write
         # or automatic retry based on an uncertain result.
-        processor(db,batch_size=batch_size,metrics=metrics,tokens=tokens)
-        db.rollback()
+        if stats is not None:
+            stats['recovery_attempted'] = len(attempted)
+        try:
+            processor(db,batch_size=batch_size,metrics=metrics,tokens=tokens)
+        except TrackingAbort:
+            raise
+        except Exception:
+            # An escaping processor error has no reliable per-token commit
+            # acknowledgement; do not assume the batch had no side effects.
+            raise CompletionUnconfirmed('RECOVERY_PROCESSOR_OUTCOME_UNCONFIRMED') from None
+        rollback_pass(db)
         # Read-only contract check; never manufacture proof after the fact.
         canonical = canonical_rows(db,tokens)
+        verified_finalized = 0
         for token in tokens:
+            if token not in canonical:
+                raise UnsafePass('RECOVERY_ATOMIC_PROOF_MISSING')
             row,outcome = canonical[token]
             if outcome not in TERMINAL:
                 continue
@@ -350,9 +401,12 @@ def recover_pending(db, context, processor, *, batch_size, max_batches, pause=No
             if (not isinstance(proof,dict) or proof.get('atomic_terminal_commit') is not True
                     or proof.get('recovery_run_id') != str(context.run_id) or proof.get('outcome') != outcome
                     or proof.get('created_at') != _stamp(db,row['created_at']).isoformat()):
-                db.rollback()
-                raise Error('RECOVERY_ATOMIC_PROOF_MISSING')
-        db.rollback()
+                rollback_pass(db)
+                raise UnsafePass('RECOVERY_ATOMIC_PROOF_MISSING')
+            verified_finalized += 1
+        rollback_pass(db)
+        if stats is not None:
+            stats['recovery_finalized'] += verified_finalized
         if pause:
             pause()
     return old_tokens, attempted

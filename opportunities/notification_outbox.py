@@ -54,6 +54,10 @@ class OutboxUnavailable(RuntimeError):
     pass
 
 
+class ReservationUnconfirmed(RuntimeError):
+    """The reservation commit may have succeeded; no same-tick dispatch."""
+
+
 def _utc(value):
     # SQLite fixture timestamps lose their timezone; stored values are UTC.
     if isinstance(value, datetime) and value.tzinfo is None:
@@ -169,7 +173,7 @@ class Outbox:
         self.db.execute(insert(outbox), rows)
         return rows
 
-    def reserve(self, day, context, *, verify_live, max_per_run=15, max_per_day=30):
+    def reserve(self, day, context, *, verify_live, max_per_run=15, max_per_day=30, mixed=False):
         """One immutable reservation, including all parts, under the day lock.
 
         verify_live(db, context, day, now) MUST verify live ownership,
@@ -192,18 +196,22 @@ class Outbox:
             run = verify_live(self.db, context, day, now)
             if (run['run_id'] != context.run_id or run['attempt_id'] != context.attempt_id
                     or run['operational_day'] != day or run['trigger_type'] != 'SCHEDULED'
-                    or run['run_status'] != 'SUCCESS' or run['tracking_integrity'] != 'VALID'
-                    or run['evaluation_status'] != 'AUTHORIZED'):
-                raise OutboxUnavailable('LIVE_RUN_UNVERIFIED')
-            opp, llm = run['metrics']['opportunity'], run['metrics']['llm_reranking']
-            if (opp.get('mode') != 'LIVE' or llm.get('mode') != 'LIVE'
-                    or any(v.get('delivery_authorized') is not True or v.get('evaluation_authorized') is not True for v in (opp,llm))
+                    or run['tracking_integrity'] != 'VALID'
                     or run['metrics']['processing'].get('recovered') is not False):
-                raise OutboxUnavailable('SHADOW_OR_UNAUTHORIZED')
-            # Mixed continuation remains Shadow-only until a separately
-            # approved live ownership/evidence verifier is implemented.
-            if llm.get('continuation_version') is not None:
-                raise OutboxUnavailable('MIXED_LIVE_AUTHORIZATION_REQUIRED')
+                raise OutboxUnavailable('LIVE_RUN_UNVERIFIED')
+            llm = run['metrics']['llm_reranking']
+            if mixed:
+                from .notification_live import sealed_result
+                if not sealed_result(run, self.destination):
+                    raise OutboxUnavailable('MIXED_LIVE_AUTHORIZATION_REQUIRED')
+                opp = run['metrics']['continuation_preparation']
+            else:
+                opp = run['metrics']['opportunity']
+                if (run['run_status'] != 'SUCCESS' or run['evaluation_status'] != 'AUTHORIZED'
+                        or opp.get('mode') != 'LIVE' or llm.get('mode') != 'LIVE'
+                        or any(v.get('delivery_authorized') is not True or v.get('evaluation_authorized') is not True for v in (opp,llm))
+                        or llm.get('continuation_version') is not None):
+                    raise OutboxUnavailable('SHADOW_OR_UNAUTHORIZED')
             if type(llm.get('max_per_run')) is not int or not 0 <= llm['max_per_run'] <= 15:
                 raise OutboxUnavailable('RANK_LIMIT_INVALID')
             candidates = ranked_cards(opp, llm)
@@ -222,10 +230,16 @@ class Outbox:
             else:
                 result = self._add(day,'OPPORTUNITY',context.run_id,
                     [((), 'NO_ELIGIBLE_RESERVATION', now)], now, run_id=context.run_id, terminal=True, selection=selection)
-            self.db.commit()
+            try:
+                self.db.commit()
+            except Exception:
+                raise ReservationUnconfirmed('BALE_RESERVATION_COMMIT_UNCONFIRMED') from None
             return result
         except Exception:
-            self.db.rollback()
+            try:
+                self.db.rollback()
+            except Exception:
+                raise ReservationUnconfirmed('BALE_RESERVATION_ROLLBACK_UNCONFIRMED') from None
             raise
 
     def _expire(self, rows, now):
@@ -234,6 +248,25 @@ class Outbox:
                 self._write(r, now, status='UNKNOWN', last_error_code='LEASE_EXPIRED', lease_until=None)
             elif r['status'] in ACTIVE and _expired(r, now):
                 self._write(r, now, status='EXPIRED', last_error_code='TTL_EXPIRED', next_attempt_at=None)
+
+    def maintain(self, day):
+        """Resolve expired leases/parts even if no send is currently possible."""
+        try:
+            # Empty or entirely terminal days need no full payload scan.
+            if not self.db.execute(select(outbox.c.id).where(outbox.c.operational_day==day,
+                    outbox.c.status.in_((*ACTIVE,'SENDING'))).limit(1)).first():
+                self.db.rollback()
+                return
+            self.db.rollback()
+            self._begin(day)
+            now = self.now()
+            rows = self._rows(day)
+            self._expire(rows,now)
+            self._ordered_parts(rows,now)
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
 
     def _ordered_parts(self, rows, now):
         """First unsent part per event; cancel active successors of terminal failure.
@@ -270,7 +303,7 @@ class Outbox:
                     predecessors_sent = False
         return eligible
 
-    def dispatch_one(self, day, transport, *, enabled, verify_opportunity=None):
+    def dispatch_one(self, day, transport, *, enabled, verify_opportunity=None, cancel_unverified=False):
         """Serial caller, explicit gate. One attempt only; no sleep or hidden retry."""
         if not callable(enabled) or not enabled(None) or not callable(transport):
             return None
@@ -298,6 +331,12 @@ class Outbox:
                 return None
             if row['event_type']=='OPPORTUNITY':
                 if not callable(verify_opportunity) or not verify_opportunity(self.db, row, now):
+                    if cancel_unverified:
+                        self._write(row, now, status='CANCELLED', next_attempt_at=None,
+                                    last_error_code='AUTHORIZATION_REQUIRED')
+                        self._ordered_parts(rows, now)
+                        self.db.commit()
+                        return 'CANCELLED'
                     self.db.rollback()
                     return 'AUTHORIZATION_REQUIRED'
             now = self.now()
@@ -360,7 +399,8 @@ class Outbox:
             self.db.rollback()
             raise
 
-    def close_day(self, day, *, deadline, report_ttl, report_enabled, read_runs, authorized):
+    def close_day(self, day, *, deadline, report_ttl, report_enabled, read_runs, authorized,
+                  late_previous=None):
         """Deadline/TTL explicitly provided; no implicit closure policy."""
         deadline = aware(deadline)
         closing = expected_slots(day)['00:00']
@@ -397,7 +437,8 @@ class Outbox:
                         self._write(r,now,status='UNKNOWN',lease_until=None,last_error_code='CLOSURE_AMBIGUOUS')
                     elif r['status'] in ACTIVE:
                         self._write(r,now,status='CANCELLED',next_attempt_at=None,last_error_code='DAY_CLOSED')
-            report = daily_text(day,runs,rows,shadow=False)
+            report = (daily_text(day,runs,rows,shadow=False) if late_previous is None else
+                      daily_text(day,runs,rows,shadow=False,late_previous=late_previous))
             if not report or len(report) > MAX_EVENT_PARTS:
                 raise OutboxUnavailable('PART_LIMIT')
             # Check the combined closure allocation before either INSERT.

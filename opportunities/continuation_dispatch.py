@@ -30,8 +30,6 @@ def _configuration_allowed():
             and recovery.enabled('WORKER_ENRICHMENT_ENABLED')
             and recovery.enabled('OPPORTUNITY_LLM_ENABLED')
             and recovery.enabled('OPPORTUNITY_LLM_PROVIDER_APPROVED')
-            and recovery.enabled('OPPORTUNITY_SHADOW_MODE','true')
-            and not recovery.enabled('OPPORTUNITY_SEND_ENABLED')
             and not recovery.enabled('OPPORTUNITY_MATH_FALLBACK_ENABLED'))
 
 
@@ -168,8 +166,8 @@ def dispatch_deadline(marker, now):
 
 
 def _preview(db,row,report,final,now):
-    from .notification_shadow import mixed_opportunity_preview
     try:
+        from .notification_shadow import mixed_opportunity_preview
         with db.begin_nested():
             return mixed_opportunity_preview(db,row,report,final,now=now)
     except Exception:
@@ -199,6 +197,15 @@ def run_shadow(db,context,*,config,transport,sleep=time.sleep):
                     request,mapping,frozen,config,now_utc(),extra_attempts=ledger.APPROVED_EXTRA_ATTEMPTS)
         marker.update(preparation_sha256=ref.digest(report),market_context=market,
                       report_evidence=llm.report_evidence(report,verified[2].extras,mapping))
+        # Optional delivery metadata must never prevent Gemini evaluation.
+        if recovery.enabled('OPPORTUNITY_SEND_ENABLED') and not recovery.enabled('OPPORTUNITY_SHADOW_MODE','true'):
+            try:
+                from .notification_live import delivery_intent
+                intent = delivery_intent(context)
+                if intent is not None:
+                    marker['delivery_intent'] = intent
+            except Exception:
+                print('BALE: delivery intent unavailable; evaluation continues',flush=True)
         ledger._save(db,ledger._host(db,context.run_id,context.attempt_id),marker,now_utc())
         db.commit()  # uncertain ACK -> no transport, no automatic replay
         for _ in range(policy.MAX_ATTEMPTS):
@@ -249,6 +256,15 @@ def run_shadow(db,context,*,config,transport,sleep=time.sleep):
             if final['status'] != 'REQUEST_RESERVED':
                 if final['status'] == 'VALID':
                     final['notification_preview'] = _preview(db,current,report,final,now_utc())
+                    # No queue/network under the scientific transaction. A new
+                    # notification authorization is sealed only on this valid reply.
+                    if checked is not None and final.get('delivery_intent') is not None:
+                        try:
+                            from .notification_live import seal_delivery
+                            seal_delivery(final, context, verified[2])
+                        except Exception:
+                            final.pop('delivery_ready',None)
+                            print('BALE: delivery evidence unavailable', flush=True)
                     ledger._save(db,ledger._host(db,context.run_id,context.attempt_id),final,now_utc())
                 db.commit()
                 return final
