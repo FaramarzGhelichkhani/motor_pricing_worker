@@ -50,10 +50,9 @@ class OpportunityCases:
         for token in tokens:
             self.assertEqual(report['members'][token]['labels']['model_variant'], 'DEFAULT')
         row, _ = self.read(ctx)
-        published = datetime.combine(row['operational_day'], time.min, tzinfo=ZoneInfo('Asia/Tehran'))
-        history, surface, pin = fixture(KEY, row['operational_day'], published, datetime.now(timezone.utc)+timedelta(hours=1))
+        # Older published surfaces are valid; no release ENV is needed.
+        history, surface = fixture(KEY, row['operational_day']-timedelta(days=2))
         seed(self.db, history, surface)
-        self.enterContext(patch.dict(os.environ, {'OPPORTUNITY_RELEASE_PIN': json.dumps(pin)}))
         return ctx
 
     def test_exact_shadow_shortlist_and_only_operational_write(self):
@@ -76,7 +75,7 @@ class OpportunityCases:
         self.assertFalse(result['evaluation_authorized'])
         self.assertFalse(result['delivery_authorized'])
         self.assertFalse(result['fallback_authorized'])
-        self.assertFalse(result['release']['automatic_linkage_verified'])
+        self.assertEqual(result['release']['mode'], 'WORKER_PUBLISHED_SURFACE')
         self.assertEqual(len(result['groups']), 1)
         row, _ = self.read(ctx)
         self.assertEqual(row['metrics']['opportunity'], result)
@@ -235,9 +234,8 @@ class PostgreSQLOpportunityTests(OpportunityCases, unittest.TestCase):
         base.PostgreSQLProcessingTests.setUp(self)
         create_market_tables(self.engine)
 
-    def test_repeatable_read_does_not_mix_same_day_release(self):
-        ctx = self.prepare()
-        pin = json.loads(os.environ['OPPORTUNITY_RELEASE_PIN'])
+    def test_read_snapshot_is_consistent_and_next_read_accepts_update(self):
+        self.prepare()
         m.begin_read(self.db)
         self.assertEqual(self.db.execute(text('SHOW transaction_isolation')).scalar_one(), 'repeatable read')
         self.assertEqual(self.db.execute(text('SHOW transaction_read_only')).scalar_one(), 'on')
@@ -245,12 +243,12 @@ class PostgreSQLOpportunityTests(OpportunityCases, unittest.TestCase):
         with Session(self.engine) as writer:
             writer.execute(update(m.S).where(m.S.c.id == 2).values(price_mid=201_000_000))
             writer.commit()
-        cells, _, _ = m.read_prices(self.db, [KEY], pin)
+        cells, _ = m.read_prices(self.db, [KEY])
         self.assertEqual(cells[KEY][0]['price_mid'], 200_000_000)
         self.db.rollback()
         m.begin_read(self.db)
-        with self.assertRaisesRegex(d.OpportunityUnavailable, 'FINGERPRINT_MISMATCH'):
-            m.read_prices(self.db, [KEY], pin)
+        cells, _ = m.read_prices(self.db, [KEY])
+        self.assertEqual(cells[KEY][0]['price_mid'], 201_000_000)
         self.db.rollback()
 
     def test_real_local_statement_timeout_isolated_from_price(self):

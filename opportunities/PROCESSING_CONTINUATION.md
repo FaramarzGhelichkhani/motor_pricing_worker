@@ -1,5 +1,7 @@
 # Processing continuation — implementation status (stages 2–4 draft)
 
+> Historical phase record: the owner-approved simplification in [OPPORTUNITY_SIMPLIFICATION.md](OPPORTUNITY_SIMPLIFICATION.md) supersedes manual Release Pin, signed Receipt, source-commit and reference age requirements. Other accepted scientific, tracking, quota and Shadow constraints remain.
+
 Base: `9d932a6a56a4458776d6d90fca9ba635d8859edc`. This patch prepares the
 member-state, mixed-source ledger and Reference renewal contracts. The full
 24-hour cross-run pipeline is NOT enabled or integrated. Keep

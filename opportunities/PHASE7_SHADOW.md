@@ -1,5 +1,7 @@
 # Phase 7 — Bale & daily reporting (development / Shadow)
 
+> Historical phase record: the owner-approved simplification in [OPPORTUNITY_SIMPLIFICATION.md](OPPORTUNITY_SIMPLIFICATION.md) supersedes manual Release Pin, signed Receipt, source-commit and reference age requirements. Other accepted scientific, tracking, quota and Shadow constraints remain.
+
 Base: accepted Phase 6 0a39e644994bea00d548cfa18ca8cc09a5ef638b.
 Owner approved the native text-card format, title "لیست فرصت‌های خرید در آگهی‌های دیوار",
 and removal of mechanical-defect vetoes. No images, Mini App, Django change,

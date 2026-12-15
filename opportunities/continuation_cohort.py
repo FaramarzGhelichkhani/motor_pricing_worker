@@ -14,10 +14,10 @@ from core.operational_models import cycle_runs as runs, cycle_members as members
 from . import continuation_recovery as recovery, continuation_ledger as ledger
 from .continuation_members import M, read_state, advance, _stamp
 from .continuation_state import OPEN, ContinuationUnavailable as Error
-from .continuation_reference import digest, stamp, validate_metadata, load_current, REF_FIELDS
+from .continuation_reference import digest, stamp, validate_metadata, reference_metadata, REF_FIELDS
 
 FIELD = 'continuation_preparation'
-VERSION = 'mixed-cohort-preparation-v1'
+VERSION = 'mixed-cohort-preparation-v2'
 CRITICAL_SIGNALS = {'price_source', 'brand_model_raw', 'production_year', 'title', 'extraction_errors'}
 
 
@@ -173,7 +173,7 @@ def compute(db, host, snapshot, now):
         return report
     cutoff = _stamp(db, host['started_at'])
     try:
-        bundle, publication = en._load_pin(now)
+        bundle, publication = en._load_reference(now)
         if stamp(bundle['created_at']) > cutoff:
             raise Error('REFERENCE_CREATED_AFTER_CUTOFF')
         _, evidence = scientific_inputs(snapshot, bundle)
@@ -184,7 +184,6 @@ def compute(db, host, snapshot, now):
         report['members'].update(decisions)
         report['watchlist_hash'] = watch_hash
         report['enrichment_reference'] = dict({k:bundle[k] for k in REF_FIELDS}, publication_id=publication)
-        report['reference_max_age_minutes'] = int(os.environ['WORKER_ENRICHMENT_MAX_AGE_MINUTES'])
         config = llm.Config.from_env()
         allowed = []
         for c in candidates:
@@ -210,11 +209,14 @@ def compute(db, host, snapshot, now):
         if not allowed:
             return report
         keys = [c['key'] for c in allowed]
-        frozen, verified_bundle, pin, cells, histories, pinned = load_current(db,
-            evaluation_day=host['operational_day'], cutoff=cutoff, now=now, keys=keys)
-        if frozen['reference'] != dict({k:bundle[k] for k in REF_FIELDS}, publication_id=publication):
-            raise Error('REFERENCE_CHANGED_DURING_EVALUATION')
-        selected, priced, counts = d.shortlist(allowed, cells, pinned)
+        frozen = reference_metadata(bundle, publication, evaluation_day=host['operational_day'],
+                                    cutoff=cutoff, now=now)
+        m.begin_read(db)
+        try:
+            cells, histories = m.read_prices(db, keys)
+        finally:
+            db.rollback()
+        selected, priced, counts = d.shortlist(allowed, cells)
         selected = submission_scope(selected,priced,counts,report['remaining_models'],config)
         report['max_candidates'] = config.max_candidates
         report['hard_filter_pass_count'] = len(candidates)
@@ -223,10 +225,10 @@ def compute(db, host, snapshot, now):
         for rank,c in enumerate(selected,1):
             group = c['key'][:len(d.GROUP)]
             gid = d.digest(list(group))
-            report['groups'].setdefault(gid,m.group_context(histories.get(group,[]),pin['date']))
+            report['groups'].setdefault(gid,m.group_context(histories.get(group,[]),c['economics']['cell']['snapshot_date']))
             c.update(rank=rank,group_id=gid,key=list(c['key']))
         if selected and recovery.enabled('OPPORTUNITY_LOCAL_MARKET_ENABLED'):
-            local = m.read_local_market(db, selected, host['run_id'], cutoff, pin,
+            local = m.read_local_market(db, selected, host['run_id'], cutoff,
                                          exclude_tokens=tuple(snapshot.states))
         else:
             local = {c['token']:{'status':'UNAVAILABLE','reason':'LOCAL_MARKET_DISABLED',
@@ -307,9 +309,6 @@ def prepare(db, context, old_tokens, *, now=None):
     finish = datetime.now(timezone.utc)
     if report['reference'] is not None:
         validate_metadata(report['reference'],finish)
-    if report.get('enrichment_reference') is not None and (
-            finish-stamp(report['enrichment_reference']['cutoff']) > timedelta(minutes=report['reference_max_age_minutes'])):
-        raise Error('REFERENCE_EXPIRED_BEFORE_PREPARATION_COMMIT')
     if any(finish > snapshot.states[c['token']].expires_at for c in report['shortlist']):
         raise Error('PREPARATION_SHORTLIST_EXPIRED')
     ready = set(snapshot.frame['token'])

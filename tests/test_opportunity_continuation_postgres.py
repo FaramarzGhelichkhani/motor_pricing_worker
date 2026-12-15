@@ -334,7 +334,7 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
         from zoneinfo import ZoneInfo
         import json
         from tasks import processing_tracking as pt, extraction_health as health
-        from opportunities import continuation_cohort as cohort, continuation_dispatch as dispatch
+        from opportunities import continuation_cohort as cohort, continuation_dispatch as dispatch, market as m
         import test_incremental_enrichment as sci
         import test_worker_processing_tracking as proc
         from test_opportunity_market import create_market_tables, fixture, seed
@@ -364,10 +364,8 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
         old=natural('old-ready')
         host=natural('fresh-ready')
         row=proc.ProcessingCases.read(self,host)[0]
-        published=datetime.combine(row['operational_day'],time.min,tzinfo=ZoneInfo('Asia/Tehran'))
-        history,surface,pin=fixture(KEY,row['operational_day'],published,datetime.now(timezone.utc)+timedelta(hours=1))
+        history,surface=fixture(KEY,row['operational_day']-timedelta(days=2))
         seed(self.db,history,surface)
-        self.enterContext(patch.dict(os.environ,{'OPPORTUNITY_RELEASE_PIN':json.dumps(pin)}))
         unused=Mock(side_effect=AssertionError('already processed member cannot be reprocessed'))
         old_tokens,_=recovery.recover_pending(self.db,host,unused,batch_size=2,max_batches=1)
         unused.assert_not_called()
@@ -399,6 +397,10 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
                     with Session(self.engine) as reader:
                         metrics=reader.execute(select(runs.c.metrics).where(runs.c.run_id==host.run_id)).scalar_one()
                         self.assertEqual(metrics['llm_reranking']['status'],'REQUEST_RESERVED')
+                    # A published price update during transport must not reject the recommendation.
+                    with Session(self.engine) as writer:
+                        writer.execute(update(m.S).where(m.S.c.id==surface['id']).values(price_mid=201000000))
+                        writer.commit()
                     calls.append(model)
                     return llm.Reply('OK',response(request),100,100)
                 barrier.wait(timeout=5)
@@ -409,3 +411,4 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
         self.assertTrue(any(v['status']=='VALID' for v in outcomes),outcomes)
         self.assertEqual(self.state('old-ready').status,'DECIDED')
         self.assertEqual(self.state('fresh-ready').status,'DECIDED')
+        self.assertEqual(report['shortlist'][0]['economics']['cell']['price_mid'],200000000)

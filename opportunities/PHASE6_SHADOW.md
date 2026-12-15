@@ -1,5 +1,7 @@
 # Phase 6 — approved reranking redesign (Shadow only)
 
+> Historical phase record: the owner-approved simplification in [OPPORTUNITY_SIMPLIFICATION.md](OPPORTUNITY_SIMPLIFICATION.md) supersedes manual Release Pin, signed Receipt, source-commit and reference age requirements. Other accepted scientific, tracking, quota and Shadow constraints remain.
+
 This owner-approved redesign supersedes Phase 6 v1's selected/rejected and
 micro-USD prototype, and the corresponding Phase 6 clauses of Master Plan
 v1.1.1. Phase 7 delivery and day closure are unchanged and not implemented here.

@@ -1,7 +1,7 @@
 """Opt-in mixed-cohort Gemini driver. Shadow only; no Bale transport.
 
 Preparation is not authorization. Rebuild the originally ready scientific
-scope (including non-selected members), verify the frozen release, and compare
+scope (including non-selected members), reuse prepared prices, and compare
 the exact canonical snapshot again under locks before any reservation/result.
 Only this invocation's confirmed commit permits a network dispatch.
 """
@@ -99,7 +99,7 @@ def _verified(db, context, config, expected=None):
     finally:
         db.rollback()
     _verify_states(snapshot,report,row,expected,now)
-    bundle,publication = en._load_pin(now)
+    bundle,publication = en._load_reference(now)
     _,evidence = cohort.scientific_inputs(snapshot,bundle)
     if cohort.science_hash(snapshot,evidence) != report['science_sha256']:
         raise Error('MIXED_SCIENTIFIC_INPUT_CHANGED')
@@ -116,24 +116,15 @@ def _verified(db, context, config, expected=None):
                    extras={k:en._scalar(v) for k,v in snapshot.extras[t].items()}))
         if proof != report['evidence_hashes'][t]:
             raise Error('PREPARATION_MEMBER_EVIDENCE_CHANGED')
-    keys = [c['key'] for c in allowed]
-    frozen,verified_bundle,pin,cells,histories,pinned = ref.reload_frozen(
-        db,report['reference'],now=now,keys=keys)
-    if frozen['reference'] != dict({k:bundle[k] for k in ref.REF_FIELDS},publication_id=publication):
-        raise Error('FROZEN_REFERENCE_CHANGED')
-    selected,priced,counts = d.shortlist(allowed,cells,pinned)
-    selected = cohort.submission_scope(selected,priced,counts,report['remaining_models'],config)
-    if counts != report['counts'] or any(report['members'].get(t) != v for t,v in priced.items()):
-        raise Error('PREPARATION_PRICE_DECISIONS_CHANGED')
-    groups = {}
-    for rank,c in enumerate(selected,1):
-        group = c['key'][:len(d.GROUP)]
-        gid = d.digest(list(group))
-        groups.setdefault(gid,m.group_context(histories.get(group,[]),pin['date']))
-        c.update(rank=rank,group_id=gid,key=list(c['key']))
-    if (groups != report['groups'] or selected != [
-            {k:v for k,v in c.items() if k != 'local_market'} for c in report['shortlist']]):
-        raise Error('SHORTLIST_CHANGED')
+    frozen = ref.reference_metadata(bundle, publication, evaluation_day=row['operational_day'],
+                                    cutoff=ref.stamp(report['reference']['evaluation_cutoff']), now=now)
+    ref.require_same_frozen(report['reference'], frozen, now)
+    selected = report['shortlist']
+    by_token = {c['token']: c for c in allowed}
+    for stored in selected:
+        candidate = by_token.get(stored['token'])
+        if not op.matches_recorded_candidate(candidate, stored):
+            raise Error('SHORTLIST_CHANGED')
     if expected is None:
         m.begin_read(db)
         try:
@@ -149,14 +140,12 @@ def _verified(db, context, config, expected=None):
         raise Error('EVALUATION_REQUEST_CHANGED')
     bindings = [ledger.Binding(UUID(snapshot.origins[t]),t,snapshot.states[t],
                 report['evidence_hashes'][t]) for t in mapping.values()]
-    return row,report,snapshot,request,mapping,market,bindings,(frozen,verified_bundle,pin,keys)
+    return row,report,snapshot,request,mapping,market,bindings,frozen
 
 
 def _locked(db,context,verified,expected=None):
-    """Lock and compare canonical evidence; re-read prices under the same lock."""
-    from . import market as m
-    row,report,snapshot,_,_,_,_,reference = verified
-    frozen,bundle,pin,keys = reference
+    """Lock and compare canonical evidence; prices stay as observed at preparation."""
+    row,report,snapshot,_,_,_,_,frozen = verified
     current = ledger._host(db,context.run_id,context.attempt_id)
     if current['metrics'] != row['metrics']:
         raise Error('PREPARATION_HOST_CHANGED')
@@ -165,13 +154,7 @@ def _locked(db,context,verified,expected=None):
                     lock=True,exact_tokens=report['science_tokens'])
     cohort.compare_snapshots(snapshot,locked)
     _verify_states(locked,report,row,expected,now)
-    cells,histories,pinned = m.read_prices(db,keys,pin)
-    checked = ref.freeze_metadata(bundle,frozen['reference']['publication_id'],pin,
-        evaluation_day=current['operational_day'],cutoff=ref.stamp(frozen['evaluation_cutoff']),
-        now=now_utc(),max_age_minutes=frozen['max_age_minutes'],keys=keys,
-        cells=cells,histories=histories,pinned=pinned)
-    ref.require_same_frozen(frozen,checked,now_utc())
-    return current,checked
+    return current,frozen
 
 
 def dispatch_deadline(marker, now):
@@ -250,7 +233,7 @@ def run_shadow(db,context,*,config,transport,sleep=time.sleep):
             if retry and target == marker['model']:
                 sleep(policy.retry_delay(reason,n))
             # Do not accept a valid decision or reserve a retry with changed
-            # canonical/reference evidence. Still record completed usage.
+            # canonical/scientific evidence. Still record completed usage.
             checked = None
             try:
                 verified = _verified(db,context,config,expected=marker)

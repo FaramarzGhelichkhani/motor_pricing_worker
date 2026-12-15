@@ -5,6 +5,19 @@ Notable changes are recorded here. This entry describes the code merged from
 It does not indicate that migrations have been applied or live notifications
 have been enabled.
 
+## [Unreleased] - 2026-12-15 — Opportunity simplification
+
+- Publish the latest successful scientific reference atomically to
+  `current_reference.json`; consume it without manually configured receipts,
+  signing keys, commit SHA, cutoff or age limits.
+- Trust the published Worker price surfaces directly, including older cells.
+  Keep exact-key, ambiguity, reliable/non-factory and mathematical price checks.
+- Reuse the recorded mathematical shortlist across LLM attempts; a price update
+  alone does not invalidate a recommendation. Scientific/ownership evidence,
+  member TTL, quota, no-replay and Shadow-only controls remain.
+- No new ENV, database migration, scheduler change, provider call or delivery.
+  See [the operating contract](opportunities/OPPORTUNITY_SIMPLIFICATION.md).
+
 ## [Unreleased] - 2026-12-14
 
 ### Phase 1A — Crawl run identity
