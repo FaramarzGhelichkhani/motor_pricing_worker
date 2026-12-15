@@ -345,7 +345,7 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
         from zoneinfo import ZoneInfo
         import json
         from tasks import processing_tracking as pt, extraction_health as health
-        from opportunities import continuation_cohort as cohort, continuation_dispatch as dispatch, market as m
+        from opportunities import continuation_cohort as cohort, continuation_dispatch as dispatch, market as m, enrichment as en
         import test_incremental_enrichment as sci
         import test_worker_processing_tracking as proc
         from test_opportunity_market import create_market_tables, fixture, seed
@@ -378,7 +378,13 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
             proc.ProcessingCases.finish(self,ctx,metrics=metrics)
             return ctx
         old=natural('old-ready')
-        host=natural('fresh-ready',complete=False)
+        host=natural('Fresh-ready',complete=False)
+        # Reproduce a DB collation returning a different order than Python,
+        # while retaining the real SQL query, values and column dtypes.
+        read_frame = en._read_canonical_frame
+        def db_order(*args, **kwargs):
+            return read_frame(*args, **kwargs).sort_values('token', ascending=False).reset_index(drop=True)
+        self.enterContext(patch.object(en, '_read_canonical_frame', side_effect=db_order))
         row=proc.ProcessingCases.read(self,host)[0]
         self.assertEqual(row['run_status'],'PARTIAL')
         self.assertEqual(row['crawl_status'],'PARTIAL')
@@ -405,7 +411,8 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
         self.assertEqual(len(reports),1,outcomes)
         report=reports[0]
         self.assertEqual(report['status'],'COMPLETE',report)
-        self.assertEqual({c['token'] for c in report['shortlist']},{'old-ready','fresh-ready'})
+        self.assertEqual(report['science_tokens'], ['Fresh-ready','old-ready'])
+        self.assertEqual({c['token'] for c in report['shortlist']},{'old-ready','Fresh-ready'})
         self.assertEqual(report['origins']['old-ready'],str(old.run_id))
         self.assertTrue(report['groups'])
         self.assertTrue(all(v == {'status':'UNAVAILABLE'} for v in report['groups'].values()))
@@ -434,5 +441,5 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
         self.assertEqual(len(calls),1,outcomes)
         self.assertTrue(any(v['status']=='VALID' for v in outcomes),outcomes)
         self.assertEqual(self.state('old-ready').status,'DECIDED')
-        self.assertEqual(self.state('fresh-ready').status,'DECIDED')
+        self.assertEqual(self.state('Fresh-ready').status,'DECIDED')
         self.assertEqual(report['shortlist'][0]['economics']['cell']['price_mid'],200000000)

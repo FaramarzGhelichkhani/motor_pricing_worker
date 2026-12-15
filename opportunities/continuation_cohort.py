@@ -88,6 +88,9 @@ def load_snapshot(db, host, old_tokens, now, *, lock=False, exact_tokens=None):
     frame = en._read_canonical_frame(db, (members.c.token.in_(ready),), now, available=available)
     if frame['token'].duplicated().any() or not set(frame['token']).issubset(ready):
         raise Error('MIXED_CANONICAL_COHORT_INVALID')
+    # PostgreSQL collation can order mixed-case Divar tokens differently
+    # from Python. Use one canonical order for preparation and dispatch.
+    frame = frame.sort_values('token').reset_index(drop=True)
     included = list(frame['token'])
     for t in set(ready)-set(included):
         stopped[t] = 'OUTSIDE_CANONICAL_FILTER'
