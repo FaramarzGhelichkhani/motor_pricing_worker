@@ -143,10 +143,14 @@ class PreparationTests(TestCase):
         for t in ('good','bad','retry'):
             self.add(host,t,NOW)
         now = NOW+timedelta(minutes=1)
-        c._advance_member(self.db,str(host[0]),'good',self.state('good'),
-                          {'status':'SHORTLISTED'},now,True,'COMPLETE')
+        original = self.state('good')
+        with patch.object(self.db,'execute',wraps=self.db.execute) as execute:
+            c._advance_member(self.db,str(host[0]),'good',original,
+                              {'status':'SHORTLISTED'},now,True,'COMPLETE')
+            self.assertEqual(execute.call_count,1)
         self.db.commit()
         good = self.state('good')
+        self.assertEqual(good.revision,original.revision+3)
         self.assertEqual((good.stage,good.status),('RANKING','PENDING'))
         c._advance_member(self.db,str(host[0]),'good',good,{'status':'SHORTLISTED'},
                           now+timedelta(minutes=1),True,'COMPLETE')
@@ -229,6 +233,7 @@ class PreparationTests(TestCase):
             pd.DataFrame({'token':['a']}), {'a':{}}, {'a':{}}, (), {})
         bundle = dict.fromkeys(c.REF_FIELDS)
         bundle['created_at'] = now.isoformat()
+        bundle['file_sha256'] = base.HASH
         candidate = dict(token='a', key=KEY, price=180_000_000, risk_codes=[], input_sha256='a'*64)
         cells = {KEY:[cell(snapshot_date=now.date().isoformat())]}
         with patch.dict(os.environ, {'OPPORTUNITY_LLM_MODEL':'invalid'}, clear=True), \

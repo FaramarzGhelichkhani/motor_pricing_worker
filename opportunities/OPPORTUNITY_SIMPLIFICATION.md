@@ -78,6 +78,27 @@ supersedes the manual pin/receipt/age and old preparation-flag clauses in the ea
   will now select the mixed path, not the legacy path. Remove the obsolete setting
   only in a separately reviewed deployment.
 
+## Execution cost and integrity
+
+- Enrichment and Detector run once for each prepared cohort. Preparation records
+  a streaming fingerprint of ordered canonical values, display/health evidence,
+  original membership and the configured watchlist. Initial dispatch rechecks
+  that fingerprint and the original member state; retries/replies compare the
+  same exact input snapshot. The preparation's digest is recorded with its
+  completion marker so changed stored results also block authorization.
+- Decode and validate the Reference once at preparation. Dispatch and retries
+  verify the exact bytes of the already validated current file with a bounded
+  streaming checksum. A replaced, corrupted or missing file blocks authorization,
+  including when only its serialization changed. No age or release pin is added.
+- Preparation calculates intermediate member transitions in memory and persists
+  the same final state and revision with one exact CAS UPDATE per changed member.
+  Recovery post-commit proof reads are grouped by batch and source, not per token.
+  The original per-token atomic canonical/health witness is retained: batching
+  those writes would break the existing crash-recovery contract.
+- Legacy direct fixtures remain isolated from scheduled execution. Preserve
+  historical report readers and Prompt smoke tools rather than remove their
+  dependencies as part of this operational refactor. No new schema or ENV.
+
 ## Failure isolation after canonical finalization
 
 - Ordinary Recovery selection/read or mixed preparation failures roll back the

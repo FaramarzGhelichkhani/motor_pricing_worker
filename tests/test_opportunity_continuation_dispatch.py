@@ -110,6 +110,52 @@ class DispatchContracts(TestCase):
         self.assertEqual(priced['d']['status'],'SHORTLIST_LIMIT')
         self.assertEqual(counts['SHORTLIST'],3)
 
+    def test_initial_dispatch_reuses_preparation_and_rejects_changed_inputs(self):
+        from uuid import uuid4
+        import pandas as pd
+        from opportunities import continuation_reference as ref, enrichment as en, runner as op, market as m
+        now=base.NOW
+        run_id=uuid4()
+        state=base.ready()
+        frame=pd.DataFrame({'token':['a'],'price':[180000000]})
+        snapshot=cohort.Snapshot({'a':state},{'a':str(run_id)},frame,
+            {'a':{'url':'original'}},{'a':{'outcome':'PROCESSED_OK'}},(),{})
+        frozen=base.reference(now)
+        report=dict(science_tokens=['a'],shortlist=[{'token':'a'}],max_candidates=30,
+            input_contract=cohort.input_contract(frame),origins=snapshot.origins,
+            member_revisions={'a':state.revision},observation_cutoff=now.isoformat(),
+            canonical_sha256=cohort.canonical_hash(snapshot),watchlist_input_sha256=ref.digest('[]'),
+            reference=frozen,reference_file_sha256=base.HASH)
+        row=dict(run_id=run_id,operational_day=now.date())
+        db=Mock()
+        config=llm.Config()
+        with patch.dict('os.environ',{'OPPORTUNITY_WATCHLIST':'[]'},clear=True), \
+                patch.object(dispatch,'now_utc',return_value=now), \
+                patch.object(m,'begin_read'),patch.object(cohort,'load_snapshot',return_value=snapshot), \
+                patch.object(ref,'verify_current_reference',return_value=frozen) as verify, \
+                patch.object(cohort,'scientific_inputs') as science, \
+                patch.object(op,'_verified_candidates') as detector, \
+                patch.object(en,'_load_reference') as load:
+            prepared=(row,report)
+            self.assertEqual(dispatch._verified_science(db,None,config,prepared=prepared)[3],frozen)
+            snapshot.frame.loc[0,'price']+=1
+            with self.assertRaisesRegex(Error,'MIXED_SCIENTIFIC_INPUT_CHANGED'):
+                dispatch._verified_science(db,None,config,prepared=prepared)
+            snapshot.frame.loc[0,'price']-=1
+            snapshot.extras['a']['url']='changed'
+            with self.assertRaisesRegex(Error,'MIXED_SCIENTIFIC_INPUT_CHANGED'):
+                dispatch._verified_science(db,None,config,prepared=prepared)
+            snapshot.extras['a']['url']='original'
+            with patch.dict('os.environ',{'OPPORTUNITY_WATCHLIST':'[{}]'}), \
+                    self.assertRaisesRegex(Error,'WATCHLIST_CHANGED'):
+                dispatch._verified_science(db,None,config,prepared=prepared)
+            verify.side_effect=Error('REFERENCE_FILE_CHANGED')
+            with self.assertRaisesRegex(Error,'REFERENCE_FILE_CHANGED'):
+                dispatch._verified_science(db,None,config,prepared=prepared)
+            science.assert_not_called()
+            detector.assert_not_called()
+            load.assert_not_called()
+
     def test_recheck_uses_exact_inputs_without_repeating_science(self):
         from uuid import uuid4
         import pandas as pd
@@ -132,8 +178,8 @@ class DispatchContracts(TestCase):
         db=Mock()
         with patch.dict('os.environ',{'OPPORTUNITY_WATCHLIST':'[]'},clear=True), \
                 patch.object(dispatch,'now_utc',return_value=now), \
-                patch.object(en,'_load_reference',return_value=({},'fixture')), \
-                patch.object(ref,'reference_metadata',return_value=frozen), \
+                patch.object(ref,'verify_current_reference',return_value=frozen), \
+                patch.object(en,'_load_reference',side_effect=AssertionError('reference decoded again')), \
                 patch.object(ledger,'begin_write'),patch.object(ledger,'_host',return_value=row), \
                 patch.object(cohort,'load_snapshot',return_value=after) as read, \
                 patch.object(cohort,'scientific_inputs') as science:
@@ -181,18 +227,16 @@ class ShadowDispatchTests(TestCase):
             shortlist=[{'token':'a','economics':{'strict':strict,'paths':['RELATIVE']}}],
             evidence_hashes={'a':base.HASH})
         self.origin = self.host(metrics={cohort.FIELD:self.report,
-                                          recovery.RECOVERY_FIELD:{'status':'COMPLETE'}})
+                                          recovery.RECOVERY_FIELD:{'status':'COMPLETE',
+                                              'preparation_sha256':dispatch.ref.digest(self.report)}})
         self.binding = self.member(self.origin,'a',base.ready())
         self.context = SimpleNamespace(run_id=self.origin[0],attempt_id=self.origin[1],
             valid=True,trigger_type='MANUAL',schedule_version=SCHEDULE_VERSION)
         self.request = dict(instruction=llm.PROMPT,candidates=[{'candidate_id':'c01'}])
         self.frozen = base.reference()
-        def verify(db,context,config,expected=None):
-            if expected is not None and changed:
-                raise Error('FROZEN_REFERENCE_CHANGED')
-            row = dict(db.execute(select(runs).where(runs.c.run_id==context.run_id)).mappings().one())
-            db.rollback()
-            return row,self.report,SimpleNamespace(extras={}),self.request,{'c01':'a'}, {}, [self.binding], None
+        def verify(db,context,config,*,prepared):
+            row,report = prepared
+            return row,report,SimpleNamespace(extras={}),self.request,{'c01':'a'}, {}, [self.binding], None
         def lock(db,context,verified,expected=None):
             return ledger._host(db,context.run_id,context.attempt_id),self.frozen
         def recheck(db,context,marker,verified,watchlist):

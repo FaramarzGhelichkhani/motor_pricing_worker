@@ -69,6 +69,26 @@ class ReferenceCacheTests(unittest.TestCase):
         self.assertEqual(size, (self.directory / rc.CURRENT_REFERENCE).stat().st_size)
         self.assertEqual(len(list(self.directory.iterdir())), 1)
 
+    def test_current_file_proof_rejects_replacement_and_corruption_without_decode(self):
+        rc.publish_bundle(self.directory, bundle())
+        checksum = self.load()['file_sha256']
+        with patch.object(rc,'_verify') as verify:
+            rc.require_current_file(self.directory,checksum)
+            verify.assert_not_called()
+        path = self.directory / rc.CURRENT_REFERENCE
+        original = path.read_bytes()
+        path.write_bytes(original+b' ')
+        with self.assertRaises(rc.ReferenceUnavailable):
+            rc.require_current_file(self.directory,checksum)
+        path.write_bytes(original)
+        rc.require_current_file(self.directory,checksum)
+        rc.publish_bundle(self.directory,bundle())
+        with self.assertRaises(rc.ReferenceUnavailable):
+            rc.require_current_file(self.directory,checksum)
+        path.unlink()
+        with self.assertRaises(rc.ReferenceUnavailable):
+            rc.require_current_file(self.directory,checksum)
+
     def test_latest_success_and_failed_replace_keeps_prior(self):
         first, _ = rc.publish_bundle(self.directory, bundle())
         before = (self.directory / rc.CURRENT_REFERENCE).read_bytes()

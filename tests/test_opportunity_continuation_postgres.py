@@ -427,7 +427,9 @@ class PostgreSQLContinuationTests(AtomicRecoveryCases,unittest.TestCase):
                     return llm.Reply('OK',response(request),100,100)
                 barrier.wait(timeout=5)
                 return dispatch.run_shadow(db,host,config=llm.Config(),transport=transport)
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with patch.object(cohort,'scientific_inputs',side_effect=AssertionError('science repeated')), \
+                patch('opportunities.enrichment._load_reference',side_effect=AssertionError('reference decoded again')), \
+                ThreadPoolExecutor(max_workers=2) as pool:
             outcomes=list(pool.map(rank,range(2)))
         self.assertEqual(len(calls),1,outcomes)
         self.assertTrue(any(v['status']=='VALID' for v in outcomes),outcomes)

@@ -6,14 +6,15 @@ reserve the shared ledger. Preserve the actual source Run's canonical status.
 from datetime import datetime, timezone, timedelta
 from collections import Counter
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 import pandas as pd
 from sqlalchemy import select, update, inspect, literal
 from core.operational_models import cycle_runs as runs, cycle_members as members
 from . import continuation_recovery as recovery, continuation_ledger as ledger
-from .continuation_members import M, read_state, advance, _stamp
-from .continuation_state import OPEN, ContinuationUnavailable as Error
+from .continuation_members import M, read_state, _persist_state, _stamp
+from .continuation_state import OPEN, transition, ContinuationUnavailable as Error
 from .continuation_reference import digest, stamp, validate_metadata, reference_metadata, REF_FIELDS
 
 FIELD = 'continuation_preparation'
@@ -132,14 +133,22 @@ def input_contract(frame):
                 row_order='TOKEN_ASC')
 
 
-def science_hash(snapshot, evidence):
-    """Hash exact scientific inputs plus all trusted extraction/display inputs."""
-    from . import enrichment as en
-    return digest(dict(contract=input_contract(snapshot.frame), evidence=evidence,
-        origins={t:snapshot.origins[t] for t in snapshot.frame['token']},
-        first_seen={t:snapshot.states[t].first_seen_at.isoformat() for t in snapshot.frame['token']},
-        health=snapshot.health,
-        extras={t:{k:en._scalar(v) for k,v in x.items()} for t,x in snapshot.extras.items()}))
+def canonical_hash(snapshot):
+    """Fingerprint the ordered raw science and display inputs, not computed labels.
+
+    Use scalar repr for SQL/Pandas values: it retains float precision, type
+    and null distinctions. Preparation and dispatch use the same runtime.
+    Hash each row separately so no second full frame or giant JSON is needed.
+    """
+    result = hashlib.sha256()
+    result.update(digest(input_contract(snapshot.frame)).encode())
+    for row in snapshot.frame.itertuples(index=False, name=None):
+        token = row[0]  # canonical_columns always starts with token
+        result.update(digest(dict(row=[repr(v) for v in row],
+            extras={k:repr(v) for k,v in snapshot.extras[token].items()},
+            health=snapshot.health[token], source=snapshot.origins[token],
+            first_seen=snapshot.states[token].first_seen_at.isoformat())).encode())
+    return result.hexdigest()
 
 
 def _base_report(snapshot):
@@ -193,14 +202,16 @@ def compute(db, host, snapshot, now):
         bundle, publication = en._load_reference(now)
         if stamp(bundle['created_at']) > cutoff:
             raise Error('REFERENCE_CREATED_AFTER_CUTOFF')
-        _, evidence = scientific_inputs(snapshot, bundle)
+        evidence = scientific_inputs(snapshot, bundle)[1]
         report['science_tokens'] = list(snapshot.frame['token'])
-        report['science_sha256'] = science_hash(snapshot, evidence)
+        report['canonical_sha256'] = canonical_hash(snapshot)
+        report['watchlist_input_sha256'] = digest(os.getenv('OPPORTUNITY_WATCHLIST','[]'))
         candidates, decisions, watch_hash = op._verified_candidates(snapshot.frame, {}, snapshot.provenance,
             snapshot.extras, evidence, snapshot.health, bundle)
         report['members'].update(decisions)
         report['watchlist_hash'] = watch_hash
         report['enrichment_reference'] = dict({k:bundle[k] for k in REF_FIELDS}, publication_id=publication)
+        report['reference_file_sha256'] = bundle['file_sha256']
         config, ranking_config_valid = _ranking_config()
         if not ranking_config_valid:
             report['ranking_configuration_status'] = 'UNAVAILABLE'
@@ -231,6 +242,7 @@ def compute(db, host, snapshot, now):
         keys = [c['key'] for c in allowed]
         frozen = reference_metadata(bundle, publication, evaluation_day=host['operational_day'],
                                     cutoff=cutoff, now=now)
+        del bundle, evidence  # price/market queries no longer need the scientific data
         m.begin_read(db)
         try:
             cells = m.read_prices(db, keys)
@@ -276,26 +288,35 @@ def _advance_member(db, rid, token, state, decision, now, ready, report_status):
     from uuid import UUID
     reason = decision.get('status') or decision.get('reason')
     rid = UUID(rid)
+    original = state
     if now > state.expires_at:
-        return advance(db,rid,token,state,'EXPIRE',now)
-    if reason == 'PROCESSING_PENDING':
+        state = transition(state,'EXPIRE',now)
+    elif reason == 'PROCESSING_PENDING':
         return state
-    if reason in ('LOCAL_REJECTED','INVALID_AD','QUARANTINE') and state.stage == 'PROCESSING':
-        return advance(db,rid,token,state,'PROCESSING_REJECTED',now,reason=reason)
-    if not ready:
-        return advance(db,rid,token,state,'BLOCKED',now,reason=reason)
-    if state.stage == 'PROCESSING':
-        state = advance(db,rid,token,state,'PROCESSING_OK',now)
-    if report_status != 'COMPLETE':
-        if state.evaluation_id is None:
-            return advance(db,rid,token,state,'RETRY_WAIT',now,reason=reason)
-        return state  # retain predecessor, never erase its recorded outcome
-    if state.stage == 'ENRICHMENT':
-        state = advance(db,rid,token,state,'ENRICHMENT_OK',now)
-    if state.stage == 'RANKING':
-        return advance(db,rid,token,state,'REASSESS_RESULT',now,reason=reason,
-                       predecessor_id=state.evaluation_id)
-    return advance(db,rid,token,state,'DETECTOR_RESULT',now,reason=reason)
+    elif reason in ('LOCAL_REJECTED','INVALID_AD','QUARANTINE') and state.stage == 'PROCESSING':
+        state = transition(state,'PROCESSING_REJECTED',now,reason=reason)
+    elif not ready:
+        state = transition(state,'BLOCKED',now,reason=reason)
+    else:
+        if state.stage == 'PROCESSING':
+            state = transition(state,'PROCESSING_OK',now)
+        if report_status != 'COMPLETE':
+            if state.evaluation_id is None:
+                state = transition(state,'RETRY_WAIT',now,reason=reason)
+            # Otherwise retain the predecessor and its recorded outcome.
+        else:
+            if state.stage == 'ENRICHMENT':
+                state = transition(state,'ENRICHMENT_OK',now)
+            if state.stage == 'RANKING':
+                state = transition(state,'REASSESS_RESULT',now,reason=reason,
+                                   predecessor_id=state.evaluation_id)
+            else:
+                state = transition(state,'DETECTOR_RESULT',now,reason=reason)
+    # All stages were already in one transaction. Preserve their exact final
+    # state/revision with one compare-and-swap against the original member.
+    if state != original:
+        _persist_state(db,rid,token,original,state)
+    return state
 
 
 def prepare(db, context, old_tokens, *, now=None):
@@ -326,6 +347,7 @@ def prepare(db, context, old_tokens, *, now=None):
     locked = load_snapshot(db,current,old_tokens,now,lock=True)
     try:
         compare_snapshots(snapshot,locked)
+        del locked
     except (Error, AssertionError) as exc:
         raise recovery.UnsafePass('PREPARATION_COHORT_CHANGED') from exc
     finish = datetime.now(timezone.utc)
@@ -357,7 +379,8 @@ def prepare(db, context, old_tokens, *, now=None):
         raise Error('PREPARATION_EVIDENCE_SIZE_LIMIT')
     changed = db.execute(update(runs).where(runs.c.run_id==context.run_id,runs.c.attempt_id==context.attempt_id,
         runs.c.run_status==current['run_status'],runs.c.evaluation_status=='BLOCKED').values(
-        metrics=dict(current['metrics'],**{FIELD:report, recovery.RECOVERY_FIELD:dict(marker,status='COMPLETE')}),
+        metrics=dict(current['metrics'],**{FIELD:report, recovery.RECOVERY_FIELD:dict(marker,status='COMPLETE',
+            preparation_sha256=digest(report))}),
         updated_at=finish))
     if changed.rowcount != 1:
         raise recovery.UnsafePass('PREPARATION_HOST_CHANGED')

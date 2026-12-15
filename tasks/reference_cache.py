@@ -338,7 +338,28 @@ def load_bundle(directory, *, expected_year, now=None):
             raise ReferenceUnavailable('REFERENCE_YEAR_MISMATCH')
         if _parse_time(value['created_at']) > now:
             raise ReferenceUnavailable('REFERENCE_FUTURE')
+        value['file_sha256'] = hashlib.sha256(data).hexdigest()
         return value
+    except ReferenceUnavailable:
+        raise
+    except Exception:
+        raise ReferenceUnavailable('REFERENCE_UNAVAILABLE_OR_CORRUPT') from None
+
+
+def require_current_file(directory, expected_sha256):
+    """Check exact bytes of the already validated publication, without decoding it."""
+    try:
+        path = _directory(directory) / CURRENT_REFERENCE
+        checksum = hashlib.sha256()
+        size = 0
+        with path.open('rb') as handle:
+            while chunk := handle.read(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_BYTES:
+                    raise ReferenceUnavailable('REFERENCE_SIZE_LIMIT')
+                checksum.update(chunk)
+        if not hmac.compare_digest(checksum.hexdigest(), expected_sha256):
+            raise ReferenceUnavailable('REFERENCE_FILE_CHANGED')
     except ReferenceUnavailable:
         raise
     except Exception:

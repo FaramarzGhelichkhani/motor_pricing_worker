@@ -411,16 +411,19 @@ def recover_pending(db, context, processor, *, batch_size, max_batches, pause=No
         # Read-only contract check; never manufacture proof after the fact.
         try:
             canonical = canonical_rows(db,tokens)
+            if set(canonical) != set(tokens):
+                raise UnsafePass('RECOVERY_ATOMIC_PROOF_MISSING')
+            terminal = [t for t in tokens if canonical[t][1] in TERMINAL]
+            owners = dict(db.execute(select(M.c.token,M.c.run_id).where(
+                M.c.token.in_(terminal))).all()) if terminal else {}
+            if set(owners) != set(terminal):
+                raise UnsafePass('RECOVERY_ATOMIC_PROOF_MISSING')
+            sources = dict(db.execute(select(runs.c.run_id,runs.c.metrics).where(
+                runs.c.run_id.in_(set(owners.values())))).all()) if owners else {}
             verified_finalized = 0
-            for token in tokens:
-                if token not in canonical:
-                    raise UnsafePass('RECOVERY_ATOMIC_PROOF_MISSING')
+            for token in terminal:
                 row,outcome = canonical[token]
-                if outcome not in TERMINAL:
-                    continue
-                member = db.execute(select(M).where(M.c.token==token)).mappings().one()
-                source = db.execute(select(runs).where(runs.c.run_id==member['run_id'])).mappings().one()
-                proof = source['metrics'].get(EVIDENCE,{}).get(token)
+                proof = sources.get(owners[token],{}).get(EVIDENCE,{}).get(token)
                 if (not isinstance(proof,dict) or proof.get('atomic_terminal_commit') is not True
                         or proof.get('recovery_run_id') != str(context.run_id) or proof.get('outcome') != outcome
                         or proof.get('created_at') != _stamp(db,row['created_at']).isoformat()):

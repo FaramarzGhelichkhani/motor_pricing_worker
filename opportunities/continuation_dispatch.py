@@ -33,7 +33,7 @@ def _configuration_allowed():
             and recovery.enabled('OPPORTUNITY_LLM_PROVIDER_APPROVED'))
 
 
-def _prepared(db, context, expected=None):
+def _prepared(db, context):
     ledger.begin_write(db)
     try:
         row = dict(ledger._host(db,context.run_id,context.attempt_id))
@@ -41,16 +41,15 @@ def _prepared(db, context, expected=None):
                 or row['schedule_version'] != context.schedule_version):
             raise Error('EVALUATION_HOST_NOT_VERIFIED')
         metrics = row['metrics']
-        if (budget.FIELD in metrics and expected is None):
+        if budget.FIELD in metrics:
             return row,None
-        if expected is not None and metrics.get(budget.FIELD) != expected:
-            raise Error('EVALUATION_RESERVATION_CHANGED')
         report = metrics.get(cohort.FIELD)
         if (not isinstance(report,dict) or report.get('version') != cohort.VERSION
                 or report.get('status') != 'COMPLETE' or report.get('mode') != 'SHADOW'
                 or any(report.get(k) is not False for k in
                        ('evaluation_authorized','delivery_authorized','fallback_authorized'))
                 or metrics.get(recovery.RECOVERY_FIELD,{}).get('status') != 'COMPLETE'
+                or metrics[recovery.RECOVERY_FIELD].get('preparation_sha256') != ref.digest(report)
                 or 'opportunity' in metrics):
             raise Error('PREPARATION_NOT_VERIFIED')
         return row,report
@@ -80,9 +79,9 @@ def _verify_states(snapshot, report, row, expected, now):
             raise Error('PREPARATION_MEMBER_NOT_READY')
 
 
-def _verified_science(db, context, config, expected=None, *, prepared=None):
-    from . import enrichment as en, runner as op, market as m
-    row,report = prepared if prepared is not None else _prepared(db,context,expected)
+def _verified_science(db, context, config, *, prepared):
+    from . import market as m
+    row,report = prepared
     if report is None:
         raise Error('EVALUATION_ALREADY_RECORDED')
     tokens = report['science_tokens']
@@ -97,63 +96,34 @@ def _verified_science(db, context, config, expected=None, *, prepared=None):
         snapshot = cohort.load_snapshot(db,row,(),cutoff,exact_tokens=tokens)
     finally:
         db.rollback()
-    _verify_states(snapshot,report,row,expected,now)
-    bundle,publication = en._load_reference(now)
-    _,evidence = cohort.scientific_inputs(snapshot,bundle)
-    if cohort.science_hash(snapshot,evidence) != report['science_sha256']:
+    _verify_states(snapshot,report,row,None,now)
+    if cohort.canonical_hash(snapshot) != report.get('canonical_sha256'):
         raise Error('MIXED_SCIENTIFIC_INPUT_CHANGED')
-    candidates,_,watch_hash = op._verified_candidates(snapshot.frame,{},snapshot.provenance,
-        snapshot.extras,evidence,snapshot.health,bundle)
-    if watch_hash != report['watchlist_hash']:
+    if ref.digest(os.getenv('OPPORTUNITY_WATCHLIST','[]')) != report.get('watchlist_input_sha256'):
         raise Error('WATCHLIST_CHANGED')
-    allowed = [c for c in candidates if c['token'] in report['remaining_models']]
-    if {c['token'] for c in allowed} != set(report['remaining_models']):
-        raise Error('PREPARATION_CANDIDATES_CHANGED')
-    for c in allowed:
-        t = c['token']
-        proof = ref.digest(dict(science=evidence[t],health=snapshot.health[t],
-                   extras={k:en._scalar(v) for k,v in snapshot.extras[t].items()}))
-        if proof != report['evidence_hashes'][t]:
-            raise Error('PREPARATION_MEMBER_EVIDENCE_CHANGED')
-    frozen = ref.reference_metadata(bundle, publication, evaluation_day=row['operational_day'],
-                                    cutoff=ref.stamp(report['reference']['evaluation_cutoff']), now=now)
-    ref.require_same_frozen(report['reference'], frozen, now)
-    selected = report['shortlist']
-    by_token = {c['token']: c for c in allowed}
-    for stored in selected:
-        candidate = by_token.get(stored['token'])
-        if not op.matches_recorded_candidate(candidate, stored):
-            raise Error('SHORTLIST_CHANGED')
+    frozen = ref.verify_current_reference(report, now)
+    # The same owner committed the prepared labels, candidates and economics.
+    # Exact canonical inputs, watchlist and checksummed reference are unchanged;
+    # no reason to rerun deterministic enrichment or the detector.
     return row,report,snapshot,frozen
 
 
-def _verified(db, context, config, expected=None):
+def _verified(db, context, config, *, prepared):
     from . import market as m, reranker as llm
-    row,report,snapshot,frozen = _verified_science(db,context,config,expected)
-    selected = report['shortlist']
-    if expected is None:
-        m.begin_read(db)
-        try:
-            market = m.read_comparable_market(db,selected,row['run_id'],
-                ref.stamp(frozen['evaluation_cutoff']),exclude_tokens=tuple(report['origins']))
-        finally:
-            db.rollback()
-    else:
-        market = expected['market_context']
-    # A reservation may contain a strict subset of the original shortlist.
-    # Retry/reply rechecks must reconstruct that exact immutable subset.
-    scoped = report if expected is None else dict(report, shortlist=[
-        c for c in report['shortlist'] if c['token'] in set(expected['candidate_ids'].values())])
-    request,mapping = llm.build_request(scoped,snapshot.frame,snapshot.extras,market,config)
-    if expected is not None and (ref.digest(request) != expected['input_sha256']
-            or mapping != expected['candidate_ids'] or ref.digest(report) != expected['preparation_sha256']):
-        raise Error('EVALUATION_REQUEST_CHANGED')
+    row,report,snapshot,frozen = _verified_science(db,context,config,prepared=prepared)
+    m.begin_read(db)
+    try:
+        market = m.read_comparable_market(db,report['shortlist'],row['run_id'],
+            ref.stamp(frozen['evaluation_cutoff']),exclude_tokens=tuple(report['origins']))
+    finally:
+        db.rollback()
+    request,mapping = llm.build_request(report,snapshot.frame,snapshot.extras,market,config)
     bindings = [ledger.Binding(UUID(snapshot.origins[t]),t,snapshot.states[t],
                 report['evidence_hashes'][t]) for t in mapping.values()]
     return row,report,snapshot,request,mapping,market,bindings,frozen
 
 
-def _locked(db,context,verified,expected=None):
+def _locked(db,context,verified):
     """Lock and compare canonical evidence; prices stay as observed at preparation."""
     row,report,snapshot,_,_,_,_,frozen = verified
     current = ledger._host(db,context.run_id,context.attempt_id)
@@ -163,7 +133,7 @@ def _locked(db,context,verified,expected=None):
     locked = cohort.load_snapshot(db,current,(),ref.stamp(report['observation_cutoff']),
                     lock=True,exact_tokens=report['science_tokens'])
     cohort.compare_snapshots(snapshot,locked)
-    _verify_states(locked,report,row,expected,now)
+    _verify_states(locked,report,row,None,now)
     return current,frozen
 
 
@@ -220,16 +190,12 @@ def _notification(db, current, report, final, context, snapshot):
 
 def _recheck(db, context, marker, verified, watchlist):
     """Recheck exact inputs and reference, not the deterministic science again."""
-    from . import enrichment as en
     try:
         row,report,before = verified[:3]
         now = now_utc()
         if os.getenv('OPPORTUNITY_WATCHLIST','[]') != watchlist:
             raise Error('WATCHLIST_CHANGED')
-        bundle,publication = en._load_reference(now)
-        checked = ref.reference_metadata(bundle,publication,evaluation_day=row['operational_day'],
-            cutoff=ref.stamp(marker['reference']['evaluation_cutoff']),now=now)
-        del bundle
+        checked = ref.verify_current_reference(report,now)
         ref.require_same_frozen(marker['reference'],checked,now)
         ledger.begin_write(db)
         current = ledger._host(db,context.run_id,context.attempt_id)
@@ -316,7 +282,7 @@ def run_shadow(db,context,*,config,transport,sleep=time.sleep):
             return dict(status='SKIPPED_EMPTY' if not report.get('shortlist') else 'SKIPPED_LIMIT',
                         delivery_authorized=False)
         watchlist = os.getenv('OPPORTUNITY_WATCHLIST','[]')
-        verified = _verified(db,context,config)
+        verified = _verified(db,context,config,prepared=(row,report))
         _,report,_,request,mapping,market,bindings,_ = verified
         ledger.begin_write(db)
         current,frozen = _locked(db,context,verified)

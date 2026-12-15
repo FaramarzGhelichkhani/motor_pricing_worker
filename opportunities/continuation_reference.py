@@ -63,6 +63,18 @@ def validate_metadata(value, now):
         raise Error('REFERENCE_METADATA_INVALID') from None
 
 
+def verify_current_reference(report, now):
+    """Recheck the file validated by this preparation; no second scientific load."""
+    import os
+    from tasks.reference_cache import require_current_file
+    frozen = validate_metadata(report['reference'], now)
+    checksum = report.get('reference_file_sha256')
+    if not hash_ok(checksum):
+        raise Error('REFERENCE_FILE_PROOF_MISSING')
+    require_current_file(os.environ['WORKER_REFERENCE_CACHE_DIR'], checksum)
+    return frozen
+
+
 def require_same_frozen(expected, observed, now):
     """Protect scientific/request evidence, not changing market prices."""
     validate_metadata(expected, now)

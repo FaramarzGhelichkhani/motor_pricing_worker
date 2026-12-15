@@ -80,11 +80,16 @@ def _advance(db, run_id, token, expected, event, now, **kwargs):
 
     No auto-commit/retry; caller rolls back on conflict or reconciles ambiguous
     commits. Reservation and result callers MUST also write the same ledger
-    transaction. This helper is not yet connected to the operational pipeline.
+    transaction.
     """
     if not isinstance(expected, MemberState):
         raise ContinuationUnavailable('MEMBER_STATE_UNINITIALIZED')
     updated = transition(expected, event, now, **kwargs)
+    return _persist_state(db, run_id, token, expected, updated)
+
+
+def _persist_state(db, run_id, token, expected, updated):
+    """Persist already validated transitions as one exact original-state CAS."""
     # Match the entire prior state, including NULL evaluation ownership.
     new_values = values(updated)
     del new_values['opportunity_expires_at']  # immutable after registration
