@@ -14,7 +14,7 @@ from sqlalchemy import select, update, inspect, literal
 from core.operational_models import cycle_runs as runs, cycle_members as members
 from . import continuation_recovery as recovery, continuation_ledger as ledger
 from .continuation_members import M, read_state, _persist_state, _stamp
-from .continuation_state import OPEN, transition, ContinuationUnavailable as Error
+from .continuation_state import CODE, OPEN, transition, ContinuationUnavailable as Error
 from .continuation_reference import digest, stamp, validate_metadata, reference_metadata, REF_FIELDS
 
 FIELD = 'continuation_preparation'
@@ -391,6 +391,22 @@ def prepare(db, context, old_tokens, *, now=None):
     return report
 
 
+def _log_pass_failure(message, stage, exc):
+    """Report the failure site and safe code, never SQL, payloads or secrets."""
+    from tasks.extraction_health import log_summary, optional_error_code
+    reason = optional_error_code(exc)
+    if type(exc) is Error and len(exc.args) == 1 and isinstance(exc.args[0], str) and CODE.fullmatch(exc.args[0]):
+        reason = exc.args[0]
+    tb = exc.__traceback__
+    while tb is not None and tb.tb_next is not None:
+        tb = tb.tb_next
+    location = 'unknown'
+    if tb is not None:
+        code = tb.tb_frame.f_code
+        location = f'{os.path.basename(code.co_filename)}:{tb.tb_lineno}:{code.co_name}'
+    log_summary(f'{message}; stage={stage} error_type={type(exc).__name__} reason={reason} location={location}')
+
+
 def prepare_cycle(db, context, processor, *, batch_size, pause=None, stats=None):
     """Isolate ordinary opportunity failures after confirmed canonical finalization."""
     from tasks.cycle_tracking import TrackingAbort, RollbackUnconfirmed
@@ -399,6 +415,7 @@ def prepare_cycle(db, context, processor, *, batch_size, pause=None, stats=None)
     if stats is not None:
         stats['recovery_status'] = 'STARTED'
     progress = {}
+    stage = 'RECOVERY'
     try:
         try:
             old, attempted = recovery.recover_pending(db,context,processor,batch_size=batch_size,
@@ -406,20 +423,20 @@ def prepare_cycle(db, context, processor, *, batch_size, pause=None, stats=None)
                                 backlog_exclude=backlog_exclude, stats=stats, progress=progress)
         except (TrackingAbort, recovery.UnsafePass):
             raise
-        except Exception:
+        except Exception as exc:
             recovery.rollback_pass(db)
             verify_backlog_owner(db,context)
             if stats is not None:
                 stats['recovery_status'] = 'UNAVAILABLE'
             recovery.start_fresh_only(db,context,progress.get('marker'))
             old = ()
-            from tasks.extraction_health import log_summary
-            log_summary('RECOVERY: unavailable; preparing current members only')
+            _log_pass_failure('RECOVERY: unavailable; preparing current members only', stage, exc)
         else:
             if stats is not None:
                 stats['recovery_status'] = 'COMPLETE'
             backlog_exclude.update(old)
             backlog_exclude.update(attempted)
+        stage = 'PREPARATION'
         report = prepare(db,context,old)
         return report, backlog_exclude
     except RollbackUnconfirmed:
@@ -429,7 +446,7 @@ def prepare_cycle(db, context, processor, *, batch_size, pause=None, stats=None)
     except (TrackingAbort, recovery.UnsafePass):
         recovery.rollback_pass(db)
         raise  # uncertain commit, ownership, replay or proof: stop the child
-    except Exception:
+    except Exception as exc:
         # All potentially ambiguous Recovery/Preparation commits and escaping
         # processor errors are fenced above. Roll back remaining work, then
         # positively verify the canonical owner before permitting generic backlog.
@@ -444,5 +461,5 @@ def prepare_cycle(db, context, processor, *, batch_size, pause=None, stats=None)
             recovery.rollback_pass(db)
         if stats is not None and stats.get('recovery_status') != 'COMPLETE':
             stats['recovery_status'] = 'UNAVAILABLE'
-        print('CONTINUATION: pass unavailable; canonical outcome unchanged; backlog may continue', flush=True)
+        _log_pass_failure('CONTINUATION: pass unavailable; canonical outcome unchanged; backlog may continue', stage, exc)
         return dict(status='BLOCKED',reason='CONTINUATION_PASS_UNAVAILABLE'), backlog_exclude

@@ -260,12 +260,18 @@ class PreparationTests(TestCase):
         # Error after selection/expiry work has entered its write transaction.
         def failed_selection(db, row, now, **kwargs):
             db.execute(update(runs).where(runs.c.run_id==host[0]).values(metrics={'synthetic':True}))
-            raise RuntimeError('synthetic read failure')
+            raise RuntimeError('synthetic secret must not appear')
         processor = Mock()
         stats = {}
         with patch.object(r,'selection',side_effect=failed_selection), \
-                patch.object(c,'prepare',return_value={'status':'COMPLETE'}) as prepare:
+                patch.object(c,'prepare',return_value={'status':'COMPLETE'}) as prepare, \
+                patch('tasks.extraction_health.log_summary') as log:
             report, excluded = c.prepare_cycle(self.db,context,processor,batch_size=1,stats=stats)
+        log.assert_called_once()
+        message = log.call_args.args[0]
+        self.assertIn('stage=RECOVERY error_type=RuntimeError reason=READ_ERROR',message)
+        self.assertIn(':failed_selection',message)
+        self.assertNotIn('synthetic secret',message)
         self.assertEqual(report,dict(status='COMPLETE'))
         self.assertEqual(excluded,set())
         self.assertFalse(self.db.in_transaction())
@@ -311,8 +317,12 @@ class PreparationTests(TestCase):
         self.add(old,'old-ready',now-timedelta(hours=3),outcome='PROCESSED_OK')
         context = RunContext(host[0],host[1],None,'MANUAL')
         processor = Mock()
-        with patch.object(c,'prepare',side_effect=RuntimeError('synthetic preparation failure')):
+        with patch.object(c,'prepare',side_effect=Error('MIXED_CANONICAL_COHORT_INVALID')), \
+                patch('tasks.extraction_health.log_summary') as log:
             report, excluded = c.prepare_cycle(self.db,context,processor,batch_size=1)
+        log.assert_called_once()
+        self.assertIn('stage=PREPARATION error_type=ContinuationUnavailable reason=MIXED_CANONICAL_COHORT_INVALID',
+                      log.call_args.args[0])
         self.assertEqual(report['status'],'BLOCKED')
         self.assertEqual(excluded,{'old-ready'})
         self.assertFalse(self.db.in_transaction())
