@@ -147,20 +147,9 @@ def dispatch_deadline(marker, now):
         raise Error('DISPATCH_DEADLINE_EXPIRED')
 
 
-def _preview(db,row,report,final,now):
-    try:
-        from .notification_shadow import mixed_opportunity_preview
-        with db.begin_nested():
-            return mixed_opportunity_preview(db,row,report,final,now=now)
-    except Exception:
-        return dict(status='UNAVAILABLE',delivery_authorized=False)
-
-
-def _fallback_ids(report, mapping):
-    """Use the recorded order of economically qualified candidates."""
-    by_token = {token:cid for cid,token in mapping.items()}
-    return [by_token[c['token']] for c in report['shortlist']
-            if c['token'] in by_token and c['economics'].get('paths')]
+def _math_tokens(report):
+    """Yield economically qualified candidates in recorded shortlist order."""
+    return (c['token'] for c in report['shortlist'] if c['economics'].get('paths'))
 
 
 def _capture_intent(result, context):
@@ -177,7 +166,12 @@ def _capture_intent(result, context):
 def _notification(db, current, report, final, context, snapshot):
     if final['status'] != 'VALID' and not final.get('fallback_ids'):
         return
-    final['notification_preview'] = _preview(db,current,report,final,now_utc())
+    try:
+        from .notification_shadow import mixed_opportunity_preview
+        with db.begin_nested():
+            final['notification_preview'] = mixed_opportunity_preview(db, current, report, final, now=now_utc())
+    except Exception:
+        final['notification_preview'] = dict(status='UNAVAILABLE', delivery_authorized=False)
     if snapshot is not None and final.get('delivery_intent') is not None:
         try:
             from .notification_live import seal_delivery
@@ -234,9 +228,8 @@ def _math_without_request(db, context, reason):
         ledger.begin_write(db)
         current,_ = _locked(db,context,(row,report,snapshot,None,None,None,None,frozen))
         now = now_utc()
-        eligible = [c['token'] for c in report['shortlist']
-                    if snapshot.states[c['token']].first_seen_at <= now <= snapshot.states[c['token']].expires_at
-                    and c['economics']['paths']]
+        eligible = [t for t in _math_tokens(report)
+                    if snapshot.states[t].first_seen_at <= now <= snapshot.states[t].expires_at]
         if not eligible:
             db.rollback()
             return dict(status='SKIPPED_EMPTY',reason='NO_ELIGIBLE_MATH_CANDIDATES',delivery_authorized=False)
@@ -300,59 +293,51 @@ def run_shadow(db,context,*,config,transport,sleep=time.sleep):
         marker.update(preparation_sha256=ref.digest(report),market_context=market,
                       report_evidence=llm.report_evidence(report,verified[2].extras,mapping))
         _capture_intent(marker,context)
-        ledger._save(db,ledger._host(db,context.run_id,context.attempt_id),marker,now_utc())
+        ledger._save(db, current, marker, now_utc())
         db.commit()  # uncertain ACK -> no transport, no automatic replay
+        by_token = {token: cid for cid, token in mapping.items()}
+        math_ids = [by_token[t] for t in _math_tokens(report) if t in by_token]
         for _ in range(policy.MAX_ATTEMPTS):
             if db.in_transaction():
                 raise Error('OPEN_TRANSACTION_BEFORE_TRANSPORT')
             try:
-                dispatch_deadline(marker,now_utc())
+                dispatch_deadline(marker, now_utc())
             except Error:
                 # The durable reservation is charged but was not dispatched.
-                current,checked,snapshot = _recheck(db,context,marker,verified,watchlist)
-                outcome = dict(status='FAILED',reason='DISPATCH_DEADLINE_EXPIRED',decision=None,
-                               usage_status='UNKNOWN',usage=dict(input_tokens=None,output_tokens=None))
-                end = now_utc()
-                final = ledger._complete(db,context.run_id,context.attempt_id,marker,outcome,
-                    request,checked,config,end,end,latency_seconds=0,retry=False,
-                    fallback_ids=_fallback_ids(report,mapping) if checked is not None else ())
-                _notification(db,current,report,final,context,snapshot)
-                if final.get('fallback_ids'):
-                    ledger._save(db,ledger._host(db,context.run_id,context.attempt_id),final,end)
-                db.commit()
-                return final
-            from tasks.extraction_health import log_summary
-            log_summary(f"CONTINUATION LLM REQUEST: candidates={len(mapping)} attempt={len(marker['attempts'])}")
-            started = time.monotonic()
-            try:
-                reply = transport(deepcopy(request),marker['model'],config)
-            except TimeoutError:
-                reply = llm.Reply('TIMEOUT')
-            except Exception:
-                reply = llm.Reply('TRANSPORT_UNKNOWN')
-            elapsed = time.monotonic()-started
-            finished = now_utc()
-            assessed = llm.assess(reply,request,config)
-            reason = 'TIMEOUT' if elapsed > config.timeout_seconds else assessed['reason']
-            n = sum(a['model']==marker['model'] for a in marker['attempts'])
-            target = policy.next_model(marker['model'],config.model,config.reserve_model,reason,n)
-            retry = target is not None and reason != 'TRANSPORT_UNKNOWN'
-            if retry and target == marker['model']:
-                sleep(policy.retry_delay(reason,n))
-            # Do not accept a valid decision or reserve a retry with changed
-            # canonical/scientific evidence. Still record completed usage.
-            current,checked,snapshot = _recheck(db,context,marker,verified,watchlist)
-            final = ledger.complete_reply(db,context.run_id,context.attempt_id,marker,
-                    reply,request,checked,config,finished,now_utc(),latency_seconds=elapsed,
-                    retry=retry and checked is not None,
-                    fallback_ids=_fallback_ids(report,mapping) if checked is not None else ())
-            if final['status'] != 'REQUEST_RESERVED':
-                if final['status'] == 'VALID' or final.get('fallback_ids'):
-                    _notification(db,current,report,final,context,snapshot)
-                    ledger._save(db,ledger._host(db,context.run_id,context.attempt_id),final,now_utc())
-                db.commit()
-                return final
+                outcome = dict(status='FAILED', reason='DISPATCH_DEADLINE_EXPIRED', decision=None,
+                               usage_status='UNKNOWN', usage=dict(input_tokens=None, output_tokens=None))
+                finished, elapsed, retry = now_utc(), 0, False
+            else:
+                from tasks.extraction_health import log_summary
+                log_summary(f"CONTINUATION LLM REQUEST: candidates={len(mapping)} attempt={len(marker['attempts'])}")
+                started = time.monotonic()
+                try:
+                    reply = transport(deepcopy(request), marker['model'], config)
+                except TimeoutError:
+                    reply = llm.Reply('TIMEOUT')
+                except Exception:
+                    reply = llm.Reply('TRANSPORT_UNKNOWN')
+                elapsed = time.monotonic() - started
+                finished = now_utc()
+                outcome = llm.assess(reply, request, config)
+                reason = 'TIMEOUT' if elapsed > config.timeout_seconds else outcome['reason']
+                n = sum(a['model'] == marker['model'] for a in marker['attempts'])
+                target = policy.next_model(marker['model'], config.model, config.reserve_model, reason, n)
+                retry = target is not None and reason != 'TRANSPORT_UNKNOWN'
+                if retry and target == marker['model']:
+                    sleep(policy.retry_delay(reason, n))
+            # The ledger checks the reservation and immutable request before completion.
+            current, checked, snapshot = _recheck(db, context, marker, verified, watchlist)
+            final = ledger._complete(db, context.run_id, context.attempt_id, marker,
+                outcome, request, checked, config, finished, now_utc(), latency_seconds=elapsed,
+                retry=retry and checked is not None,
+                fallback_ids=math_ids if checked is not None else ())
+            if final['status'] == 'VALID' or final.get('fallback_ids'):
+                _notification(db, current, report, final, context, snapshot)
+                ledger._save(db, current, final, now_utc())
             db.commit()  # a subsequent reservation also requires confirmed ACK
+            if final['status'] != 'REQUEST_RESERVED':
+                return final
             marker = final
             del snapshot
         return blocked('REQUEST_OUTCOME_UNKNOWN')

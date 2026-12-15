@@ -159,7 +159,7 @@ def _base_report(snapshot):
                 delivery_authorized=False, fallback_authorized=False, reference=None,
                 input_contract=input_contract(snapshot.frame), origins=snapshot.origins,
                 members={t:{'reason':r} for t,r in snapshot.stopped.items()}, shortlist=[],
-                groups={}, local_samples={}, counts={}, evidence_hashes={}, remaining_models={})
+                groups={}, local_samples={}, counts={}, evidence_hashes={})
 
 
 def submission_scope(selected, priced, counts, config):
@@ -225,11 +225,10 @@ def compute(db, host, snapshot, now):
             proof = digest(dict(science=evidence[t], health=snapshot.health[t],
                                 extras={k:en._scalar(v) for k,v in snapshot.extras[t].items()}))
             report['evidence_hashes'][t] = proof
-            models = (config.model,config.reserve_model)
             if state.evaluation_id is not None:
                 from uuid import UUID
                 try:
-                    models = ledger.remaining_models(db, ledger.Binding(UUID(snapshot.origins[t]), t, state, proof),
+                    ledger.remaining_models(db, ledger.Binding(UUID(snapshot.origins[t]), t, state, proof),
                         config, now, extra_attempts=ledger.APPROVED_EXTRA_ATTEMPTS, cache=predecessor_cache)
                 except Error:
                     # An unverified predecessor is not safe to evaluate again.
@@ -237,7 +236,6 @@ def compute(db, host, snapshot, now):
                     continue
             # A verified but exhausted model budget does not disqualify a
             # mathematical candidate. The ledger controls actual requests.
-            report['remaining_models'][t] = list(models)
             allowed.append(c)
         db.rollback()
         if not allowed:

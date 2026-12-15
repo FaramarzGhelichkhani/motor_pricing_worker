@@ -4,21 +4,14 @@ The price evidence is recorded in the prepared shortlist, not a release pin.
 Price updates do not invalidate an already prepared recommendation.
 """
 from datetime import date, datetime
-import hashlib
-import json
 import re
+from .detector import digest
 from .continuation_state import ContinuationUnavailable as Error, aware
 
 REF_FIELDS = ('reference_version', 'checksum', 'source_git_commit', 'cutoff', 'created_at',
               'effective_jalali_year', 'identity_hash')
 VERSION = 'continuation-reference-v2'
 HEX = re.compile(r'[0-9a-f]{64}')
-
-
-def digest(value):
-    # Identical canonical JSON hash contract to detector.digest.
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
-        separators=(',', ':'), allow_nan=False).encode()).hexdigest()
 
 
 def stamp(value):
