@@ -23,5 +23,15 @@ jobs:
           cache: pip
       - name: Install existing project dependencies
         run: python -m pip install -r requirements.txt
-      - name: Run isolated Worker regression
-        run: python tests/run_phase1a_tests.py
+      - name: Prepare disposable loopback PostgreSQL
+        run: |
+          sudo systemctl start postgresql
+          pg_isready -h 127.0.0.1 -p 5432
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -c "CREATE ROLE phase1a_runner LOGIN PASSWORD 'fixture-only-test-password' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -c "CREATE DATABASE phase1a_test OWNER phase1a_runner"
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -d phase1a_test -c "GRANT USAGE, CREATE ON SCHEMA public TO phase1a_runner"
+          sudo -u postgres psql -Atc "SHOW server_version"
+      - name: Run isolated Worker regression including PostgreSQL
+        env:
+          PHASE1A_TEST_DATABASE_URL: postgresql+psycopg2://phase1a_runner:fixture-only-test-password@127.0.0.1:5432/phase1a_test
+        run: python tests/run_phase1a_tests.py --postgres
