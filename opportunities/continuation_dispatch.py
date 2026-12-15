@@ -8,6 +8,7 @@ Only this invocation's confirmed commit permits a network dispatch.
 from datetime import datetime, timezone
 from copy import deepcopy
 from uuid import UUID
+import os
 import time
 
 from . import (continuation_cohort as cohort, continuation_ledger as ledger,
@@ -217,12 +218,31 @@ def _notification(db, current, report, final, context, snapshot):
             print('BALE: delivery evidence unavailable',flush=True)
 
 
-def _recheck(db, context, config, marker):
+def _recheck(db, context, marker, verified, watchlist):
+    """Recheck exact inputs and reference, not the deterministic science again."""
+    from . import enrichment as en
     try:
-        verified = _verified(db,context,config,expected=marker)
+        row,report,before = verified[:3]
+        now = now_utc()
+        if os.getenv('OPPORTUNITY_WATCHLIST','[]') != watchlist:
+            raise Error('WATCHLIST_CHANGED')
+        bundle,publication = en._load_reference(now)
+        checked = ref.reference_metadata(bundle,publication,evaluation_day=row['operational_day'],
+            cutoff=ref.stamp(marker['reference']['evaluation_cutoff']),now=now)
+        del bundle
+        ref.require_same_frozen(marker['reference'],checked,now)
         ledger.begin_write(db)
-        current,checked = _locked(db,context,verified,expected=marker)
-        return current,checked,verified[2]
+        current = ledger._host(db,context.run_id,context.attempt_id)
+        if (not context.valid or current['trigger_type'] != context.trigger_type
+                or current['schedule_version'] != context.schedule_version
+                or current['metrics'].get(budget.FIELD) != marker
+                or ref.digest(current['metrics'].get(cohort.FIELD)) != marker['preparation_sha256']):
+            raise Error('EVALUATION_RESERVATION_CHANGED')
+        snapshot = cohort.load_snapshot(db,current,(),ref.stamp(report['observation_cutoff']),
+            lock=True,exact_tokens=report['science_tokens'])
+        cohort.compare_inputs(before,snapshot)
+        _verify_states(snapshot,report,current,marker,now_utc())
+        return current,checked,snapshot
     except Exception:
         db.rollback()
         ledger.begin_write(db)
@@ -295,6 +315,7 @@ def run_shadow(db,context,*,config,transport,sleep=time.sleep):
         if not report.get('shortlist') or config.max_per_run == 0:
             return dict(status='SKIPPED_EMPTY' if not report.get('shortlist') else 'SKIPPED_LIMIT',
                         delivery_authorized=False)
+        watchlist = os.getenv('OPPORTUNITY_WATCHLIST','[]')
         verified = _verified(db,context,config)
         _,report,_,request,mapping,market,bindings,_ = verified
         ledger.begin_write(db)
@@ -323,7 +344,7 @@ def run_shadow(db,context,*,config,transport,sleep=time.sleep):
                 dispatch_deadline(marker,now_utc())
             except Error:
                 # The durable reservation is charged but was not dispatched.
-                current,checked,snapshot = _recheck(db,context,config,marker)
+                current,checked,snapshot = _recheck(db,context,marker,verified,watchlist)
                 outcome = dict(status='FAILED',reason='DISPATCH_DEADLINE_EXPIRED',decision=None,
                                usage_status='UNKNOWN',usage=dict(input_tokens=None,output_tokens=None))
                 end = now_utc()
@@ -355,7 +376,7 @@ def run_shadow(db,context,*,config,transport,sleep=time.sleep):
                 sleep(policy.retry_delay(reason,n))
             # Do not accept a valid decision or reserve a retry with changed
             # canonical/scientific evidence. Still record completed usage.
-            current,checked,snapshot = _recheck(db,context,config,marker)
+            current,checked,snapshot = _recheck(db,context,marker,verified,watchlist)
             final = ledger.complete_reply(db,context.run_id,context.attempt_id,marker,
                     reply,request,checked,config,finished,now_utc(),latency_seconds=elapsed,
                     retry=retry and checked is not None,
@@ -368,6 +389,7 @@ def run_shadow(db,context,*,config,transport,sleep=time.sleep):
                 return final
             db.commit()  # a subsequent reservation also requires confirmed ACK
             marker = final
+            del snapshot
         return blocked('REQUEST_OUTCOME_UNKNOWN')
     except (llm.RerankUnavailable,budget.QuotaUnavailable) as exc:
         db.rollback()

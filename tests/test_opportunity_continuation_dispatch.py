@@ -99,17 +99,50 @@ class DispatchContracts(TestCase):
         snapshot.states['new']=transition(new,'RESERVE',later,evaluation_id=run_id)
         dispatch._verify_states(snapshot,report,{'run_id':run_id},{'candidate_ids':{'c01':'new'}},later)
 
-    def test_model_budget_conflict_does_not_promote_below_cap(self):
-        cfg = SimpleNamespace(model=base.PRIMARY,reserve_model=base.RESERVE,max_candidates=3)
+    def test_math_shortlist_is_independent_of_model_budgets(self):
+        cfg = SimpleNamespace(max_candidates=3)
         rows = [dict(token=t) for t in 'abcd']
         priced = {t:{'status':'SHORTLISTED'} for t in 'abcd'}
-        models = {'a':[base.PRIMARY],'b':[base.RESERVE],'c':[base.PRIMARY],'d':[base.PRIMARY]}
         counts = {}
-        selected = cohort.submission_scope(rows,priced,counts,models,cfg)
-        self.assertEqual([c['token'] for c in selected],['a','c'])
-        self.assertEqual(priced['b']['status'],'MODEL_BUDGET_DEFERRED')
+        selected = cohort.submission_scope(rows,priced,counts,cfg)
+        self.assertEqual([c['token'] for c in selected],['a','b','c'])
+        self.assertEqual(priced['b']['status'],'SHORTLISTED')
         self.assertEqual(priced['d']['status'],'SHORTLIST_LIMIT')
-        self.assertEqual(counts['SHORTLIST'],2)
+        self.assertEqual(counts['SHORTLIST'],3)
+
+    def test_recheck_uses_exact_inputs_without_repeating_science(self):
+        from uuid import uuid4
+        import pandas as pd
+        from opportunities import enrichment as en, continuation_reference as ref
+        from opportunities.continuation_state import transition
+        now=base.NOW
+        run_id=uuid4()
+        state=base.ready()
+        frame=pd.DataFrame({'token':['a'],'price':[180000000]})
+        before=cohort.Snapshot({'a':state},{'a':str(run_id)},frame,{'a':{}},{'a':{}},(),{})
+        after=cohort.Snapshot({'a':transition(state,'RESERVE',now,evaluation_id=run_id)},
+            before.origins,frame.copy(),before.extras,before.health,(),{})
+        report=dict(science_tokens=['a'],shortlist=[{'token':'a'}],input_contract=cohort.input_contract(frame),
+            origins=before.origins,member_revisions={'a':state.revision},observation_cutoff=now.isoformat())
+        frozen=base.reference(now)
+        marker=dict(reference=frozen,candidate_ids={'c01':'a'},preparation_sha256=ref.digest(report))
+        row=dict(run_id=run_id,operational_day=now.date(),trigger_type='MANUAL',schedule_version=SCHEDULE_VERSION,
+            metrics={cohort.FIELD:report,'llm_reranking':marker})
+        ctx=SimpleNamespace(valid=True,run_id=run_id,attempt_id=uuid4(),trigger_type='MANUAL',schedule_version=SCHEDULE_VERSION)
+        db=Mock()
+        with patch.dict('os.environ',{'OPPORTUNITY_WATCHLIST':'[]'},clear=True), \
+                patch.object(dispatch,'now_utc',return_value=now), \
+                patch.object(en,'_load_reference',return_value=({},'fixture')), \
+                patch.object(ref,'reference_metadata',return_value=frozen), \
+                patch.object(ledger,'begin_write'),patch.object(ledger,'_host',return_value=row), \
+                patch.object(cohort,'load_snapshot',return_value=after) as read, \
+                patch.object(cohort,'scientific_inputs') as science:
+            self.assertEqual(dispatch._recheck(db,ctx,marker,(row,report,before),'[]')[1],frozen)
+            read.assert_called_once()
+            science.assert_not_called()
+            after.frame.loc[0,'price']=181000000
+            self.assertIsNone(dispatch._recheck(db,ctx,marker,(row,report,before),'[]')[1])
+            science.assert_not_called()
 
     def test_deadline_and_no_extension(self):
         now = base.NOW
@@ -162,10 +195,15 @@ class ShadowDispatchTests(TestCase):
             return row,self.report,SimpleNamespace(extras={}),self.request,{'c01':'a'}, {}, [self.binding], None
         def lock(db,context,verified,expected=None):
             return ledger._host(db,context.run_id,context.attempt_id),self.frozen
+        def recheck(db,context,marker,verified,watchlist):
+            ledger.begin_write(db)
+            row = ledger._host(db,context.run_id,context.attempt_id)
+            return (row,None,None) if changed else (row,self.frozen,verified[2])
         for p in (patch.dict('os.environ',ENV,clear=True),
                   patch.object(dispatch,'now_utc',side_effect=lambda:self.now),
                   patch.object(dispatch,'_verified',side_effect=verify),
                   patch.object(dispatch,'_locked',side_effect=lock),
+                  patch.object(dispatch,'_recheck',side_effect=recheck),
                   patch.object(llm,'report_evidence',return_value={})):
             p.start()
             self.addCleanup(p.stop)

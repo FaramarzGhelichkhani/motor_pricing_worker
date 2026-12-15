@@ -83,7 +83,8 @@ def load_snapshot(db, host, old_tokens, now, *, lock=False, exact_tokens=None):
             continue
         ready.append(token)
         health[token] = evidence
-    frame = en._read_canonical_frame(db, (members.c.token.in_(ready),), now)
+    available = {c['name'] for c in inspect(db.connection()).get_columns('processed_listings')}
+    frame = en._read_canonical_frame(db, (members.c.token.in_(ready),), now, available=available)
     if frame['token'].duplicated().any() or not set(frame['token']).issubset(ready):
         raise Error('MIXED_CANONICAL_COHORT_INVALID')
     included = list(frame['token'])
@@ -93,7 +94,6 @@ def load_snapshot(db, host, old_tokens, now, *, lock=False, exact_tokens=None):
     extras = {}
     if included:
         p = ProcessedListing.__table__
-        available = {c['name'] for c in inspect(db.connection()).get_columns('processed_listings')}
         stmt = select(p.c.token, *(p.c[k] if k in available else literal(None).label(k) for k in op.EXTRA)).where(
             p.c.token.in_(included)).order_by(p.c.token)
         extras = {r['token']: dict(r) for r in db.execute(stmt).mappings()}
@@ -103,10 +103,17 @@ def load_snapshot(db, host, old_tokens, now, *, lock=False, exact_tokens=None):
     return Snapshot(states, origins, frame, extras, health, provenance, stopped)
 
 
-def compare_snapshots(before, after):
+def compare_inputs(before, after):
+    """The scientific inputs stay unchanged even when ranking state advances."""
     pd.testing.assert_frame_equal(before.frame, after.frame, check_exact=True)
     if any(getattr(before, k) != getattr(after, k) for k in
-           ('states', 'origins', 'extras', 'health', 'provenance', 'stopped')):
+           ('origins', 'extras', 'health', 'provenance', 'stopped')):
+        raise Error('MIXED_CANONICAL_COHORT_CHANGED')
+
+
+def compare_snapshots(before, after):
+    compare_inputs(before, after)
+    if before.states != after.states:
         raise Error('MIXED_CANONICAL_COHORT_CHANGED')
 
 
@@ -143,26 +150,11 @@ def _base_report(snapshot):
                 groups={}, local_samples={}, counts={}, evidence_hashes={}, remaining_models={})
 
 
-def submission_scope(selected, priced, counts, models, config):
-    """Preserve mathematical top-N; defer only incompatible model budgets.
-
-    One request has one model. Choose the model covering most of the top-N
-    when there is no common one, preferring primary on a tie. Never promote
-    a lower economic rank past the configured top-N or reset member attempts.
-    """
+def submission_scope(selected, priced, counts, config):
+    """The mathematical top-N is independent of provider attempt budgets."""
     for c in selected[config.max_candidates:]:
         priced[c['token']]['status'] = 'SHORTLIST_LIMIT'
     top = selected[:config.max_candidates]
-    if top:
-        common = set.intersection(*(set(models[c['token']]) for c in top))
-        if not common:
-            target = max((config.model,config.reserve_model),
-                key=lambda model:sum(model in models[c['token']] for c in top))
-            deferred = [c for c in top if target not in models[c['token']]]
-            for c in deferred:
-                priced[c['token']]['status'] = 'MODEL_BUDGET_DEFERRED'
-            counts['MODEL_BUDGET_DEFERRED'] = len(deferred)
-            top = [c for c in top if target in models[c['token']]]
     counts['SHORTLIST'] = len(top)
     return top
 
@@ -212,7 +204,7 @@ def compute(db, host, snapshot, now):
         config, ranking_config_valid = _ranking_config()
         if not ranking_config_valid:
             report['ranking_configuration_status'] = 'UNAVAILABLE'
-        allowed = []
+        allowed, predecessor_cache = [], {}
         for c in candidates:
             t = c['token']
             state = snapshot.states[t]
@@ -220,16 +212,17 @@ def compute(db, host, snapshot, now):
                                 extras={k:en._scalar(v) for k,v in snapshot.extras[t].items()}))
             report['evidence_hashes'][t] = proof
             models = (config.model,config.reserve_model)
-            if state.stage == 'RANKING':
+            if state.evaluation_id is not None:
                 from uuid import UUID
                 try:
                     models = ledger.remaining_models(db, ledger.Binding(UUID(snapshot.origins[t]), t, state, proof),
-                                                     config, now, extra_attempts=ledger.APPROVED_EXTRA_ATTEMPTS)
+                        config, now, extra_attempts=ledger.APPROVED_EXTRA_ATTEMPTS, cache=predecessor_cache)
                 except Error:
-                    models = ()
-            if not models:
-                report['members'][t] = {'reason':'RETRY_BUDGET_EXHAUSTED_OR_UNVERIFIED'}
-                continue
+                    # An unverified predecessor is not safe to evaluate again.
+                    report['members'][t] = {'reason':'RETRY_BUDGET_EXHAUSTED_OR_UNVERIFIED'}
+                    continue
+            # A verified but exhausted model budget does not disqualify a
+            # mathematical candidate. The ledger controls actual requests.
             report['remaining_models'][t] = list(models)
             allowed.append(c)
         db.rollback()
@@ -244,7 +237,7 @@ def compute(db, host, snapshot, now):
         finally:
             db.rollback()
         selected, priced, counts = d.shortlist(allowed, cells)
-        selected = submission_scope(selected,priced,counts,report['remaining_models'],config)
+        selected = submission_scope(selected,priced,counts,config)
         report['max_candidates'] = config.max_candidates
         report['hard_filter_pass_count'] = len(candidates)
         report.update(reference=frozen, counts=counts)

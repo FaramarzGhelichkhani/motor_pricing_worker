@@ -185,7 +185,7 @@ def _can_add(origins, attempts, model, config):
     return True
 
 
-def remaining_models(db, binding, config, now, *, extra_attempts=0):
+def remaining_models(db, binding, config, now, *, extra_attempts=0, cache=None):
     """Read-only preselection hint; reserve repeats the proof under the lock.
 
     Future selector excludes an exhausted member before building a mixed batch.
@@ -198,7 +198,7 @@ def remaining_models(db, binding, config, now, *, extra_attempts=0):
     if not eligible_for_review(s, now) or s.stage != 'RANKING':
         return ()
     counts, old_extra = _chain(db, binding.token, binding.source_run_id, s.first_seen_at, s.expires_at,
-        s.evaluation_id, config.model, config.reserve_model, now, cache={})
+        s.evaluation_id, config.model, config.reserve_model, now, cache={} if cache is None else cache)
     extra = extra_attempts if old_extra is None else old_extra
     origin = _origin(binding, counts, extra)
     return tuple(m for m in (config.model,config.reserve_model)

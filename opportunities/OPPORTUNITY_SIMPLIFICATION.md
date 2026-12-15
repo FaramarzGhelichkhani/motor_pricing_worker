@@ -59,6 +59,11 @@ supersedes the manual pin/receipt/age and old preparation-flag clauses in the ea
   The provider ledger retains actual attempts and FAILED or SKIPPED_PROVIDER;
   fallback_ids identifies mathematical decisions. The same Outbox and Shadow
   preview apply to both results; mathematical members become terminal DECIDED.
+  A verified member with exhausted provider attempts still participates in
+  the mathematical top-N; an unverified predecessor remains excluded.
+  The existing ledger is the sole authority for the provider budget. If the
+  full shortlist cannot share a permitted provider model, fall back to its
+  strict mathematical subset rather than trim it or promote lower ranks.
   Backlog excludes unexpired open and reserved opportunity members as before.
 - False does not create opportunity membership, run Recovery or evaluate opportunities.
   Canonical crawl/processing and configured backlog/reporting continue normally.

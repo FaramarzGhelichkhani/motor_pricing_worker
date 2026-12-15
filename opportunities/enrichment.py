@@ -208,14 +208,15 @@ def _load_reference(now):
     return bundle, bundle['reference_version']
 
 
-def _read_canonical_frame(db, membership_filters, cutoff):
+def _read_canonical_frame(db, membership_filters, cutoff, *, available=None):
     """Shared exact SQL projection; only the verified membership scope varies."""
     from core.models import ProcessedListing
     from core.operational_models import cycle_members as members
     p = ProcessedListing.__table__.alias('p')
     # Optional columns are determined from the actual Worker schema, as in
     # Update Main. label_weight is not necessarily declared in the ORM.
-    available = {c['name'] for c in inspect(db.connection()).get_columns('processed_listings')}
+    if available is None:
+        available = {c['name'] for c in inspect(db.connection()).get_columns('processed_listings')}
     columns = canonical_columns('publish_date' in available)
     expressions = []
     for name in columns:
