@@ -79,7 +79,7 @@ supersedes the manual pin/receipt/age and old preparation-flag clauses in the ea
 
 ## Execution cost and integrity
 
-- Before Enrichment, match stored brand/model pairs against the configured watchlist (including names resolved from existing ID-only rules). Excluded members receive WATCHLIST_NO_MATCH. Copy, variant, year, mileage and city restrictions are still checked after Enrichment. Condition conflicts remain warnings; use the detected valid condition tier for the exact Surface cell. Unknown condition still blocks pricing.
+- Before Enrichment, match stored brand/model pairs against the configured watchlist (including names resolved from existing ID-only rules). Excluded members receive WATCHLIST_NO_MATCH. Copy, variant, year, mileage and city restrictions are still checked after Enrichment. Scientific uncertainty (condition/variant conflicts, copy review, mileage diagnostics, missing severity) is a warning, not a separate veto. Use the existing valid enriched labels for the exact Surface cell; missing key fields still block pricing. Invalid raw copy values still block because enrichment may default them to original. Cleaner price/age limits are not repeated by the detector; its cash-sale and explicit business exclusions remain.
 - Enrichment and Detector run once for the matching subset of each prepared cohort. Preparation records
   a streaming fingerprint of ordered canonical values, display/health evidence,
   original membership and the configured watchlist. Initial dispatch rechecks

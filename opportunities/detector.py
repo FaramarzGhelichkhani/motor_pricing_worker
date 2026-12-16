@@ -116,7 +116,7 @@ def watch_match(ad, labels, rules):
 
 
 def candidate(ad, evidence, rules, by_pair, normalize, year):
-    """Existing scientific labels, never infer copy/variant/condition again."""
+    """Project processed and enriched labels onto an exact Surface key."""
     labels = evidence.get('labels')
     if evidence.get('status') not in ('SHADOW_LABELS_READY', 'REVIEW_REQUIRED') or not isinstance(labels, dict):
         return None, 'ENRICHMENT_NOT_USABLE'
@@ -127,14 +127,14 @@ def candidate(ad, evidence, rules, by_pair, normalize, year):
     if copy not in (0, 1) or not text_value(variant):
         return None, 'MISSING_VARIANT_OR_COPY'
     y, km, bucket, condition = (integer(ad.get('production_year')), integer(ad.get('mileage')), integer(labels.get('mileage_bucket')), integer(labels.get('condition_tier')))
-    if y is None or not 1390 < y <= year or y != integer(labels.get('production_year')):
+    if y is None or not 0 < y <= year:
         return None, 'INVALID_YEAR'
-    if km is None or km < 0 or bucket not in range(9) or bucket != integer(ad.get('mileage_bucket')):
+    if km is None or km < 0 or bucket not in range(9):
         return None, 'INVALID_MILEAGE'
     if condition not in (1, 2, 3):
         return None, 'MISSING_CONDITION'
     p = integer(ad.get('price'))
-    if p is None or not 50_000_000 < p < 5_000_000_000 or integer(ad.get('is_real_price')) != 1:
+    if p is None or p <= 0 or integer(ad.get('is_real_price')) != 1:
         return None, 'INVALID_PRICE'
     if integer(ad.get('flag_installment')) != 0:
         return None, 'INSTALLMENT_OR_UNKNOWN'
@@ -144,15 +144,13 @@ def candidate(ad, evidence, rules, by_pair, normalize, year):
         return None, 'ENRICHMENT_NOT_USABLE'
     if not all(isinstance(reason, str) for reason in reasons):
         return None, 'ENRICHMENT_NOT_USABLE'
-    if set(reasons) & {'IDENTITY_UNMATCHED', 'COPY_INPUT_INVALID', 'VARIANT_CONFLICT', 'CONDITION_UNVERIFIED', 'MILEAGE_BUCKET_UNVERIFIED'}:
-        return None, 'SCIENTIFIC_CONFLICT_OR_INVALID_INPUT'
-    copy_reason = diagnostics.get('copy_label_decision_reason')
-    if isinstance(copy_reason, str) and (copy_reason.startswith('conflict_') or copy_reason in ('title_model_mismatch_frozen', 'missing_identity_frozen', 'invalid_copy_label_frozen', 'invalid_price_or_installment_frozen')):
-        return None, 'SCIENTIFIC_CONFLICT_OR_INVALID_INPUT'
-    # Use existing severity output, not a new mechanical/text classifier.
+    # The scientific labels are authoritative for pricing. Diagnostics describe
+    # their uncertainty; they must not independently veto a valid Surface key.
+    # An invalid raw copy value is exceptional: enrichment can fill it with 0,
+    # which is not an authoritative original/copy label.
+    if 'COPY_INPUT_INVALID' in reasons:
+        return None, 'MISSING_VARIANT_OR_COPY'
     severities = [integer(diagnostics.get(k)) for k in ('engine_issue_severity', 'accident_severity')]
-    if any(v not in (0, 2, 3) for v in severities):
-        return None, 'SEVERITY_EVIDENCE_UNAVAILABLE'
     if ad.get('document_status') == 'غیرقابل انتقال':
         return None, 'EXPLICIT_NONTRANSFERABLE'
     if any(isinstance(ad.get(k), str) and ad[k].strip() in ('فقط معاوضه', 'صرفا معاوضه', 'صرفاً معاوضه') for k in ('title', 'description')):
@@ -160,6 +158,11 @@ def candidate(ad, evidence, rules, by_pair, normalize, year):
     if not watch_match(ad, labels, rules):
         return None, 'WATCHLIST_NO_MATCH'
     risk = list(reasons)
+    copy_reason = diagnostics.get('copy_label_decision_reason')
+    if isinstance(copy_reason, str) and (copy_reason.startswith('conflict_') or copy_reason in ('title_model_mismatch_frozen', 'missing_identity_frozen', 'invalid_copy_label_frozen', 'invalid_price_or_installment_frozen')):
+        risk.append('COPY_REVIEW_REQUIRED')
+    if any(v not in (0, 2, 3) for v in severities):
+        risk.append('SEVERITY_EVIDENCE_UNAVAILABLE')
     if severities[0] == 3 or ad.get('engine_condition') == 'نیاز به تعمیر':
         risk.append('SEVERE_ENGINE_REPAIR_REVIEW')
     if severities[1] == 3:

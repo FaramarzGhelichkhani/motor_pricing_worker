@@ -14,6 +14,11 @@ TITLE = 'لیست فرصت‌های خرید در آگهی‌های دیوار'
 RISK = {'LOW': 'کم', 'MEDIUM': 'متوسط', 'HIGH': 'زیاد', 'UNKNOWN': 'نامشخص'}
 WARN = {
     'CONDITION_CONFLICT': 'شواهد متفاوت درباره وضعیت فنی یا بدنه؛ وضعیت بررسی شود',
+    'VARIANT_CONFLICT': 'شواهد متعارض درباره تیپ یا تعداد سیلندر؛ بررسی شود',
+    'COPY_REVIEW_REQUIRED': 'تشخیص اصل یا طرح نیازمند بررسی است',
+    'MILEAGE_BUCKET_UNVERIFIED': 'بازه کارکرد نیازمند بررسی است',
+    'CONDITION_UNVERIFIED': 'شواهد وضعیت فنی نیازمند بررسی است',
+    'SEVERITY_EVIDENCE_UNAVAILABLE': 'شدت ایراد فنی یا تصادف نامشخص است',
     'SEVERE_ENGINE_REPAIR_REVIEW': 'ایراد شدید / نیاز به تعمیر انجین',
     'SEVERE_ACCIDENT_REVIEW': 'تصادف شدید',
     'MISSING_DOCUMENTS_REVIEW': 'مدارک موجود نیست؛ انتقال بررسی شود',

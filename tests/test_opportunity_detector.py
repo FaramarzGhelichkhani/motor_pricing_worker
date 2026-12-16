@@ -95,7 +95,9 @@ class DetectorTests(unittest.TestCase):
             self.assertIn(code, result['risk_codes'])
         e = evidence()
         e['diagnostics']['copy_label_decision_reason'] = 'conflict_price_vs_explicit_vehicle_text'
-        self.assertEqual(d.candidate(ad(), e, r, PAIR, normalize, 1405)[1], 'SCIENTIFIC_CONFLICT_OR_INVALID_INPUT')
+        result, reason = d.candidate(ad(), e, r, PAIR, normalize, 1405)
+        self.assertIsNone(reason)
+        self.assertIn('COPY_REVIEW_REQUIRED', result['risk_codes'])
 
     def test_condition_conflict_uses_detected_tier_with_warning(self):
         r = rules([{'motorcycle_model_id': 7}])
@@ -111,12 +113,42 @@ class DetectorTests(unittest.TestCase):
                 self.assertIn('CONDITION_CONFLICT', result['risk_codes'])
                 self.assertEqual(d.shortlist([result], {key: [cell()]})[0][0]['token'], 'a')
                 e['reason_codes'].append('CONDITION_UNVERIFIED')
-                self.assertEqual(d.candidate(ad(), e, r, PAIR, normalize, 1405)[1],
-                                 'SCIENTIFIC_CONFLICT_OR_INVALID_INPUT')
+                result, reason = d.candidate(ad(), e, r, PAIR, normalize, 1405)
+                self.assertIsNone(reason)
+                self.assertIn('CONDITION_UNVERIFIED', result['risk_codes'])
         e = evidence()
         e['labels']['condition_tier'] = None
         e['reason_codes'] = ['CONDITION_CONFLICT']
         self.assertEqual(d.candidate(ad(), e, r, PAIR, normalize, 1405)[1], 'MISSING_CONDITION')
+
+    def test_scientific_diagnostics_do_not_veto_exact_surface_key(self):
+        r = rules([{'motorcycle_model_id': 7}])
+        e = evidence()
+        e['labels'].update(is_copy=1, model_variant='ABS', condition_tier=2)
+        e['reason_codes'] = ['VARIANT_CONFLICT', 'MILEAGE_BUCKET_UNVERIFIED']
+        e['diagnostics'].update(engine_issue_severity=None,
+                                copy_label_decision_reason='conflict_price_vs_explicit_vehicle_text')
+        result, reason = d.candidate(ad(), e, r, PAIR, normalize, 1405)
+        self.assertIsNone(reason)
+        key = (7, 'Honda', 'Click 150', True, 'ABS', 1402, 2, 2, 'مشکی')
+        self.assertEqual(result['key'], key)
+        self.assertTrue(set(e['reason_codes'] + ['COPY_REVIEW_REQUIRED',
+            'SEVERITY_EVIDENCE_UNAVAILABLE']).issubset(result['risk_codes']))
+        self.assertEqual(d.shortlist([result], {key: [cell()]})[0][0]['token'], 'a')
+        self.assertEqual(d.shortlist([result], {KEY: [cell()]})[1]['a']['reason'], 'NO_SURFACE')
+        self.assertEqual(d.candidate(ad(), e, rules([{'motorcycle_model_id': 7, 'is_copy': 0}]),
+                                     PAIR, normalize, 1405)[1], 'WATCHLIST_NO_MATCH')
+        e['reason_codes'].append('COPY_INPUT_INVALID')
+        self.assertEqual(d.candidate(ad(), e, r, PAIR, normalize, 1405)[1], 'MISSING_VARIANT_OR_COPY')
+        for field, value, reason in (
+                ('motorcycle_model_id', None, 'MISSING_IDENTITY'),
+                ('is_copy', None, 'MISSING_VARIANT_OR_COPY'),
+                ('model_variant', '', 'MISSING_VARIANT_OR_COPY'),
+                ('condition_tier', None, 'MISSING_CONDITION'),
+                ('mileage_bucket', 9, 'INVALID_MILEAGE')):
+            bad = evidence()
+            bad['labels'][field] = value
+            self.assertEqual(d.candidate(ad(), bad, r, PAIR, normalize, 1405)[1], reason)
 
     def test_exact_thresholds_and_no_floor_experiment(self):
         for price, expected in ((180_000_001, []), (180_000_000, ['RELATIVE']), (179_999_999, ['RELATIVE'])):

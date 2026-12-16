@@ -86,7 +86,8 @@ class PureNotificationTests(unittest.TestCase):
         for c in opp['shortlist']:
             c['economics'].update(strict=True,paths=['RELATIVE'])
         opp['shortlist'][2]['economics']['strict']=False
-        opp['shortlist'][2]['risk_codes'].append('CONDITION_CONFLICT')
+        opp['shortlist'][2]['risk_codes'].extend(['CONDITION_CONFLICT', 'VARIANT_CONFLICT',
+                                                'COPY_REVIEW_REQUIRED'])
         self.assertIn('شواهد متفاوت درباره وضعیت فنی یا بدنه',
                       ranked_cards(opp,result)[2].card)
         result.update(status='FAILED',decision=None,fallback_ids=['c01','c03'])
@@ -96,6 +97,8 @@ class PureNotificationTests(unittest.TestCase):
         text=opportunity_parts(cards,DAY,'20:30',2,'fixture-model',math_fallback=True)[0].text
         self.assertIn('علمی و ریاضی',text)
         self.assertIn('شواهد متفاوت درباره وضعیت فنی یا بدنه',text)
+        self.assertIn('شواهد متعارض درباره تیپ یا تعداد سیلندر',text)
+        self.assertIn('تشخیص اصل یا طرح نیازمند بررسی است',text)
         self.assertNotIn('fixture-model',text)
         result['fallback_ids']=['c03','c01']
         with self.assertRaises(ValueError):
