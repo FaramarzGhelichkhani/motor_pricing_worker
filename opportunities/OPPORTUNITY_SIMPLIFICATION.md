@@ -79,7 +79,8 @@ supersedes the manual pin/receipt/age and old preparation-flag clauses in the ea
 
 ## Execution cost and integrity
 
-- Enrichment and Detector run once for each prepared cohort. Preparation records
+- Before Enrichment, match stored brand/model pairs against the configured watchlist (including names resolved from existing ID-only rules). Excluded members receive WATCHLIST_NO_MATCH. Copy, variant, year, mileage and city restrictions are still checked after Enrichment. Condition conflicts remain warnings; use the detected valid condition tier for the exact Surface cell. Unknown condition still blocks pricing.
+- Enrichment and Detector run once for the matching subset of each prepared cohort. Preparation records
   a streaming fingerprint of ordered canonical values, display/health evidence,
   original membership and the configured watchlist. Initial dispatch rechecks
   that fingerprint and the original member state; retries/replies compare the

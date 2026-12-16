@@ -20,6 +20,34 @@ import test_opportunity_continuation_prepare as base
 
 
 class ScientificMixedTests(unittest.TestCase):
+    def test_prefilter_matches_names_only_and_skips_empty_watchlist(self):
+        ref = scientific.bundle()
+        original = scientific.frame(
+            scientific.ad('a', is_copy=1, production_year=1401),
+            scientific.ad('b', real_brand='Kavir', is_copy=1),
+            scientific.ad('c', real_brand='Missing'),
+            scientific.ad('d', real_brand=None))
+        scoped, _ = c._watchlist_frame(original, ref,
+            '[{"real_brand":"HONDA","real_model":"Click  150","is_copy":0,"year_min":1402,"model_variant":"ABS"}]')
+        pd.testing.assert_frame_equal(scoped, original.iloc[:1].reset_index(drop=True))
+        scoped, _ = c._watchlist_frame(original, ref, '[{"motorcycle_model_id":8}]')
+        pd.testing.assert_frame_equal(scoped, original.iloc[1:2].reset_index(drop=True))
+        now = datetime.now(timezone.utc)
+        from opportunities.continuation_state import new_member
+        ref.update(created_at=now.isoformat(), file_sha256='a'*64)
+        tokens = list(original['token'])
+        snapshot = c.Snapshot({t:new_member(now, now, ttl_minutes=1440) for t in tokens},
+                              {t:'source' for t in tokens}, original,
+                              {t:{} for t in tokens}, {t:{} for t in tokens}, (), {})
+        with patch.dict(os.environ, {'OPPORTUNITY_WATCHLIST':'[]'}, clear=True), \
+                patch.object(en, '_load_reference', return_value=(ref,'fixture')), \
+                patch.object(c, 'scientific_inputs') as science:
+            report = c.compute(Mock(), dict(started_at=now), snapshot, now)
+        science.assert_not_called()
+        self.assertEqual(report['status'], 'COMPLETE')
+        self.assertEqual(report['scientific_input_count'], 0)
+        self.assertEqual(report['members'], {t:{'reason':'WATCHLIST_NO_MATCH'} for t in tokens})
+
     def test_real_science_union_and_subset_parity(self):
         # One canonical dataframe as in the actual combined SELECT. Keep exact
         # projected dtype/null/order when slicing to source cohorts.

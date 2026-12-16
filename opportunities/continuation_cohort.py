@@ -5,7 +5,7 @@ reserve the shared ledger. Preserve the actual source Run's canonical status.
 """
 from datetime import datetime, timezone, timedelta
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
@@ -121,6 +121,24 @@ def compare_snapshots(before, after):
         raise Error('MIXED_CANONICAL_COHORT_CHANGED')
 
 
+def _watchlist_frame(frame, bundle, raw_watchlist):
+    """Match only the stored brand/model before applying scientific labels."""
+    from tasks.update_processed_listings import _identity_key
+    from . import detector as d
+
+    def normalize(value):
+        return _identity_key(pd.Series([value])).iloc[0]
+
+    by_pair, by_id = d.identity_maps(bundle['identity_snapshot'], normalize)
+    rules, watch_hash = d.parse_watchlist(raw_watchlist, by_pair, by_id, normalize)
+    # Keep support for existing ID-only rules; resolve their names in the catalog.
+    pairs = {pair for rule in rules for pair in by_id[rule['motorcycle_model_id']]}
+    brands = _identity_key(frame['real_brand'])
+    models = _identity_key(frame['real_model'])
+    mask = [(brand, model) in pairs for brand, model in zip(brands, models)]
+    return frame.loc[mask].reset_index(drop=True), watch_hash
+
+
 def scientific_inputs(snapshot, bundle):
     from . import enrichment as en
     canonical = en.canonical_input(snapshot.frame)
@@ -159,7 +177,7 @@ def _base_report(snapshot):
                 delivery_authorized=False, fallback_authorized=False, reference=None,
                 input_contract=input_contract(snapshot.frame), origins=snapshot.origins,
                 members={t:{'reason':r} for t,r in snapshot.stopped.items()}, shortlist=[],
-                groups={}, local_samples={}, counts={}, evidence_hashes={})
+                groups={}, local_samples={}, counts={}, evidence_hashes={}, scientific_input_count=0)
 
 
 def submission_scope(selected, priced, counts, config):
@@ -205,14 +223,25 @@ def compute(db, host, snapshot, now):
         bundle, publication = en._load_reference(now)
         if stamp(bundle['created_at']) > cutoff:
             raise Error('REFERENCE_CREATED_AFTER_CUTOFF')
-        evidence = scientific_inputs(snapshot, bundle)[1]
+        raw_watchlist = os.getenv('OPPORTUNITY_WATCHLIST','[]')
+        scoped, watch_hash = _watchlist_frame(snapshot.frame, bundle, raw_watchlist)
+        # Keep the original ready scope for dispatch's canonical recheck, even
+        # though only the matching brand/model pairs need scientific labels.
         report['science_tokens'] = list(snapshot.frame['token'])
         report['canonical_sha256'] = canonical_hash(snapshot)
-        report['watchlist_input_sha256'] = digest(os.getenv('OPPORTUNITY_WATCHLIST','[]'))
-        candidates, decisions, watch_hash = op._verified_candidates(snapshot.frame, {}, snapshot.provenance,
-            snapshot.extras, evidence, snapshot.health, bundle)
-        report['members'].update(decisions)
+        report['watchlist_input_sha256'] = digest(raw_watchlist)
         report['watchlist_hash'] = watch_hash
+        report['scientific_input_count'] = len(scoped)
+        excluded = set(snapshot.frame['token']) - set(scoped['token'])
+        report['members'].update({t: {'reason':'WATCHLIST_NO_MATCH'} for t in excluded})
+        if scoped.empty:
+            return report
+        evidence = scientific_inputs(replace(snapshot, frame=scoped), bundle)[1]
+        candidates, decisions, final_watch_hash = op._verified_candidates(scoped, {}, snapshot.provenance,
+            snapshot.extras, evidence, snapshot.health, bundle)
+        if final_watch_hash != watch_hash:
+            raise Error('WATCHLIST_CHANGED')
+        report['members'].update(decisions)
         report['enrichment_reference'] = dict({k:bundle[k] for k in REF_FIELDS}, publication_id=publication)
         report['reference_file_sha256'] = bundle['file_sha256']
         config, ranking_config_valid = _ranking_config()
@@ -375,7 +404,7 @@ def prepare(db, context, old_tokens, *, now=None):
             raise recovery.UnsafePass('PREPARATION_MEMBER_CHANGED') from exc
     report.update(recorded_at=finish.isoformat(),member_revisions={t:s.revision for t,s in final.items()},
         state_counts=dict(Counter(s.status for s in final.values())),cohort_count=len(final),
-        scientific_input_count=len(snapshot.frame),observation_cutoff=now.isoformat())
+        observation_cutoff=now.isoformat())
     if len(json.dumps(report,ensure_ascii=False,allow_nan=False).encode()) > 16*1024*1024:
         raise Error('PREPARATION_EVIDENCE_SIZE_LIMIT')
     changed = db.execute(update(runs).where(runs.c.run_id==context.run_id,runs.c.attempt_id==context.attempt_id,

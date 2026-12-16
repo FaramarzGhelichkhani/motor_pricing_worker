@@ -229,23 +229,37 @@ class PreparationTests(TestCase):
         now = NOW
         host = dict(started_at=now, operational_day=now.date())
         state = new_member(now, now, ttl_minutes=1440)
-        snapshot = c.Snapshot({'a':state}, {'a':str(uuid4())},
-            pd.DataFrame({'token':['a']}), {'a':{}}, {'a':{}}, (), {})
+        snapshot = c.Snapshot({'a':state, 'b':state}, {'a':str(uuid4()), 'b':str(uuid4())},
+            pd.DataFrame({'token':['a','b'], 'real_brand':['Honda','Kavir'],
+                          'real_model':['Click 150','Click 150']}),
+            {'a':{}, 'b':{}}, {'a':{}, 'b':{}}, (), {})
         bundle = dict.fromkeys(c.REF_FIELDS)
+        bundle['identity_snapshot'] = pd.DataFrame({
+            '__brand_key':['honda','kavir'], '__model_key':['click 150','click 150'],
+            'motorcycle_model_id':[7,8]})
         bundle['created_at'] = now.isoformat()
         bundle['file_sha256'] = base.HASH
         candidate = dict(token='a', key=KEY, price=180_000_000, risk_codes=[], input_sha256='a'*64)
         cells = {KEY:[cell(snapshot_date=now.date().isoformat())]}
-        with patch.dict(os.environ, {'OPPORTUNITY_LLM_MODEL':'invalid'}, clear=True), \
+        watchlist = '[{"real_brand":"Honda","real_model":"Click 150","is_copy":0}]'
+        watch_hash = c.digest([dict(real_brand='Honda', real_model='Click 150',
+                                    is_copy=0, motorcycle_model_id=7)])
+        with patch.dict(os.environ, {'OPPORTUNITY_LLM_MODEL':'invalid',
+                                     'OPPORTUNITY_WATCHLIST':watchlist}, clear=True), \
                 patch.object(en, '_load_reference', return_value=(bundle,'fixture')), \
-                patch.object(c, 'scientific_inputs', return_value=(snapshot.frame,{'a':{}})), \
-                patch.object(op, '_verified_candidates', return_value=([candidate],{},'watch')), \
+                patch.object(c, 'scientific_inputs', return_value=(snapshot.frame.iloc[:1],{'a':{}})) as science, \
+                patch.object(op, '_verified_candidates', return_value=([candidate],{},watch_hash)) as detector, \
                 patch.object(c, 'reference_metadata', return_value={}), \
                 patch.object(m, 'read_prices', return_value=cells) as prices, \
                 patch.object(m, 'read_shortlist_groups', return_value={}):
             report = c.compute(self.db, host, snapshot, now)
         self.assertEqual(report['status'], 'COMPLETE', report)
         self.assertEqual(report['ranking_configuration_status'], 'UNAVAILABLE')
+        self.assertEqual(report['scientific_input_count'], 1)
+        self.assertEqual(report['science_tokens'], ['a','b'])
+        self.assertEqual(report['members']['b'], {'reason':'WATCHLIST_NO_MATCH'})
+        self.assertEqual(list(science.call_args.args[0].frame['token']), ['a'])
+        self.assertEqual(list(detector.call_args.args[0]['token']), ['a'])
         self.assertEqual([x['token'] for x in report['shortlist']], ['a'])
         self.assertFalse(report['evaluation_authorized'])
         self.assertFalse(report['delivery_authorized'])
