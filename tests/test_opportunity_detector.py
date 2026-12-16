@@ -50,8 +50,9 @@ class DetectorTests(unittest.TestCase):
         self.assertEqual(d.parse_watchlist(' ', PAIR, IDS, normalize)[0], [])
 
     def test_invalid_watchlist_fails_closed(self):
-        invalid = [None, {}, [{'motorcycle_model_id': True}], [{'motorcycle_model_id': 99}],
-                   [{'motorcycle_model_id': 7, 'real_brand': 'Kavir', 'real_model': 'Click 150'}],
+        invalid = [None, {}, [{}], [{'motorcycle_model_id': True}],
+                   [{'real_brand': 'Honda'}], [{'motorcycle_model_id': -1}],
+                   [{'motorcycle_model_id': 99, 'is_copy': True}],
                    [{'motorcycle_model_id': 7, 'is_copy': True}], [{'motorcycle_model_id': 7, 'year_min': 1404, 'year_max': 1401}],
                    [{'motorcycle_model_id': 7, 'mileage_min': -1}], [{'motorcycle_model_id': 7, 'cities': 'تهران'}],
                    [{'motorcycle_model_id': 7, 'model_variant': ''}], [{'motorcycle_model_id': 7, 'typo': 0}]]
@@ -61,6 +62,24 @@ class DetectorTests(unittest.TestCase):
         for raw in ('[', '[{"motorcycle_model_id":7,"motorcycle_model_id":8}]', '[NaN]'):
             with self.assertRaises((ValueError, d.OpportunityUnavailable)):
                 d.parse_watchlist(raw, PAIR, IDS, normalize)
+
+    def test_unresolved_watchlist_rules_do_not_block_valid_rules(self):
+        valid = [{'real_brand': 'Honda', 'real_model': 'Click 150', 'is_copy': 0},
+                 {'motorcycle_model_id': 8}]
+        missing = [{'real_brand': 'Kavir', 'real_model': 'Aerox 155', 'is_copy': 1},
+                   {'motorcycle_model_id': 99},
+                   {'motorcycle_model_id': 7, 'real_brand': 'Kavir', 'real_model': 'Click 150'}]
+        expected = d.parse_watchlist(json.dumps(valid), PAIR, IDS, normalize)
+        with self.assertLogs('opportunities.detector', level='WARNING') as logs:
+            actual = d.parse_watchlist(json.dumps([valid[0], *missing, valid[1]]),
+                                       PAIR, IDS, normalize)
+        self.assertEqual(actual, expected)
+        self.assertEqual(len(logs.output), 3)
+        self.assertIn('index=2 reason=IDENTITY_UNRESOLVED', logs.output[0])
+        self.assertTrue(d.watch_match(ad(), evidence()['labels'], actual[0]))
+        with self.assertLogs('opportunities.detector', level='WARNING'):
+            self.assertEqual(d.parse_watchlist(json.dumps(missing), PAIR, IDS, normalize),
+                             ([], d.digest([])))
 
     def test_native_labels_and_risk_not_reclassification(self):
         r = rules([{'motorcycle_model_id': 7, 'model_variant': 'DEFAULT'}])

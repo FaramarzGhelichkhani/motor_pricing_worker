@@ -30,7 +30,9 @@ class ScientificMixedTests(unittest.TestCase):
         scoped, _ = c._watchlist_frame(original, ref,
             '[{"real_brand":"HONDA","real_model":"Click  150","is_copy":0,"year_min":1402,"model_variant":"ABS"}]')
         pd.testing.assert_frame_equal(scoped, original.iloc[:1].reset_index(drop=True))
-        scoped, _ = c._watchlist_frame(original, ref, '[{"motorcycle_model_id":8}]')
+        with self.assertLogs('opportunities.detector', level='WARNING'):
+            scoped, _ = c._watchlist_frame(original, ref,
+                '[{"real_brand":"Missing","real_model":"Click 150"},{"motorcycle_model_id":8}]')
         pd.testing.assert_frame_equal(scoped, original.iloc[1:2].reset_index(drop=True))
         now = datetime.now(timezone.utc)
         from opportunities.continuation_state import new_member

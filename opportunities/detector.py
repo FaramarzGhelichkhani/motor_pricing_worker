@@ -3,6 +3,7 @@ from collections import Counter
 from fractions import Fraction
 import hashlib
 import json
+import logging
 import math
 
 VERSION = 'opportunity-shadow-v2'
@@ -67,21 +68,20 @@ def parse_watchlist(raw, by_pair, by_id, normalize):
     if not isinstance(rules, list) or len(rules) > 200:
         raise OpportunityUnavailable('WATCHLIST_INVALID')
     resolved = []
-    for rule in rules:
+    for index, rule in enumerate(rules, 1):
         if not isinstance(rule, dict) or set(rule) - allowed:
             raise OpportunityUnavailable('WATCHLIST_INVALID')
         mid = rule.get('motorcycle_model_id')
         brand, model = rule.get('real_brand'), rule.get('real_model')
+        if mid is not None and (type(mid) is not int or mid <= 0):
+            raise OpportunityUnavailable('WATCHLIST_IDENTITY_INVALID')
         if brand is not None or model is not None:
             if not text_value(brand) or not text_value(model):
                 raise OpportunityUnavailable('WATCHLIST_IDENTITY_INVALID')
-            pair = (normalize(brand), normalize(model))
-            found = by_pair.get(pair)
-            if found is None or (mid is not None and mid != found):
-                raise OpportunityUnavailable('WATCHLIST_IDENTITY_INVALID')
-        else:
+            found = by_pair.get((normalize(brand), normalize(model)))
+        elif mid is not None:
             found = mid
-        if (mid is not None and type(mid) is not int) or type(found) is not int or len(by_id.get(found, ())) != 1:
+        else:
             raise OpportunityUnavailable('WATCHLIST_IDENTITY_INVALID')
         copy, variant = rule.get('is_copy'), rule.get('model_variant')
         if copy is not None and (type(copy) is not int or copy not in (0, 1)):
@@ -95,6 +95,13 @@ def parse_watchlist(raw, by_pair, by_id, normalize):
         cities = rule.get('cities')
         if cities is not None and (not isinstance(cities, list) or not all(text_value(c) for c in cities)):
             raise OpportunityUnavailable('WATCHLIST_INVALID')
+        # A missing/ambiguous catalog entry affects this rule only. Never
+        # substitute another model, or broaden the rule by dropping a constraint.
+        if (found is None or len(by_id.get(found, ())) != 1
+                or (mid is not None and mid != found)):
+            logging.getLogger(__name__).warning(
+                'WATCHLIST_RULE_SKIPPED index=%d reason=IDENTITY_UNRESOLVED', index)
+            continue
         resolved.append(dict(rule, motorcycle_model_id=found))
     return resolved, digest(resolved)
 
