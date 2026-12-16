@@ -144,7 +144,7 @@ def candidate(ad, evidence, rules, by_pair, normalize, year):
         return None, 'ENRICHMENT_NOT_USABLE'
     if not all(isinstance(reason, str) for reason in reasons):
         return None, 'ENRICHMENT_NOT_USABLE'
-    if set(reasons) & {'IDENTITY_UNMATCHED', 'COPY_INPUT_INVALID', 'VARIANT_CONFLICT', 'CONDITION_CONFLICT', 'CONDITION_UNVERIFIED', 'MILEAGE_BUCKET_UNVERIFIED'}:
+    if set(reasons) & {'IDENTITY_UNMATCHED', 'COPY_INPUT_INVALID', 'VARIANT_CONFLICT', 'CONDITION_UNVERIFIED', 'MILEAGE_BUCKET_UNVERIFIED'}:
         return None, 'SCIENTIFIC_CONFLICT_OR_INVALID_INPUT'
     copy_reason = diagnostics.get('copy_label_decision_reason')
     if isinstance(copy_reason, str) and (copy_reason.startswith('conflict_') or copy_reason in ('title_model_mismatch_frozen', 'missing_identity_frozen', 'invalid_copy_label_frozen', 'invalid_price_or_installment_frozen')):

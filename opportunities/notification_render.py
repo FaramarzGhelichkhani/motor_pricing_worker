@@ -13,6 +13,7 @@ TEHRAN = ZoneInfo('Asia/Tehran')
 TITLE = 'لیست فرصت‌های خرید در آگهی‌های دیوار'
 RISK = {'LOW': 'کم', 'MEDIUM': 'متوسط', 'HIGH': 'زیاد', 'UNKNOWN': 'نامشخص'}
 WARN = {
+    'CONDITION_CONFLICT': 'شواهد متفاوت درباره وضعیت فنی یا بدنه؛ وضعیت بررسی شود',
     'SEVERE_ENGINE_REPAIR_REVIEW': 'ایراد شدید / نیاز به تعمیر انجین',
     'SEVERE_ACCIDENT_REVIEW': 'تصادف شدید',
     'MISSING_DOCUMENTS_REVIEW': 'مدارک موجود نیست؛ انتقال بررسی شود',

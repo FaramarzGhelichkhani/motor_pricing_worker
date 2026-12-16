@@ -97,6 +97,27 @@ class DetectorTests(unittest.TestCase):
         e['diagnostics']['copy_label_decision_reason'] = 'conflict_price_vs_explicit_vehicle_text'
         self.assertEqual(d.candidate(ad(), e, r, PAIR, normalize, 1405)[1], 'SCIENTIFIC_CONFLICT_OR_INVALID_INPUT')
 
+    def test_condition_conflict_uses_detected_tier_with_warning(self):
+        r = rules([{'motorcycle_model_id': 7}])
+        for tier in (1, 2, 3):
+            with self.subTest(tier=tier):
+                e = evidence()
+                e['labels']['condition_tier'] = tier
+                e['reason_codes'] = ['CONDITION_CONFLICT']
+                result, reason = d.candidate(ad(), e, r, PAIR, normalize, 1405)
+                self.assertIsNone(reason)
+                key = KEY[:7] + (tier,) + KEY[8:]
+                self.assertEqual(result['key'], key)
+                self.assertIn('CONDITION_CONFLICT', result['risk_codes'])
+                self.assertEqual(d.shortlist([result], {key: [cell()]})[0][0]['token'], 'a')
+                e['reason_codes'].append('CONDITION_UNVERIFIED')
+                self.assertEqual(d.candidate(ad(), e, r, PAIR, normalize, 1405)[1],
+                                 'SCIENTIFIC_CONFLICT_OR_INVALID_INPUT')
+        e = evidence()
+        e['labels']['condition_tier'] = None
+        e['reason_codes'] = ['CONDITION_CONFLICT']
+        self.assertEqual(d.candidate(ad(), e, r, PAIR, normalize, 1405)[1], 'MISSING_CONDITION')
+
     def test_exact_thresholds_and_no_floor_experiment(self):
         for price, expected in ((180_000_001, []), (180_000_000, ['RELATIVE']), (179_999_999, ['RELATIVE'])):
             v, reason = d.price_decision(price, [cell()])
